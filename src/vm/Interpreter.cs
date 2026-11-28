@@ -3444,9 +3444,25 @@ case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
                 case F_SUBTRACT:
                 {
                     var b=Pop(); var a=Pop();
-                    long av=a.Value.Type==SValueType.T_NUMBER? a.Value.Number : a.U.Number;
-                    long bv=b.Value.Type==SValueType.T_NUMBER? b.Value.Number : b.U.Number;
-                    PushNumber(av-bv);
+                    var aArr = a.U.Array ?? a.Value.Array;
+                    var bArr = b.U.Array ?? b.Value.Array;
+                    if (aArr != null && bArr != null) {
+                        var narr = new SValueArray();
+                        foreach (var it in aArr.Items) {
+                            bool inB = false;
+                            foreach (var jt in bArr.Items) { SValueS sa = it; SValueS sb = jt; if (SValuesEqual(sa, sb)) { inB = true; break; } }
+                            if (!inB) narr.Items.Add(it);
+                        }
+                        PushArray(narr);
+                    } else if (aArr != null) {
+                        var narr2 = new SValueArray();
+                        foreach (var it in aArr.Items) { SValueS sa2 = it; if (!SValuesEqual(sa2, b)) narr2.Items.Add(it); }
+                        PushArray(narr2);
+                    } else {
+                        long av=a.Value.Type==SValueType.T_NUMBER? a.Value.Number : a.U.Number;
+                        long bv=b.Value.Type==SValueType.T_NUMBER? b.Value.Number : b.U.Number;
+                        PushNumber(av-bv);
+                    }
                     break;
                 }
                 case F_MULTIPLY:
