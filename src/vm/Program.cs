@@ -6,6 +6,12 @@ namespace LithosNet.VM;
 
 public sealed class LpcObject
 {
+    public bool IsInteractive { get; set; }
+    public string IpNumber { get; set; } = "127.0.0.1";
+    public int IpPort { get; set; }
+    public System.Action<string> SendText { get; set; }
+    public long LastInputTime { get; set; } = System.DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public LpcObject InteractiveOwner { get; set; }
     public string ProgramName { get; set; }
     public string Uid { get; set; } = "Root";
     public string Euid { get; set; } = "Root";

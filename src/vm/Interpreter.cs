@@ -184,6 +184,7 @@ public sealed class InterpreterP9
     Dictionary<int,int> FuncAddr = new();
     LpcObject CurrentObject = null;
     LpcObject CommandGiver = null;
+    public LpcObject CurrentInteractive { get; set; }
 
     // Neolith object_present2 (simulate.c): 在 ob.Inventory 依序呼叫 id(baseId)，回傳第 count+1 個符合者（count 是 0-based，來自 "name N" 解析）
     LpcObject Present2(string baseId, int count, LpcObject ob)
@@ -1300,10 +1301,14 @@ void HandleEfun(byte efunIdx, byte nargs)
                 else PushNumber(0);
                 break;
             }
-            case 127: // query_ip_number
+            case 127: // query_ip_number([ob])
             {
+                LpcObject qob=null;
+                if(nargs>=1){ var a=GetArg(0); if(a.U.Object is LpcObject l1) qob=l1; else if(a.Value.Object is LpcObject l2) qob=l2; }
+                else qob = CurrentInteractive ?? CommandGiver ?? CurrentObject;
+                string qip = qob?.IpNumber ?? "127.0.0.1";
                 Sp-=nargs;
-                PushString("127.0.0.1");
+                PushString(qip);
                 break;
             }
             case 119: // ctime([time])
@@ -1479,10 +1484,11 @@ void HandleEfun(byte efunIdx, byte nargs)
                 if(CurrentObject!=null) PushObject(CurrentObject); else PushNumber(0);
                 break;
             }
-            case 11: case 12: // this_interactive/this_user - TODO: needs interactive tracking, currently CurrentObject
+            case 11: case 12: // this_interactive/this_user
             {
                 Sp-=nargs;
-                if(CurrentObject!=null) PushObject(CurrentObject); else PushNumber(0);
+                var iu = CurrentInteractive ?? CommandGiver ?? CurrentObject;
+                if(iu!=null) PushObject(iu); else PushNumber(0);
                 break;
             }
 case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
@@ -1629,17 +1635,24 @@ case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
                 PushArray(out152);
                 break;
             }
-            case 153: // interactive
+            case 153: // interactive([ob])
             {
+                LpcObject iob = null;
+                if(nargs>=1){ var a=GetArg(0); if(a.U.Object is LpcObject l1) iob=l1; else if(a.Value.Object is LpcObject l2) iob=l2; }
+                else iob = CommandGiver ?? CurrentObject;
                 Sp-=nargs;
-                PushNumber(0);
+                PushNumber(iob!=null && iob.IsInteractive ? 1 : 0);
                 break;
             }
-            case 64: // tell_object
+            case 64: // tell_object(ob, str)
             {
-                Sp-=nargs;
-                PushNumber(0);
-                break;
+                if(nargs>=2){
+                    var o=GetArg(0); LpcObject tob=null; if(o.U.Object is LpcObject l1) tob=l1; else if(o.Value.Object is LpcObject l2) tob=l2;
+                    string msg=GetArgString(1);
+                    if(tob!=null && tob.IsInteractive && tob.SendText!=null){ try{ tob.SendText(msg); }catch{} }
+                    else if(tob!=null && tob==CurrentInteractive && CurrentInteractive?.SendText!=null){ try{ CurrentInteractive.SendText(msg); }catch{} }
+                }
+                Sp-=nargs; PushNumber(1); break;
             }
             case 246: // move_object(dest) — Neolith f_move_object: 1 參數，移動 this_object()，無回傳值
             {
@@ -1961,7 +1974,24 @@ case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
             }
             case 74: // replace_program - stub
             case 83: // link - stub
-            case 89: // exec - stub
+            case 89: // exec(newOb, oldOb) - 轉移 interactive，ES2: exec(user, ob)
+            {
+                LpcObject dest=null, src=null;
+                if(nargs>=2){
+                    var a0=GetArg(0); if(a0.U.Object is LpcObject d1) dest=d1; else if(a0.Value.Object is LpcObject d2) dest=d2;
+                    var a1=GetArg(1); if(a1.U.Object is LpcObject s1) src=s1; else if(a1.Value.Object is LpcObject s2) src=s2;
+                } else if(nargs>=1){
+                    var a0=GetArg(0); if(a0.U.Object is LpcObject d1) dest=d1; else if(a0.Value.Object is LpcObject d2) dest=d2;
+                    src = CommandGiver ?? CurrentObject;
+                }
+                Sp-=nargs;
+                if(dest==null || src==null || dest==src || !src.IsInteractive){ PushNumber(0); break; }
+                dest.IsInteractive=true; dest.IpNumber=src.IpNumber; dest.IpPort=src.IpPort; dest.SendText=src.SendText; dest.LastInputTime=src.LastInputTime;
+                src.IsInteractive=false; src.SendText=null;
+                if(CurrentInteractive==src) CurrentInteractive=dest;
+                if(CommandGiver==src) CommandGiver=dest;
+                PushNumber(1); break;
+            }
             case 90: // query_idle - stub, no interactive tracking yet
             case 93: // snoop - stub
             case 94: // eval_cost - stub
