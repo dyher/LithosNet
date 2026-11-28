@@ -60,20 +60,20 @@ public sealed class Driver
                     if (ret.Value.Array != null)
                     {
                         foreach (var sv in ret.Value.Array.Items)
-                            if (sv.Type == SValueType.T_STRING && !string.IsNullOrEmpty(sv.String)) preloadList.Add(sv.String);
+                            if (sv.Type == SValueType.T_STRING && !string.IsNullOrEmpty(sv.String) && !sv.String.TrimStart().StartsWith("#")) preloadList.Add(sv.String);
                     }
                     else if (ret.U.Array != null)
                     {
                         foreach (var it in ret.U.Array.Items)
                         {
                             string str = it.String;
-                            if (!string.IsNullOrEmpty(str)) preloadList.Add(str);
+                            if (!string.IsNullOrEmpty(str) && !str.TrimStart().StartsWith("#")) preloadList.Add(str);
                         }
                     }
                     else if (ret.Value.Type == SValueType.T_ARRAY && ret.Value.Array != null)
                     {
                         foreach (var sv in ret.Value.Array.Items)
-                            if (!string.IsNullOrEmpty(sv.String)) preloadList.Add(sv.String);
+                            if (!string.IsNullOrEmpty(sv.String) && !sv.String.TrimStart().StartsWith("#")) preloadList.Add(sv.String);
                     }
                     Console.WriteLine($"[Driver] epilog returned {preloadList.Count} preload files");
                 }
@@ -92,7 +92,7 @@ public sealed class Driver
                         foreach (var sv in arr.Items)
                         {
                             string str = sv.String;
-                            if (!string.IsNullOrEmpty(str)) preloadList.Add(str);
+                            if (!string.IsNullOrEmpty(str) && !str.TrimStart().StartsWith("#")) preloadList.Add(str);
                         }
                     }
                     Console.WriteLine($"[Driver] preload() returned {preloadList.Count} files");

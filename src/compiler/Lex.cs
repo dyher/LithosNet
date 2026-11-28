@@ -33,7 +33,7 @@ public sealed class Lexer
     private static readonly HashSet<string> Keywords = new(StringComparer.Ordinal)
     {
         "if","else","for","foreach","while","do","switch","case","default","break","continue","return",
-        "int","string","object","mapping","mixed","void","closure","function","float","status","buffer","inherit","private","protected","public",
+        "int","string","object","mapping","mixed","void","closure","function","float","buffer","inherit","private","protected","public",
         "static","nomask","varargs","class","struct","new","catch","sizeof","typeof","in","keys","values","m_delete","map_delete","evaluate","filter","map","sort_array","clone_object"
     };
     public Lexer(string source, string fileName, List<string> includeDirs = null!)
