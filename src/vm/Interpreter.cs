@@ -1981,18 +1981,38 @@ case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
             {
                 Sp-=nargs; PushNumber(0); break;
             }
-            case 3: // getuid
+            case 3: // getuid([ob])
             {
-                Sp-=nargs; PushString("root"); break;
+                LpcObject tgt3 = CurrentObject;
+                if (nargs >= 1) { var o3 = GetArg(0); if (o3.U.Object is LpcObject lo3) tgt3 = lo3; else if (o3.Value.Object is LpcObject lo3b) tgt3 = lo3b; else tgt3 = null; }
+                Sp-=nargs; PushString(tgt3?.Uid ?? "Root"); break;
             }
-            case 238: // geteuid
+            case 238: // geteuid([ob])
             {
-                Sp-=nargs; PushString("root"); break;
+                LpcObject tgt238 = CurrentObject;
+                if (nargs >= 1) { var o238 = GetArg(0); if (o238.U.Object is LpcObject lo238) tgt238 = lo238; else if (o238.Value.Object is LpcObject lo238b) tgt238 = lo238b; else tgt238 = null; }
+                Sp-=nargs; PushString(tgt238?.Euid ?? "Root"); break;
             }
-            case 237: // export_uid
+            case 237: // export_uid(ob)
+            {
+                LpcObject tgt237 = null;
+                if (nargs >= 1) { var o237 = GetArg(0); if (o237.U.Object is LpcObject lo237) tgt237 = lo237; else if (o237.Value.Object is LpcObject lo237b) tgt237 = lo237b; }
+                else tgt237 = CurrentObject;
+                Sp-=nargs;
+                if (tgt237 != null) { tgt237.Euid = tgt237.Uid ?? "Root"; PushNumber(1); } else PushNumber(0);
+                break;
+            }
+            case 239: // seteuid(str)
+            {
+                string str239 = nargs >= 1 ? GetArgString(0) : "";
+                Sp-=nargs;
+                if (CurrentObject == null) { PushNumber(0); break; }
+                if (!CheckValidSeteuid(CurrentObject, str239)) { PushNumber(0); break; }
+                CurrentObject.Euid = str239;
+                PushNumber(1); break;
+            }
             case 243: // setuid
             case 244: // setgid
-            case 239: // seteuid
             {
                 Sp-=nargs; PushNumber(0); break;
             }
@@ -3843,6 +3863,18 @@ case 13: // previous_object([n]) - n=0 immediate caller, n=1 caller's caller
         _inValidCheck = true;
         try {
             var r = CallApplyInObject(master, "valid_write", new SValueS[]{ new SValueS(file), MakeObjectSValue(CurrentObject), new SValueS(func) });
+            return IsTrue(r);
+        } catch { return true; } finally { _inValidCheck = false; }
+    }
+    bool CheckValidSeteuid(LpcObject ob, string str) {
+        if (_inValidCheck) return true;
+        var master = ObjectManager.Current?.MasterObject;
+        if (master == null || master.CurrentProgram == null) return true;
+        if (CurrentObject == master) return true;
+        if (!master.TryFindFunction("valid_seteuid", out _, out _)) return true;
+        _inValidCheck = true;
+        try {
+            var r = CallApplyInObject(master, "valid_seteuid", new SValueS[]{ MakeObjectSValue(ob), new SValueS(str) });
             return IsTrue(r);
         } catch { return true; } finally { _inValidCheck = false; }
     }

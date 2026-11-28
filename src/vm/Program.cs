@@ -7,6 +7,8 @@ namespace LithosNet.VM;
 public sealed class LpcObject
 {
     public string ProgramName { get; set; }
+    public string Uid { get; set; } = "Root";
+    public string Euid { get; set; } = "Root";
     public Dictionary<string, int> Functions { get; } = new();
     public SValueS[] Variables { get; set; }
     public Program CurrentProgram { get; set; }

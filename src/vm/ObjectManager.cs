@@ -102,6 +102,14 @@ public sealed class ObjectManager
         var prog = LoadProgram(key);
         var obj = new LpcObject(key, prog);
         _objects[key] = obj;
+        try {
+            if (MasterObject != null && MasterObject != obj && MasterObject.CurrentProgram != null && MasterObject.TryFindFunction("creator_file", out _, out _)) {
+                var interpC = new InterpreterV4();
+                var resC = interpC.CallApply("creator_file", new SValueS[]{ new SValueS(key) }, MasterObject);
+                if (resC.Value.Type == SValueType.T_STRING && !string.IsNullOrEmpty(resC.Value.String)) { obj.Uid = resC.Value.String; obj.Euid = resC.Value.String; }
+                else if (resC.Value.Type == SValueType.T_NUMBER && resC.Value.Number == -1) { Console.WriteLine($"[creator_file] denied {key} -> NONAME"); obj.Uid = "NONAME"; obj.Euid = "NONAME"; }
+            } else if (key.EndsWith("/master") || key == "/adm/obj/master") { obj.Uid = "Root"; obj.Euid = "Root"; }
+        } catch (Exception ex) { Console.WriteLine($"[creator_file {key}] {ex.Message}"); }
 
         var interp = new InterpreterV4();
         interp.SetProgram(prog);
