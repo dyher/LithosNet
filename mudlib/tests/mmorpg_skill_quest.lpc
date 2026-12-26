@@ -1,0 +1,344 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 技能樹（skill_tree_db 匯入、Inherit、Requires、點數
+// 驗證）、splash/ground 技能分類、quest-item
+// Drops 擲骰（seeded、Rate 邊界、持有上限）。
+void do_tests() {
+    mapping counts = load_object("/adm/daemons/resource_d")
+        ->load_all();
+    ASSERT_EQ(106, counts["skills"]);      // 含三/四轉+擴充代表技能
+    ASSERT_EQ(182, counts["skill_trees"]); // tree 項目、94 職業
+
+    object skill_d = load_object("/adm/daemons/skill_d");
+    ASSERT_EQ(99, skill_d->query_tree_count());
+    ASSERT_EQ(182, skill_d->query_tree_entry_count());
+    // 解析後職業技能：自身 Tree + 繼承 Novice、依名稱排序
+    mixed *sword = skill_d->query_job_skills("Swordman");
+    ASSERT_EQ(8, sizeof(sword));
+    ASSERT_EQ("NV_BASIC", sword[0]["name"]);   // 繼承
+    ASSERT_EQ(8, sizeof(skill_d->query_job_skills("Acolyte")));
+    ASSERT_EQ(2, sizeof(skill_d->query_job_skills("Novice")));
+    ASSERT_EQ(0, sizeof(skill_d->query_job_skills("Nope")));
+    mapping magnum = skill_d->query_tree_entry("Swordman", "SM_MAGNUM");
+    ASSERT_EQ(10, magnum["max_level"]);
+    ASSERT_EQ(5, magnum["job_level"]);
+    ASSERT_EQ("SM_BASH", magnum["requires"][0]["name"]);
+    ASSERT_EQ(5, magnum["requires"][0]["level"]);
+    ASSERT_EQ(0, skill_d->query_tree_entry("Swordman", "AL_HEAL"));
+    // 二轉 Inherit 鏈：Knight = Novice+Swordman+Knight，餘類推
+    ASSERT_EQ(10, sizeof(skill_d->query_job_skills("Knight")));
+    ASSERT_EQ(10, sizeof(skill_d->query_job_skills("Wizard")));
+    ASSERT_EQ(10, sizeof(skill_d->query_job_skills("Priest")));
+    ASSERT_EQ(8, sizeof(skill_d->query_job_skills("Mage")));
+    ASSERT_EQ(8, sizeof(skill_d->query_job_skills("Blacksmith")));
+    ASSERT_EQ(8, sizeof(skill_d->query_job_skills("Assassin")));
+    // 轉生/養子樹繼承一般系；擴充樹繼承前置 + 代表技能
+    ASSERT(skill_d->query_tree_entry("Lord_Knight", "KN_PIERCE"));
+    ASSERT(skill_d->query_tree_entry("Lord_Knight", "SM_BASH"));
+    ASSERT(skill_d->query_tree_entry("Baby_Knight", "KN_PIERCE"));
+    ASSERT(skill_d->query_tree_entry("Novice_High", "NV_BASIC"));
+    ASSERT(skill_d->query_tree_entry("Taekwon", "TK_STORMKICK"));
+    ASSERT(skill_d->query_tree_entry("Star_Gladiator", "SG_SUN_WARM"));
+    ASSERT(skill_d->query_tree_entry("Star_Gladiator",
+                                     "TK_STORMKICK"));
+    ASSERT(skill_d->query_tree_entry("Soul_Linker", "SL_KAIZEL"));
+    ASSERT(skill_d->query_tree_entry("Ninja", "NJ_HUUMA"));
+    ASSERT(skill_d->query_tree_entry("Kagerou", "KO_HUUMARANKA"));
+    ASSERT(skill_d->query_tree_entry("Kagerou", "NJ_HUUMA"));
+    ASSERT(skill_d->query_tree_entry("Oboro", "KO_HUUMARANKA"));
+    ASSERT(skill_d->query_tree_entry("Gunslinger",
+                                     "GS_TRIPLEACTION"));
+    ASSERT(skill_d->query_tree_entry("Rebellion", "RL_FIRE_RAIN"));
+    ASSERT(skill_d->query_tree_entry("Rebellion",
+                                     "GS_TRIPLEACTION"));
+    ASSERT_EQ(0, skill_d->validate_learn("Kagerou", "KO_HUUMARANKA",
+        ([]), 1, 99, 50));
+    ASSERT_EQ(1, skill_d->validate_learn("Ninja", "KO_HUUMARANKA",
+        ([]), 1, 99, 50));
+    mapping meteor = skill_d->query_tree_entry("Wizard", "WZ_METEOR");
+    ASSERT_EQ("MG_FIREBALL", meteor["requires"][0]["name"]);
+    ASSERT_EQ(5, meteor["requires"][0]["level"]);
+    ASSERT_EQ(2, skill_d->validate_learn("Mage", "MG_FIREBALL",
+        ([ "MG_FIREBOLT": 4 ]), 1, 99, 99));
+    ASSERT_EQ(0, skill_d->validate_learn("Mage", "MG_FIREBALL",
+        ([ "MG_FIREBOLT": 5 ]), 1, 99, 99));
+    // 增益技能 effect 對映 status（真結算，不以 heal 代替）
+    ASSERT_EQ("damage", skill_d->query_effect(
+        skill_d->query_by_name("MG_FIREBOLT")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("AL_BLESSING")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("AL_INCAGI")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("SM_ENDURE")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("AL_CURE")));
+    ASSERT_EQ("heal", skill_d->query_effect(
+        skill_d->query_by_name("AL_HEAL")));
+    ASSERT_EQ("ground", skill_d->query_target_kind(
+        skill_d->query_by_name("PR_MAGNUS")));
+    ASSERT_EQ("damage", skill_d->query_effect(
+        skill_d->query_by_name("PR_MAGNUS")));
+    ASSERT_EQ("ground", skill_d->query_effect(
+        skill_d->query_by_name("PR_SANCTUARY")));
+    ASSERT_EQ("火焰箭",
+        skill_d->query_by_name("MG_FIREBOLT")["description"]);
+
+    // validate_learn 錯誤碼：1 不在 tree、2 requires、
+    // 3 base level、4 job level、5 已滿、6 無點數、0 ok
+    ASSERT_EQ(1, skill_d->validate_learn("Swordman", "AL_HEAL",
+        ([]), 1, 99, 99));
+    ASSERT_EQ(2, skill_d->validate_learn("Swordman", "SM_MAGNUM",
+        ([ "SM_BASH": 4 ]), 1, 99, 99));
+    mixed *unmet = skill_d->query_unmet_requires(magnum,
+        ([ "SM_BASH": 4 ]));
+    ASSERT_EQ(1, sizeof(unmet));
+    ASSERT_EQ(5, unmet[0]["level"]);
+    ASSERT_EQ(4, unmet[0]["have"]);
+    ASSERT_EQ(0, sizeof(skill_d->query_unmet_requires(magnum,
+        ([ "SM_BASH": 5 ]))));
+    ASSERT_EQ(4, skill_d->validate_learn("Swordman", "SM_MAGNUM",
+        ([ "SM_BASH": 5 ]), 1, 99, 4));
+    ASSERT_EQ(0, skill_d->validate_learn("Swordman", "SM_MAGNUM",
+        ([ "SM_BASH": 5 ]), 1, 99, 5));
+    magnum["base_level"] = 50;   // 範例無 BaseLevel 門
+    ASSERT_EQ(3, skill_d->validate_learn("Swordman", "SM_MAGNUM",
+        ([ "SM_BASH": 5 ]), 1, 49, 99));
+    magnum["base_level"] = 0;
+    ASSERT_EQ(5, skill_d->validate_learn("Novice", "NV_BASIC",
+        ([ "NV_BASIC": 9 ]), 1, 99, 99));
+    ASSERT_EQ(6, skill_d->validate_learn("Swordman", "SM_BASH",
+        ([]), 0, 99, 99));
+    ASSERT_EQ(0, skill_d->validate_learn("Swordman", "SM_BASH",
+        ([]), 1, 99, 99));
+
+    // feature/skill 點數學習：驗證後記錄等級
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 7, "name": "S", "hp": 100,
+                          "exp": 0, "inventory": ([]),
+                          "skills": ([ "SM_BASH": 5 ]) ]));
+    ASSERT_EQ(1, player->learn_skill_point("Swordman", "AL_PNEUMA",
+                                           1, 99, 99));  // 職業錯誤
+    ASSERT_EQ(0, player->learn_skill_point("Swordman", "SM_MAGNUM",
+                                           1, 99, 99));
+    ASSERT_EQ(1, player->query_skill_level("SM_MAGNUM"));
+    ASSERT_EQ(6, player->learn_skill_point("Swordman", "SM_MAGNUM",
+                                           0, 99, 99));
+
+    // 供 map_d 解析的 splash / ground 分類
+    mapping sm = skill_d->query_by_name("SM_MAGNUM");
+    ASSERT_EQ("Self", sm["target_type"]);
+    ASSERT_EQ(2, skill_d->query_splash_range(sm));  // SplashArea Area
+    ASSERT_EQ("splash", skill_d->query_target_kind(sm));
+    ASSERT_EQ("damage", skill_d->query_effect(sm));
+    mapping pneuma = skill_d->query_by_name("AL_PNEUMA");
+    ASSERT_EQ("Ground", pneuma["target_type"]);
+    ASSERT_EQ(1, skill_d->query_splash_range(pneuma));
+    ASSERT_EQ(10000, pneuma["duration_ms"]);
+    ASSERT_EQ("ground", skill_d->query_target_kind(pneuma));
+    ASSERT_EQ("ground", skill_d->query_effect(pneuma));
+    ASSERT_EQ("single", skill_d->query_target_kind(
+        skill_d->query_by_name("SM_BASH")));
+    ASSERT_EQ(0, skill_d->query_splash_range(
+        skill_d->query_by_name("SM_BASH")));
+    ASSERT_EQ("passive", skill_d->query_target_kind(
+        skill_d->query_by_name("NV_BASIC")));
+
+    // quest Drops：7002 SCORPION -> Scorpion's_Tail Count 1 Rate 5000。
+    // LCG seed 4242 擲出 2643（< 5000，成功）再 9136（失敗）。
+    object quest_d = load_object("/adm/daemons/quest_d");
+    mapping qstate = ([]);
+    ASSERT_EQ(1, quest_d->set_quest(qstate, 7002));
+    quest_d->set_drop_seed(4242);
+    mixed *drops = quest_d->roll_quest_drops(qstate, "SCORPION", ([]));
+    ASSERT_EQ(1, sizeof(drops));
+    ASSERT_EQ(7002, drops[0]["quest_id"]);
+    ASSERT_EQ("Scorpion's_Tail", drops[0]["item"]);
+    ASSERT_EQ(1, drops[0]["count"]);
+    // 串流中下次擲骰失敗；重新 seed 重現成功
+    ASSERT_EQ(0, sizeof(quest_d->roll_quest_drops(qstate, "SCORPION",
+                                                  ([]))));
+    quest_d->set_drop_seed(4242);
+    ASSERT_EQ(1, sizeof(quest_d->roll_quest_drops(qstate, "scorpion",
+                                                  ([]))));
+    // 錯誤 mob：不消耗擲骰
+    quest_d->set_drop_seed(4242);
+    ASSERT_EQ(0, sizeof(quest_d->roll_quest_drops(qstate, "PORING",
+                                                  ([]))));
+    ASSERT_EQ(4242, quest_d->query_drop_seed());
+    // 持有上限：已持有 Count -> 不授予、不擲骰
+    ASSERT_EQ(0, sizeof(quest_d->roll_quest_drops(qstate, "SCORPION",
+        ([ "Scorpion's_Tail": 1 ]))));
+    ASSERT_EQ(4242, quest_d->query_drop_seed());
+    // 已完成 quest 不擲骰
+    ASSERT_EQ(1, quest_d->complete_quest(qstate, 7002));
+    ASSERT_EQ(0, sizeof(quest_d->roll_quest_drops(qstate, "SCORPION",
+                                                  ([]))));
+    ASSERT_EQ(1, quest_d->erase_quest(qstate, 7002));
+    ASSERT_EQ(1, quest_d->set_quest(qstate, 7002));
+
+    // Rate 邊界 + 同次呼叫上限，經暫時 def 變更
+    mapping def = quest_d->query_quest(7002);
+    mixed *saved_drops = def["drops"];
+    def["drops"] = ({ ([ "mob": "SCORPION", "item": "Scorpion's_Tail",
+                         "count": 5, "rate": 0 ]) });
+    quest_d->set_drop_seed(4242);
+    ASSERT_EQ(0, sizeof(quest_d->roll_quest_drops(qstate, "SCORPION",
+                                                  ([]))));
+    def["drops"] = ({ ([ "mob": "SCORPION", "item": "Scorpion's_Tail",
+                         "count": 1, "rate": 10000 ]),
+                      ([ "mob": "SCORPION", "item": "Scorpion's_Tail",
+                         "count": 1, "rate": 10000 ]) });
+    quest_d->set_drop_seed(4242);
+    // 兩項目永遠成功，但 Count 1 封頂總授予
+    ASSERT_EQ(1, sizeof(quest_d->roll_quest_drops(qstate, "SCORPION",
+                                                  ([]))));
+    def["drops"] = saved_drops;
+
+    // player-object 形式自行讀 quest 狀態 + 持有計數
+    ASSERT_EQ(1, quest_d->set_quest(player->query_quests(), 7002));
+    quest_d->set_drop_seed(4242);
+    ASSERT_EQ(1, sizeof(quest_d->on_kill_drops(player, "SCORPION")));
+    player->add_item("Scorpion's_Tail", 1);
+    quest_d->set_drop_seed(4242);
+    ASSERT_EQ(0, sizeof(quest_d->on_kill_drops(player, "SCORPION")));
+    quest_d->set_drop_seed(4242);
+    // 繁中委託 7004（清剿綠棉蟲 x3）
+    ASSERT_EQ("清剿綠棉蟲", quest_d->query_quest(7004)["title"]);
+    ASSERT_EQ(3, quest_d->quest_goal(7004));
+
+    // ---- 增益技能真結算：SC 對映/素質加成/持續/到期移除 ----
+    mapping bless = skill_d->query_status_effect(
+        skill_d->query_by_name("AL_BLESSING"), 5);
+    ASSERT_EQ("SC_BLESSING", bless["sc"]);
+    ASSERT_EQ(60000, bless["duration_ms"]);
+    ASSERT_EQ(5, bless["bonus"]["str"]);
+    ASSERT_EQ(5, bless["bonus"]["dex"]);
+    ASSERT_EQ(5, bless["bonus"]["int"]);
+    mapping agi = skill_d->query_status_effect(
+        skill_d->query_by_name("AL_INCAGI"), 10);
+    ASSERT_EQ("SC_INCREASEAGI", agi["sc"]);
+    ASSERT_EQ(12, agi["bonus"]["agi"]);   // 2 + 等級
+    mapping endure = skill_d->query_status_effect(
+        skill_d->query_by_name("SM_ENDURE"), 3);
+    ASSERT_EQ("SC_ENDURE", endure["sc"]);
+    ASSERT_EQ(3, endure["bonus"]["defense"]);
+    mapping cure = skill_d->query_status_effect(
+        skill_d->query_by_name("AL_CURE"), 1);
+    ASSERT_EQ(0, cure["sc"]);
+    ASSERT(member_array("SC_POISON", cure["remove"]) >= 0);
+    ASSERT_EQ(0, skill_d->query_status_effect(
+        skill_d->query_by_name("AL_HEAL"), 1));
+    // 施加到角色：素質/衍生加成進彙總池、HP 不變（不是 heal）、
+    // 到期 prune 後加成消失
+    object buffed = clone_object("/clone/player");
+    buffed->setup_char(([ "char_id": 910020, "name": "BuffTester",
+                          "hp": 50, "max_hp": 100, "exp": 0, "job": 4,
+                          "inventory": ([]), "skills": ([]) ]));
+    int str_before = buffed->query_stat("str");
+    int atk_before = buffed->query_equip_bonus()["attack"];
+    buffed->apply_status(bless["sc"], bless["bonus"], time() + 60);
+    ASSERT_EQ(str_before + 5, buffed->query_stat("str"));
+    // STR+5 折算 attack+5，DEX+5 折算 hit+5
+    ASSERT_EQ(atk_before + 5, buffed->query_equip_bonus()["attack"]);
+    ASSERT_EQ(5, buffed->query_equip_bonus()["hit"]);
+    ASSERT_EQ(50, buffed->query_hp());
+    buffed->apply_status(agi["sc"], agi["bonus"], time() + 60);
+    ASSERT_EQ(12, buffed->query_status_bonus()["agi"]);
+    ASSERT_EQ(12, buffed->query_equip_bonus()["flee"]);  // AGI 折算
+    // 到期：以未來時鐘查，兩者皆被 prune、加成歸零
+    mapping expired = buffed->query_status_bonus_at(time() + 61);
+    ASSERT_EQ(0, expired["str"]);
+    ASSERT_EQ(0, expired["agi"]);
+    ASSERT_EQ(0, sizeof(buffed->query_status_effects()));
+    ASSERT_EQ(str_before, buffed->query_stat("str"));
+
+    // ---- SU_/SH_ 骨架 id 真表校準形狀 ----
+    // 骨架登錄 14 筆（SU 10 + SH 4），報告彙總一致
+    ASSERT_EQ(14, sizeof(skill_d->query_skeleton_skill_ids()));
+    ASSERT_EQ(1, skill_d->is_skeleton_skill("SU_PICKYPECK"));
+    ASSERT_EQ(1, skill_d->is_skeleton_skill("SH_HOGOGONG_STRIKE"));
+    ASSERT_EQ(0, skill_d->is_skeleton_skill("SM_BASH"));
+    mapping report = skill_d->calibration_report();
+    ASSERT_EQ(14, report["total"]);
+    ASSERT_EQ(14, report["calibrated"] + report["pending"] +
+              report["not_loaded"]);
+    ASSERT_EQ(14, sizeof(report["entries"]));
+    ASSERT_EQ(14, report["calibrated"]);
+    // 匯入真表列（假真 id 5901）自動以 aegis 對映校準：
+    // override 登記、舊骨架索引移除、報告標 calibrated
+    int conflicts_before = report["conflict_count"];
+    ASSERT_EQ(1, skill_d->add_rows(({ ([
+        "Id": 5901, "Name": "SU_PICKYPECK",
+        "Description": "啄擊", "MaxLevel": 5,
+        "TargetType": "Attack" ]) })));
+    ASSERT_EQ(5901, skill_d->query_skill_id_override(
+        "SU_PICKYPECK"));
+    ASSERT_EQ(5901, skill_d->query_skill_id("SU_PICKYPECK"));
+    ASSERT_EQ("SU_PICKYPECK",
+              skill_d->query_skill(5901)["name"]);
+    ASSERT_EQ(0, skill_d->query_skill(5033));
+    report = skill_d->calibration_report();
+    int picky_calibrated = 0;
+    foreach (mixed entry in report["entries"])
+        if (entry["aegis"] == "SU_PICKYPECK") {
+            ASSERT_EQ(5033, entry["skeleton_id"]);
+            ASSERT_EQ(5901, entry["current_id"]);
+            ASSERT_EQ("import", entry["source"]);
+            picky_calibrated = entry["status"] == "calibrated";
+        }
+    ASSERT_EQ(1, picky_calibrated);
+    // 重載 sample 骨架列不打回骨架序號（override 優先）
+    ASSERT_EQ(1, skill_d->add_rows(({ ([
+        "Id": 5033, "Name": "SU_PICKYPECK",
+        "Description": "啄擊", "MaxLevel": 5,
+        "TargetType": "Attack" ]) })));
+    ASSERT_EQ(5901, skill_d->query_skill_id("SU_PICKYPECK"));
+    // 衝突偵測：真 id 被佔用整列跳過、不覆寫既有定義
+    ASSERT_EQ(0, skill_d->add_rows(({ ([
+        "Id": 5901, "Name": "SU_CN_METEOR",
+        "Description": "貓薄荷隕石", "MaxLevel": 5,
+        "TargetType": "Ground" ]) })));
+    ASSERT_EQ(5028, skill_d->query_skill_id("SU_CN_METEOR"));
+    ASSERT_EQ("SU_PICKYPECK",
+              skill_d->query_skill(5901)["name"]);
+    ASSERT(skill_d->calibration_report()["conflict_count"] >
+           conflicts_before);
+    // override 撞既有定義/他人 override 回 0 不更動
+    ASSERT_EQ(0, skill_d->set_skill_id_override(
+        "SU_CN_METEOR", 5901));
+    ASSERT_EQ(5028, skill_d->query_skill_id_override(
+        "SU_CN_METEOR"));
+    // 批量校準 API（只登記 id、不匯入定義）+ 持久形狀往返
+    mapping calib = skill_d->calibrate_skill_ids(({
+        ([ "Id": 5902, "Name": "SH_HOGOGONG_STRIKE" ]),
+        ([ "Id": 5902, "Name": "SH_HOGOGONG_STRIKE" ]),
+        ([ "Id": 5038, "Name": "SU_TUNABELLY" ]),
+        ([ "Id": 5, "Name": "SM_BASH" ]) }));
+    ASSERT_EQ(3, calib["scanned"]);
+    ASSERT_EQ(1, calib["calibrated"]);
+    ASSERT_EQ(1, calib["already"]);
+    ASSERT_EQ(5902, skill_d->query_skill_id("SH_HOGOGONG_STRIKE"));
+    mapping table = skill_d->skill_id_override_table();
+    ASSERT_EQ(1, table["version"]);
+    ASSERT_EQ(5901, table["overrides"]["SU_PICKYPECK"]);
+    ASSERT_EQ(5033, table["skeleton"]["SU_PICKYPECK"]);
+    mapping loaded = skill_d->load_skill_id_override_table(table);
+    ASSERT_EQ(1, loaded["ok"]);
+    ASSERT(loaded["applied"] >= 2);
+    // 還原骨架狀態（set 回骨架 id 再清除 + 重載 sample
+    // 恢復完整定義），不污染其他測試
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SU_PICKYPECK", 5033));
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SU_PICKYPECK", 0));
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SH_HOGOGONG_STRIKE", 5437));
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SH_HOGOGONG_STRIKE", 0));
+    skill_d->load_yaml("/data/skill_db_sample.yml");
+    ASSERT_EQ(5033, skill_d->query_skill_id("SU_PICKYPECK"));
+    ASSERT_EQ(5437, skill_d->query_skill_id("SH_HOGOGONG_STRIKE"));
+    ASSERT_EQ(0, skill_d->query_skill(5901));
+}

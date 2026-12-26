@@ -1,0 +1,60 @@
+// Arrays, loops, callsub/callfunc, input, labels, OnInit (hand-written
+// rAthena-shape samples for tools/npc_script_parse.py).
+
+-	script	F_Reward	-1,{
+	.@amount = getarg(0);
+	if (.@amount <= 0) return 0;
+	getitem 512, .@amount;
+	return .@amount;
+}
+
+prontera,64,60,4	script	Collector	102,{
+	mes "[Collector]";
+	setarray .@items[0], 909, 938, 512;
+	setarray .@names$[0], "Jellopy", "Sticky Mucus", "Apple";
+	.@total = 0;
+	for (.@i = 0; .@i < getarraysize(.@items); .@i++) {
+		.@n = countitem(.@items[.@i]);
+		mes .@names$[.@i] + ": " + .@n;
+		.@total += .@n;
+	}
+	mes "Total collectibles: " + .@total;
+	next;
+	mes "How many Apples do you want?";
+	input .@want;
+	if (.@want < 1 || .@want > 10) {
+		mes "Between 1 and 10, please.";
+		close;
+		end;
+	}
+	.@given = callfunc("F_Reward", .@want);
+	mes "Gave you " + .@given + " Apples.";
+	callsub L_Farewell;
+	end;
+L_Farewell:
+	mes "Come again!";
+	close;
+	return;
+OnInit:
+	set $CollectorReady, 1;
+	end;
+}
+
+prontera,66,60,4	script	Warper	103,{
+	mes "[Warper]";
+	mes "Where to?";
+	next;
+	menu "Field",L_field,"Stay here",-;
+	mes "Suit yourself.";
+	close;
+	end;
+L_field:
+	if (Zeny < 100) {
+		mes "You need 100 zeny.";
+		close;
+		end;
+	}
+	set Zeny, Zeny - 100;
+	warp "prt_fild08", 50, 90;
+	end;
+}

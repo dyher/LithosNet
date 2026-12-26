@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Console host for desktop/server platforms:
+       linux-x64, linux-arm64, win-x64, win-arm64 (self-contained publish). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>neolith-sharp</AssemblyName>
+    <RootNamespace>NeolithSharp.Host</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NeolithSharp\NeolithSharp.Core.csproj" />
+    <!-- Bundled native SQLite (e_sqlite3) for every RID so db_* efuns do
+         not depend on a system libsqlite3/winsqlite3 being present. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.10" />
+  </ItemGroup>
+
+</Project>

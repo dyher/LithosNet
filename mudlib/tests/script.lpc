@@ -1,0 +1,423 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 通用 script 引擎 efun（MMORPG.md "npc script 執行"）：driver
+// 解析/編譯/執行 C 式對話語言；指令意義
+// 為此物件的 script_command handler（LPC），變數 store 為
+// 每次執行傳入的 LPC mapping。
+
+mixed *log;        // ({ ({ name, args }), ... }) handler 呼叫 log
+mapping char_vars;
+mapping acct_vars;
+mapping glob_vars;
+mapping temp_vars;
+mapping npc_vars;      // caller "." store（可觀察）
+mapping func_vars;     // F_TestStore 自身的 "." store
+
+mixed script_command(int session, string name, mixed *args, mixed data,
+                     mixed *refs) {
+    log += ({ ({ name, args }) });
+    switch (name) {
+        case "mes": return 0;
+        case "next": return ([ "suspend": 1, "prompt": "next" ]);
+        case "close": return ([ "suspend": 1, "prompt": "close" ]);
+        case "menu": return ([ "suspend": 1, "prompt": args ]);
+        case "select": return ([ "suspend": 1, "prompt": args ]);
+        case "input": return ([ "suspend": 1, "prompt": args ]);
+        case "end": return ([ "end": 1 ]);
+        case "getitem": return args[1];
+        case "countitem": return 3;
+        case "rand": return sizeof(args) > 1 ? args[0] : 7;
+        case "strcharinfo": return "Hero";
+        case "boom": return ([ "error": "kaboom" ]);
+        // handler 指令被已註冊同名全域函式
+        // 遮蔽（引擎先解析函式）
+        case "f_testshadow": return -1;
+        case "currentprobe": {
+            mapping cur = mmorpg_script_current(session);
+            return cur ? cur["function"] : "?";
+        }
+        // 變數參照寫回：fillxy 寫 args 0..2、
+        // fillidx 寫 indexed 變數、badref 試圖
+        // 寫 value 引數（引擎必須報錯）
+        case "fillxy":
+            if (!mapp(refs[0]) || !mapp(refs[1]) ||
+                refs[1]["index"] != -1)
+                return ([ "error": "bad refs metadata" ]);
+            return ([ "value": 1, "refs": ([
+                0: "prontera", 1: 123, 2: 45 ]) ]);
+        case "fillidx":
+            return ([ "value": refs[0]["index"],
+                      "refs": ([ 0: 99 ]) ]);
+        case "badref":
+            return ([ "value": 0, "refs": ([ 0: 1 ]) ]);
+        default: return ([ "error": "unsupported command " + name ]);
+    }
+}
+
+mapping ctx() {
+    return ([
+        "vars": ([ "char": char_vars, "account": acct_vars,
+                   "global": glob_vars, "temp": temp_vars,
+                   "npc": npc_vars ]),
+        "prefixes": ([ ".@": "scope", ".": "npc", "@": "temp",
+                       "##": "account", "#": "account",
+                       "$@": "temp", "$": "global", "": "char" ]),
+        // F_TestStore 以自身 "." store 執行
+        "call_stores": ([ "f_teststore":
+                          ([ "npc": func_vars ]) ]),
+        "constants": ([ "Job_Novice": 0, "Job_Swordsman": 1,
+                        "bc_all": 0 ]),
+        "data": "ctx-data",
+    ]);
+}
+
+mapping run_src(string src) {
+    int id = mmorpg_script_compile(src);
+    return mmorpg_script_run(id, this_object(), ctx());
+}
+
+void do_tests() {
+    log = ({});
+    char_vars = ([]);
+    acct_vars = ([]);
+    glob_vars = ([]);
+    temp_vars = ([]);
+    npc_vars = ([]);
+    func_vars = ([]);
+
+    // parse info：label/指令收集、壞來源回報
+    mapping info = mmorpg_script_parse(
+        "mes \"hi\";\nnext;\nL_a:\n close;\n end;\n");
+    ASSERT_EQ(1, info["ok"]);
+    ASSERT(member_array("mes", info["commands"]) >= 0);
+    ASSERT(member_array("L_a", info["labels"]) >= 0);
+    info = mmorpg_script_parse("mes \"unterminated;\n");
+    ASSERT_EQ(0, info["ok"]);
+    ASSERT(info["line"] >= 1);
+    info = mmorpg_script_parse("goto L_missing;\n");
+    ASSERT_EQ(0, info["ok"]);
+
+    // 運算 / 字串 / 控制流 / array，經 return 結束
+    mapping r = run_src(
+        ".@x = 2 + 3 * 4;\n" +
+        ".@s$ = \"n=\" + .@x;\n" +
+        "setarray .@a[0], 10, 20, 30;\n" +
+        ".@sum = 0;\n" +
+        "for (.@i = 0; .@i < getarraysize(.@a); .@i++)\n" +
+        "    .@sum += .@a[.@i];\n" +
+        "if (.@sum == 60 && .@s$ == \"n=14\") return .@sum;\n" +
+        "return -1;\n");
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(60, r["value"]);
+
+    // while / switch fallthrough / ternary / logic short-circuit
+    r = run_src(
+        ".@i = 0; .@hits = 0;\n" +
+        "while (.@i < 5) { .@i++; if (.@i == 3) continue; .@hits++; }\n" +
+        "switch (.@hits) {\n" +
+        "  case 4: .@hits += 10;\n" +
+        "  case 14: .@hits += 1; break;\n" +
+        "  default: .@hits = -1;\n" +
+        "}\n" +
+        "return .@hits + (1 || boom()) + (0 && boom());\n");
+    ASSERT_EQ(16, r["value"]);   // 15 + 1 + 0，boom 永不分發
+
+    // 變數 scope：char/account/global 持久於 LPC store、
+    // .@ 為 frame-local、常數透讀
+    r = run_src(
+        "QuestStep = 2;\n" +
+        "#AccountFlag = 5;\n" +
+        "$GlobalCount++;\n" +
+        "@TempVal = 9;\n" +
+        ".NpcVal = 4;\n" +
+        ".@local = Job_Swordsman;\n" +
+        "return QuestStep + #AccountFlag + $GlobalCount + @TempVal" +
+        " + .NpcVal + .@local;\n");
+    ASSERT_EQ(22, r["value"]);
+    ASSERT_EQ(2, char_vars["QuestStep"]);
+    ASSERT_EQ(5, acct_vars["#AccountFlag"]);
+    ASSERT_EQ(1, glob_vars["$GlobalCount"]);
+    ASSERT_EQ(9, temp_vars["@TempVal"]);
+
+    // 字串變數強制轉換、未設定預設值
+    r = run_src(
+        ".@s$ = 42;\n" +
+        "if (UnsetVar == 0 && UnsetStr$ == \"\") return .@s$;\n" +
+        "return \"bad\";\n");
+    ASSERT_EQ("42", r["value"]);
+
+    // 帶 getarg 的 callsub、callfunc 到具名 script
+    mmorpg_script_compile(
+        "return getarg(0) * getargcount();\n",
+        ([ "name": "F_Triple" ]));
+    r = run_src(
+        ".@v = callsub(L_Double, 21);\n" +
+        ".@w = callfunc(\"F_Triple\", 5, 6, 7);\n" +
+        "return .@v + .@w;\n" +
+        "L_Double:\n" +
+        "    return getarg(0) * 2;\n");
+    ASSERT_EQ(57, r["value"]);   // 42 + 5*3
+
+    // 對話 suspend/resume：mes -> next -> menu -> label 跳轉
+    log = ({});
+    r = run_src(
+        "mes \"[Guide]\";\n" +
+        "mes \"Hello \" + strcharinfo(0) + \"!\";\n" +
+        "next;\n" +
+        "menu \"Potion\",L_pot,\"Bye\",L_bye;\n" +
+        "L_pot:\n" +
+        "    getitem 501, 1;\n" +
+        "    mes \"Got it x\" + countitem(501);\n" +
+        "    close;\n" +
+        "    end;\n" +
+        "L_bye:\n" +
+        "    mes \"Bye.\";\n" +
+        "    close;\n" +
+        "    end;\n");
+    ASSERT_EQ("suspended", r["status"]);
+    ASSERT_EQ("next", r["prompt"]);
+    ASSERT_EQ(4, sizeof(log));           // mes, strcharinfo, mes, next
+    ASSERT_EQ("Hello Hero!", log[2][1][0]);
+    int session = r["session"];
+    r = mmorpg_script_resume(session, 0);      // next ack -> menu prompt
+    ASSERT_EQ("suspended", r["status"]);
+    ASSERT_EQ(({ "Potion", "Bye" }), r["prompt"]);
+    r = mmorpg_script_resume(session, 1);      // 選 Potion
+    ASSERT_EQ("suspended", r["status"]);
+    ASSERT_EQ("close", r["prompt"]);
+    r = mmorpg_script_resume(session, 0);      // close ack -> end
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(0, sizeof(mmorpg_script_sessions()));
+
+    // select() 在表達式中途 suspend；input 於 resume 時賦值
+    r = run_src(
+        "switch (select(\"One:Two\")) {\n" +
+        "  case 1: .@x = 10; break;\n" +
+        "  case 2: .@x = 20; break;\n" +
+        "}\n" +
+        "input .@n;\n" +
+        "return .@x + .@n;\n");
+    ASSERT_EQ("suspended", r["status"]);
+    session = r["session"];
+    r = mmorpg_script_resume(session, 2);
+    ASSERT_EQ("suspended", r["status"]);       // 現等待 input
+    r = mmorpg_script_resume(session, 5);
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(25, r["value"]);
+
+    // menu '-' fall through；goto；set 陳述形式
+    r = run_src(
+        "menu \"Stay\",-,\"Leave\",L_leave;\n" +
+        "set .@x, 1;\n" +
+        "goto L_done;\n" +
+        "L_leave:\n" +
+        "    set .@x, 2;\n" +
+        "L_done:\n" +
+        "    return .@x;\n");
+    session = r["session"];
+    r = mmorpg_script_resume(session, 1);
+    ASSERT_EQ(1, r["value"]);
+
+    // handler 錯誤與不支援指令浮現為 script 錯誤
+    r = run_src("boom;\n");
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "kaboom") >= 0);
+    r = run_src("nosuchcommand 1, 2;\n");
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "unsupported command") >= 0);
+
+    // step limit 停止無限迴圈
+    mapping c = ctx();
+    c["max_steps"] = 1000;
+    int id = mmorpg_script_compile("while (1) { .@x++; }\n");
+    r = mmorpg_script_run(id, this_object(), c);
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "step limit") >= 0);
+
+    // 關閉 suspended session 清理它（disconnect 路徑）
+    r = run_src("next;\nend;\n");
+    ASSERT_EQ("suspended", r["status"]);
+    ASSERT_EQ(1, mmorpg_script_close(r["session"]));
+    ASSERT_EQ(0, sizeof(mmorpg_script_sessions()));
+
+    // entry label（OnInit 式）自 script 中途開始
+    id = mmorpg_script_compile(
+        "return 1;\nOnInit:\n    $Inited = 1;\n    return 2;\n");
+    c = ctx();
+    c["entry"] = "OnInit";
+    r = mmorpg_script_run(id, this_object(), c);
+    ASSERT_EQ(2, r["value"]);
+    ASSERT_EQ(1, glob_vars["$Inited"]);
+
+    // array builtin：setarray literal、copyarray、deletearray、
+    // cleararray、setd/getd
+    r = run_src(
+        "setarray .@a[0], { 1, 2, 3, 4 };\n" +
+        "copyarray .@b[0], .@a[1], 2;\n" +
+        "deletearray .@a[0], 1;\n" +
+        "cleararray .@b[0], 9, 2;\n" +
+        "setd(\"DynVar\", 77);\n" +
+        "return .@a[0] * 1000 + .@b[0] * 100 + .@b[1] * 10" +
+        " + getd(\"DynVar\") - 77;\n");
+    ASSERT_EQ(2990, r["value"]);   // a={2,3,4} b={9,9}
+
+    // 變數參照：handler 寫回一般與
+    // indexed caller 變數；value 引數不帶 ref
+    r = run_src(
+        "fillxy .@map$, .@x, .@y;\n" +
+        "setarray .@a[0], 1, 2, 3;\n" +
+        ".@idx = fillidx(.@a[1]);\n" +
+        "if (.@map$ == \"prontera\" && .@x == 123 && .@y == 45 &&" +
+        "    .@a[1] == 99 && .@idx == 1) return .@x + .@y;\n" +
+        "return -1;\n");
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(168, r["value"]);
+    // char-scope 變數寫回持久於 LPC store
+    r = run_src("fillxy SavedMap$, SavedX, SavedY;\nreturn SavedX;\n");
+    ASSERT_EQ(123, r["value"]);
+    ASSERT_EQ("prontera", char_vars["SavedMap$"]);
+    // 寫非變數引數為 script 錯誤
+    r = run_src("badref 42;\n");
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "not a variable") >= 0);
+
+    // 真 npc 樹量測批語法：callfunc 括號形、for set、巢狀
+    // function、數字開頭變數、條件串接、動態 setarray 索引、
+    // set getarg/getd、指令三元首參數
+    int fid = mmorpg_script_compile(
+        "function Helper { return getarg(0) + 1; }\n" +
+        "return callfunc(\"Helper\", 41);\n");
+    r = mmorpg_script_run(fid, this_object(), ctx());
+    ASSERT_EQ(42, r["value"]);
+    r = run_src(
+        ".@sum = 0;\n" +
+        "for (set .@i,1; .@i <= 4; set .@i,.@i+1) .@sum += .@i;\n" +
+        "$050320_record = .@sum;\n" +
+        "if (.@sum == 10) && ($050320_record == 10) " +
+        "    setarray .@a[.@i], 7, 8;\n" +
+        "return .@sum * 100 + .@a[5] * 10 + .@a[6];\n");
+    ASSERT_EQ(1078, r["value"]);
+    r = run_src(
+        "set getd(\"Dyn2\"), 5;\n" +
+        "setarray getd(\"DynArr[0]\"), 3, 4;\n" +
+        "return getd(\"Dyn2\") + getd(\"DynArr[1]\");\n");
+    ASSERT_EQ(9, r["value"]);
+    // set getarg 寫回呼叫者參數（callsub 形狀）
+    r = run_src(
+        ".@out = callsub(S_Set, 1);\n" +
+        "return .@out;\n" +
+        "S_Set:\n" +
+        "    set getarg(0), 99;\n" +
+        "    return getarg(0);\n");
+    ASSERT_EQ(99, r["value"]);
+    // 指令括號首參數 + 逗號續接與三元首參數解析
+    mapping pi = mmorpg_script_parse(
+        "heal (100-10),(50-5);\n" +
+        "getexp (checkre(3))?900:9000,0;\n" +
+        "input(.@x);\n" +
+        "set(.@y, 3);\n");
+    ASSERT_EQ(1, pi["ok"]);
+
+    // ---- 跨檔自訂函式：全域註冊 + 直接呼叫解析 ----
+    // function script 形狀以 "function":1 編譯註冊；呼叫端在
+    // 另一支 script 直接呼叫（括號形/裸名形/指令形）、callfunc，
+    // 名稱不分大小寫，getarg/回傳值穿越邊界。
+    int probe_id = mmorpg_script_compile(
+        ".@n = getarg(0, 10);\n" +
+        "set getarg(0), .@n + 1;\n" +
+        "return getarg(0) * 2;\n",
+        ([ "name": "F_TestProbe", "function": 1 ]));
+    ASSERT_EQ(probe_id,
+              mmorpg_script_functions()["f_testprobe"]);
+    r = run_src(
+        ".@a = F_TestProbe(20);\n" +       // 括號形（運算式）
+        ".@b = f_testprobe(1);\n" +        // 不分大小寫
+        ".@c = callfunc(\"F_TESTPROBE\", 2);\n" +
+        "F_TestProbe 3;\n" +               // 指令形（回傳丟棄）
+        "return .@a * 10000 + .@b * 100 + .@c;\n");
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(420406, r["value"]);   // 42 / 4 / 6
+    // 裸名形（無參數、無括號）與缺省 getarg
+    mmorpg_script_compile(
+        "return getarg(0, 10) + 5;\n",
+        ([ "name": "F_TestBare", "function": 1 ]));
+    r = run_src("F_TestBare;\nreturn F_TestBare();\n");
+    ASSERT_EQ(15, r["value"]);
+    // 未註冊的直接呼叫仍走 handler 並明確 error，不假裝成功
+    r = run_src("return F_TestNoSuch(1);\n");
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "unsupported command") >= 0);
+    r = run_src("return callfunc(\"F_TestNoSuch\", 1);\n");
+    ASSERT_EQ("error", r["status"]);
+    ASSERT(strsrch(r["error"], "not compiled/registered") >= 0);
+    // 全域函式遮蔽同名 handler 指令；遞迴直接呼叫
+    mmorpg_script_compile("return 7;\n",
+        ([ "name": "F_TestShadow", "function": 1 ]));
+    r = run_src("return F_TestShadow();\n");
+    ASSERT_EQ(7, r["value"]);        // handler 回 -1，函式優先
+    mmorpg_script_compile(
+        "if (getarg(0) <= 1) return 1;\n" +
+        "return getarg(0) * F_TestFact(getarg(0) - 1);\n",
+        ([ "name": "F_TestFact", "function": 1 ]));
+    r = run_src("return F_TestFact(5);\n");
+    ASSERT_EQ(120, r["value"]);
+    // "." 變數 store 隨全域函式切換：函式自己的 .count 累計，
+    // 呼叫者的 .count 不受影響；函式內本地 function 繼承之
+    mmorpg_script_compile(
+        "function Bump { .count++; return .count; }\n" +
+        "return Bump();\n",
+        ([ "name": "F_TestStore", "function": 1 ]));
+    r = run_src(
+        ".count = 100;\n" +
+        ".@a = F_TestStore();\n" +
+        ".@b = F_TestStore();\n" +
+        "return .@a * 1000 + .@b * 10 + (.count == 100);\n");
+    ASSERT_EQ(1021, r["value"]);     // 函式 store 1,2；呼叫者仍 100
+    ASSERT_EQ(2, func_vars[".count"]);
+    ASSERT_EQ(100, npc_vars[".count"]);
+    // 對話 suspend 穿越函式邊界：next 在函式內暫停，resume 後
+    // 回傳值回到呼叫端運算式
+    mmorpg_script_compile(
+        "mes \"in function\";\nnext;\nreturn 5;\n",
+        ([ "name": "F_TestTalk", "function": 1 ]));
+    r = run_src(".@v = F_TestTalk();\nreturn .@v + 1;\n");
+    ASSERT_EQ("suspended", r["status"]);
+    ASSERT_EQ("next", r["prompt"]);
+    r = mmorpg_script_resume(r["session"], 0);
+    ASSERT_EQ("ended", r["status"]);
+    ASSERT_EQ(6, r["value"]);
+    // mmorpg_script_current：函式內回函式名，頂層回 ""
+    mmorpg_script_compile("return currentprobe();\n",
+        ([ "name": "F_TestCurrent", "function": 1 ]));
+    r = run_src(
+        ".@in$ = F_TestCurrent();\n" +
+        ".@top$ = currentprobe();\n" +
+        "if (.@in$ == \"F_TestCurrent\" && .@top$ == \"\")\n" +
+        "    return 1;\nreturn 0;\n");
+    ASSERT_EQ(1, r["value"]);
+
+    // 本地 function：宣告在前、定義在後，直接呼叫解析；
+    // 本地定義遮蔽同名全域函式與 handler 指令，僅限本 script
+    mmorpg_script_compile("return 1;\n",
+        ([ "name": "F_TestLocalShadow", "function": 1 ]));
+    r = run_src(
+        "function F_TestLocalShadow;\n" +
+        ".@a = F_TestLocalShadow();\n" +
+        "F_TestLocalShadow;\n" +
+        "return .@a;\n" +
+        "function F_TestLocalShadow { return 2; }\n");
+    ASSERT_EQ(2, r["value"]);        // 本地優先於全域
+    r = run_src("return F_TestLocalShadow();\n");
+    ASSERT_EQ(1, r["value"]);        // 其他 script 用全域
+    r = run_src(
+        "function mes { return 7; }\n" +
+        "return mes();\n");
+    ASSERT_EQ(7, r["value"]);        // 本地優先於 handler
+    // parse info 列出本地 function 定義（小寫）
+    pi = mmorpg_script_parse(
+        "function Helper { return 1; }\nreturn Helper();\n");
+    ASSERT_EQ(1, pi["ok"]);
+    ASSERT(member_array("helper", pi["functions"]) >= 0);
+    ASSERT(member_array("helper", pi["commands"]) >= 0);
+}

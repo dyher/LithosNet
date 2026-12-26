@@ -1,0 +1,8 @@
+// 協定差分範例：把本檔複製改名為 protocol_conf.txt（同目錄）
+// 才會生效；預設只有範例檔，server 用 demo 協定。
+// 手機 APK 無法設環境變數時，用這個檔切真 RO client 協定
+// （roBrowser 對接）：改名後重啟 server 即可。
+// 環境變數 NEOLITH_PROTOCOL 等優先序高於本檔。
+// roBrowser 對接不要設 packet_keys（不支援混淆）。
+protocol: ro
+packetver: 20211103

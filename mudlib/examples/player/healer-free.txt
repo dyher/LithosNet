@@ -1,0 +1,18 @@
+// 範例：免費治療師（複製改名即用；不自動載入）
+// 學到的指令：mes / next / close / percentheal
+prontera,150,180,4	script	治療師#範例	4_F_SISTER,{
+	mes "[治療師]";
+	mes "願光芒照耀你。";
+	mes "需要治療嗎？";
+	next;
+	if (select("請治療我:不用了") == 2) {
+		mes "[治療師]";
+		mes "路上小心。";
+		close;
+	}
+	percentheal 100,100;
+	specialeffect2 EF_HEAL;
+	mes "[治療師]";
+	mes "已經完全恢復了。";
+	close;
+}

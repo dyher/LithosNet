@@ -1,0 +1,1221 @@
+// 玩家交易 / 露天商店 / 郵件 daemon（ES2 adm/daemons 扁平
+// 佈局）。規則與上限全在 LPC：battle_config（稅/上限/格數）
+// + item_d check_transfer（綁定/Trade/NoMail 等限制）；
+// driver 不含遊戲概念。封包在 adm/protocols.lpc、handler
+// 在 map_d，本檔只做規則與狀態（可單元測試）。
+//
+// 託管模型（防詐/防遺失）：放入交易/攤位/郵件的物品與
+// zeny 立即自背包扣除進託管（escrow），不在原背包可
+// 重複使用。交易任一改動重置雙方確認；雙方確認鎖定後
+// 才原子交換（先全檢：綁定/負重/背包格/zeny 上限，
+// 任一不過整筆不動、保持鎖定可取消）。取消/拒絕/斷線
+// 全額退回原主。
+//
+// 持久化：郵件、「待退回佇列」、離線攤位 offline_shops
+// 與拍賣 auctions 存 /data/trade.o；託管快照
+// escrow_snapshot 每次異動落盤——process 重啟時未完成
+// 交易/線上攤位託管自動轉入待退回佇列，玩家下次進圖
+// 由 map_d 呼叫 claim_returns 領回（不遺失）。離線攤位
+// 與拍賣本身即持久化託管，不進 escrow_snapshot（避免
+// 重啟重複退回）；拍賣出價 zeny 託管在 auction 紀錄內。
+// 交易 session/邀請/線上攤位為執行期狀態：賣家斷線
+// 只收線上攤（退回待退回佇列），離線攤（autotrade
+// 形狀，set_shop_offline 轉換）保留續賣，買家在賣家
+// 離線時購買、得款扣稅進 pending_returns。
+// 多 process：本機權威（同 social_d 誠實缺口，node
+// topic 路由未接；remote 不落盤避免 split-brain，
+// 離線攤/拍賣在 remote 僅記憶體、重啟遺失，同郵件）。
+//
+// entry 形狀（交易/攤位/郵件附件共用）：
+//   ([ "aegis":, "count":, "uid": 0=堆疊, "inst": 實例或 0,
+//      "price": 露天單價（僅攤位） ])
+
+mapping mails;            // mail_id -> mail record（持久化）
+int next_mail_id;
+mapping pending_returns;  // char_id -> ([ "items":, "zeny": ])
+mapping escrow_snapshot;  // char_id -> 同上（託管快照）
+mapping offline_shops;    // seller char_id -> shop（持久化）
+mapping auctions;         // auction_id -> auction（持久化）
+int next_auction_id;
+nosave mapping trade_invites;  // char_id -> ([ from, expires ])
+nosave mapping sessions;       // session_id -> session
+nosave mapping session_of;     // char_id -> session_id
+nosave int next_session_id;
+nosave mapping shops;          // seller char_id -> shop
+nosave int remote;
+
+string save_path() { return "/data/trade"; }
+object bc() { return load_object("/adm/battle_config"); }
+object item_d() { return load_object("/adm/daemons/item_d"); }
+mapping err(int code, string msg) {
+    return ([ "ok": 0, "code": code, "error": msg ]);
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+}
+
+void create() {
+    mails = ([]);
+    next_mail_id = 1;
+    pending_returns = ([]);
+    escrow_snapshot = ([]);
+    offline_shops = ([]);
+    auctions = ([]);
+    next_auction_id = 1;
+    trade_invites = ([]);
+    sessions = ([]);
+    session_of = ([]);
+    next_session_id = 1;
+    shops = ([]);
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    if (!remote && file_size(save_path() + ".o") > 0 &&
+        restore_object(save_path())) {
+        trade_invites = ([]);
+        sessions = ([]);
+        session_of = ([]);
+        next_session_id = 1;
+        shops = ([]);
+        if (!mapp(mails)) mails = ([]);
+        if (!mapp(pending_returns)) pending_returns = ([]);
+        // 舊存檔相容：離線攤/拍賣欄位缺鍵時補空表，
+        // next_auction_id 缺失或不合法時自既有最大 id 推算
+        if (!mapp(offline_shops)) offline_shops = ([]);
+        if (!mapp(auctions)) auctions = ([]);
+        if (!intp(next_auction_id) || next_auction_id < 1) {
+            next_auction_id = 1;
+            foreach (mixed aid in keys(auctions))
+                if (intp(aid) && aid >= next_auction_id)
+                    next_auction_id = aid + 1;
+        }
+        // 重啟：未完成託管轉待退回（不遺失）
+        if (mapp(escrow_snapshot))
+            foreach (mixed char_id in keys(escrow_snapshot))
+                merge_return(char_id, escrow_snapshot[char_id]);
+        escrow_snapshot = ([]);
+        write("[trade] restored mails=" + sizeof(mails) +
+              " returns=" + sizeof(pending_returns) +
+              " offline_shops=" + sizeof(offline_shops) +
+              " auctions=" + sizeof(auctions) + "\n");
+        persist();
+    }
+}
+
+void merge_return(int char_id, mapping bundle) {
+    if (!mapp(bundle)) return;
+    mapping cur = pending_returns[char_id];
+    if (!cur) cur = ([ "items": ({}), "zeny": 0 ]);
+    if (arrayp(bundle["items"]))
+        cur["items"] += bundle["items"];
+    cur["zeny"] += bundle["zeny"] ? bundle["zeny"] : 0;
+    pending_returns[char_id] = cur;
+}
+
+// 託管快照重建（交易雙方 + 線上攤位賣家）並落盤。
+// 離線攤位與拍賣已持久化在 offline_shops/auctions，
+// 不進快照，避免重啟時重複退回同一批託管物；呼叫本
+// 函式仍會 persist()，離線攤/拍賣異動藉此一併落盤。
+void snapshot_escrow() {
+    escrow_snapshot = ([]);
+    foreach (mixed id in keys(sessions)) {
+        mapping s = sessions[id];
+        add_snapshot(s["a"], s["a_items"], s["a_zeny"]);
+        add_snapshot(s["b"], s["b_items"], s["b_zeny"]);
+    }
+    foreach (mixed seller in keys(shops))
+        add_snapshot(seller, shops[seller]["items"], 0);
+    persist();
+}
+void add_snapshot(int char_id, mixed *items, int zeny) {
+    if (!sizeof(items) && !zeny) return;
+    mapping cur = escrow_snapshot[char_id];
+    if (!cur) cur = ([ "items": ({}), "zeny": 0 ]);
+    cur["items"] += items;
+    cur["zeny"] += zeny;
+    escrow_snapshot[char_id] = cur;
+}
+
+// ---- 通用 entry 工具 -------------------------------------------------
+
+int entry_weight(mapping entry) {
+    mapping item = item_d()->query_by_aegis(entry["aegis"]);
+    return item ? item["weight"] * entry["count"] : 0;
+}
+int entries_weight(mixed *entries) {
+    int total = 0;
+    foreach (mixed e in entries) total += entry_weight(e);
+    return total;
+}
+// 接收 entries 需新增的背包格：實例每件 1 格；堆疊新種類
+// 1 格（已有同種類或 entries 內重複只計一次）。
+int entries_slots_needed(object player, mixed *entries) {
+    int slots = 0;
+    mapping seen = ([]);
+    mapping stack = player->query_stack_inventory();
+    foreach (mixed e in entries) {
+        if (e["uid"]) { slots++; continue; }
+        if (stack[e["aegis"]] || seen[e["aegis"]]) continue;
+        seen[e["aegis"]] = 1;
+        slots++;
+    }
+    return slots;
+}
+// code: 20 背包已滿 21 超重 22 zeny 超上限
+mapping can_receive(object player, mixed *entries, int zeny) {
+    if (player->query_bag_slots() +
+        entries_slots_needed(player, entries) >
+        player->query_bag_capacity())
+        return err(20, "背包空間不足");
+    object script_d = load_object("/adm/daemons/script_d");
+    if (script_d->inventory_weight(player) +
+        entries_weight(entries) > script_d->max_weight(player))
+        return err(21, "負重不足");
+    if (zeny > 0 && player->query_zeny() + zeny >
+        bc()->query("max_zeny"))
+        return err(22, "zeny 超過持有上限");
+    return ([ "ok": 1 ]);
+}
+
+// 自背包取 entry 進託管（先全檢後扣除，失敗不動背包）。
+// uid 指定實例；裝備無 uid 時取未穿著精煉低者 count 件
+// （回多個 entry）；堆疊取 count。kind 給 check_transfer
+// （"trade"/"mail"/"auction"；露天同 trade 限制）。
+// 誠實缺口：item_d check_transfer 尚未對映 kind
+// "auction" -> NoAuction flag（flag 為 0 只查綁定/穿著/
+// 到期），拍賣的 NoAuction 由 auction_create 自行補查
+// item trade 表；item_d 補上對映後該補查可移除。
+// code: 1 數量不合法 2 物品不足 3 限制拒絕（綁定/Trade）
+//       4 未知物品
+mapping take_entries(object player, object to_player, string aegis,
+                     int count, int uid, string kind) {
+    mapping item = item_d()->query_by_aegis(aegis);
+    if (!item) return err(4, "未知物品");
+    if (uid) {
+        mapping inst = player->query_instance(uid);
+        if (!inst || inst["aegis"] != aegis)
+            return err(2, "背包物品不足");
+        mapping check = item_d()->check_transfer(
+            inst, player, to_player, kind);
+        if (!check["ok"]) return err(3, check["error"]);
+        mapping taken = player->take_instance(uid);
+        return ([ "ok": 1, "entries": ({ ([
+            "aegis": aegis, "count": 1, "uid": uid,
+            "inst": taken ]) }) ]);
+    }
+    if (count <= 0) return err(1, "數量不合法");
+    if (item_d()->is_instance_item(item)) {
+        mixed *pool = player->unworn_instances_of(aegis);
+        if (sizeof(pool) < count) {
+            if (sizeof(player->instances_of(aegis)) >= count)
+                return err(3, "穿著中的裝備不可移交，請先卸下");
+            return err(2, "背包物品不足");
+        }
+        // 精煉低者優先（保護高精煉件不被誤選）
+        mixed *picked = ({});
+        while (sizeof(picked) < count) {
+            mapping best = 0;
+            foreach (mixed inst in pool)
+                if (member_array(inst, picked) < 0 &&
+                    (!best || inst["refine"] < best["refine"]))
+                    best = inst;
+            picked += ({ best });
+        }
+        foreach (mixed inst in picked) {
+            mapping check = item_d()->check_transfer(
+                inst, player, to_player, kind);
+            if (!check["ok"]) return err(3, check["error"]);
+        }
+        mixed *entries = ({});
+        foreach (mixed inst in picked) {
+            mapping taken = player->take_instance(inst["uid"]);
+            entries += ({ ([ "aegis": aegis, "count": 1,
+                             "uid": taken["uid"],
+                             "inst": taken ]) });
+        }
+        return ([ "ok": 1, "entries": entries ]);
+    }
+    if (player->query_item_count(aegis) < count)
+        return err(2, "背包物品不足");
+    mapping check = item_d()->check_transfer(
+        ([ "aegis": aegis, "bound": "none" ]),
+        player, to_player, kind);
+    if (!check["ok"]) return err(3, check["error"]);
+    player->add_item(aegis, -count);
+    return ([ "ok": 1, "entries": ({ ([
+        "aegis": aegis, "count": count, "uid": 0, "inst": 0 ]) }) ]);
+}
+
+void give_entries(object player, mixed *entries) {
+    foreach (mixed e in entries) {
+        if (e["uid"] && mapp(e["inst"]))
+            player->add_instance(e["inst"]);
+        else
+            player->add_item(e["aegis"], e["count"]);
+    }
+}
+
+// 待退回領取（map_d 進圖呼叫；背包/負重不足時保留佇列）。
+mapping claim_returns(object player) {
+    int char_id = player->query_char_id();
+    mapping bundle = pending_returns[char_id];
+    if (!bundle) return ([ "ok": 1, "items": 0, "zeny": 0 ]);
+    mapping can = can_receive(player, bundle["items"],
+                              bundle["zeny"]);
+    if (!can["ok"]) return can;
+    give_entries(player, bundle["items"]);
+    if (bundle["zeny"]) player->gain_zeny(bundle["zeny"]);
+    map_delete(pending_returns, char_id);
+    persist();
+    return ([ "ok": 1, "items": sizeof(bundle["items"]),
+              "zeny": bundle["zeny"] ]);
+}
+int query_pending_returns() { return sizeof(pending_returns); }
+
+// ---- 玩家交易 --------------------------------------------------------
+// code: 1 已在交易中 2 對方在交易中 3 無邀請/過期 4 不在交易
+//       5 已鎖定不可改動 6 格數已滿 7 zeny 不足/不合法
+//       8 對方拒絕/取消（通知用） 9 自己邀請自己
+//       10 雙方未確認 20/21/22 接收檢查（見 can_receive）
+
+int in_trade(int char_id) { return session_of[char_id] ? 1 : 0; }
+mapping session_of_char(int char_id) {
+    int id = session_of[char_id];
+    return id ? sessions[id] : 0;
+}
+
+mapping invite_trade(object from_player, object to_player) {
+    int from_id = from_player->query_char_id();
+    int to_id = to_player->query_char_id();
+    if (from_id == to_id) return err(9, "不可與自己交易");
+    if (in_trade(from_id)) return err(1, "你已在交易中");
+    if (in_trade(to_id)) return err(2, "對方已在交易中");
+    trade_invites[to_id] = ([
+        "from": from_id, "from_name": from_player->query_name(),
+        "expires": time() + bc()->query("invite_ttl_sec") ]);
+    return ([ "ok": 1, "from": from_id, "to": to_id ]);
+}
+mapping pending_trade_invite(int char_id) {
+    mapping inv = trade_invites[char_id];
+    if (!inv || inv["expires"] <= time()) return 0;
+    return inv;
+}
+mapping decline_trade(int char_id) {
+    mapping inv = pending_trade_invite(char_id);
+    map_delete(trade_invites, char_id);
+    if (!inv) return err(3, "沒有待回覆的交易邀請");
+    return ([ "ok": 1, "from": inv["from"] ]);
+}
+
+// 接受邀請建立 session（雙方 player 物件由 map_d 傳入，
+// 本檔不持有物件參照進持久化；session 內以 char_id 為鍵，
+// 交換時 map_d 傳入雙方物件——見 confirm_trade 簽名）。
+mapping accept_trade(object player, object from_player) {
+    int char_id = player->query_char_id();
+    mapping inv = pending_trade_invite(char_id);
+    if (!inv) return err(3, "沒有待回覆的交易邀請");
+    if (inv["from"] != from_player->query_char_id())
+        return err(3, "邀請者不符");
+    if (in_trade(char_id)) return err(1, "你已在交易中");
+    if (in_trade(inv["from"])) return err(2, "對方已在交易中");
+    map_delete(trade_invites, char_id);
+    int id = next_session_id++;
+    sessions[id] = ([
+        "id": id, "a": inv["from"], "b": char_id,
+        "a_name": from_player->query_name(),
+        "b_name": player->query_name(),
+        "a_items": ({}), "b_items": ({}),
+        "a_zeny": 0, "b_zeny": 0,
+        "a_lock": 0, "b_lock": 0, "created": time() ]);
+    session_of[inv["from"]] = id;
+    session_of[char_id] = id;
+    return ([ "ok": 1, "session": sessions[id] ]);
+}
+
+string side_of(mapping s, int char_id) {
+    return s["a"] == char_id ? "a" : s["b"] == char_id ? "b" : 0;
+}
+void reset_locks(mapping s) { s["a_lock"] = 0; s["b_lock"] = 0; }
+
+// 放物品進託管；任一改動重置雙方確認（防詐）。
+mapping trade_add_item(object player, object other, string aegis,
+                       int count, int uid) {
+    mapping s = session_of_char(player->query_char_id());
+    if (!s) return err(4, "不在交易中");
+    string side = side_of(s, player->query_char_id());
+    if (s[side + "_lock"]) return err(5, "已確認鎖定，不可改動");
+    int want = uid ? 1 : count;
+    if (sizeof(s[side + "_items"]) + want >
+        bc()->query("trade_max_items"))
+        return err(6, "交易格數已滿");
+    mapping r = take_entries(player, other, aegis, count, uid,
+                             "trade");
+    if (!r["ok"]) return r;
+    s[side + "_items"] += r["entries"];
+    reset_locks(s);
+    snapshot_escrow();
+    return ([ "ok": 1, "session": s, "entries": r["entries"] ]);
+}
+
+// 設定託管 zeny（差額自背包扣/退；改動重置確認）。
+mapping trade_set_zeny(object player, int zeny) {
+    mapping s = session_of_char(player->query_char_id());
+    if (!s) return err(4, "不在交易中");
+    string side = side_of(s, player->query_char_id());
+    if (s[side + "_lock"]) return err(5, "已確認鎖定，不可改動");
+    if (zeny < 0 || zeny > bc()->query("max_zeny"))
+        return err(7, "zeny 數量不合法");
+    int cur = s[side + "_zeny"];
+    if (zeny > cur && !player->spend_zeny(zeny - cur))
+        return err(7, "zeny 不足");
+    if (zeny < cur) player->gain_zeny(cur - zeny);
+    s[side + "_zeny"] = zeny;
+    reset_locks(s);
+    snapshot_escrow();
+    return ([ "ok": 1, "session": s ]);
+}
+
+// 取回自己託管的一格（uid 或堆疊 aegis 全取回；重置確認）。
+mapping trade_remove_item(object player, string aegis, int uid) {
+    mapping s = session_of_char(player->query_char_id());
+    if (!s) return err(4, "不在交易中");
+    string side = side_of(s, player->query_char_id());
+    if (s[side + "_lock"]) return err(5, "已確認鎖定，不可改動");
+    mixed *items = s[side + "_items"];
+    for (int i = 0; i < sizeof(items); i++) {
+        mapping e = items[i];
+        if (uid ? e["uid"] != uid
+                : (e["uid"] || e["aegis"] != aegis)) continue;
+        s[side + "_items"] = items[0..i-1] + items[i+1..];
+        give_entries(player, ({ e }));
+        reset_locks(s);
+        snapshot_escrow();
+        return ([ "ok": 1, "session": s ]);
+    }
+    return err(2, "交易欄無此物品");
+}
+
+// 確認鎖定；雙方皆鎖定即原子交換（全檢不過不交換、
+// 保持鎖定，任一方可取消退回）。稅：trade_tax 自收到
+// zeny 扣除（預設 0）。
+mapping confirm_trade(object player, object other) {
+    mapping s = session_of_char(player->query_char_id());
+    if (!s) return err(4, "不在交易中");
+    string side = side_of(s, player->query_char_id());
+    s[side + "_lock"] = 1;
+    if (!s["a_lock"] || !s["b_lock"])
+        return ([ "ok": 1, "locked": 1, "done": 0,
+                  "session": s ]);
+    object pa = side == "a" ? player : other;
+    object pb = side == "a" ? other : player;
+    // 全檢：接收空間/負重/zeny 上限 + 逐件限制複檢
+    mapping can_a = can_receive(pa, s["b_items"], s["b_zeny"]);
+    if (!can_a["ok"]) return can_a + ([ "session": s ]);
+    mapping can_b = can_receive(pb, s["a_items"], s["a_zeny"]);
+    if (!can_b["ok"]) return can_b + ([ "session": s ]);
+    foreach (mixed e in s["a_items"]) {
+        mapping check = item_d()->check_transfer(
+            e["uid"] ? e["inst"]
+                     : ([ "aegis": e["aegis"], "bound": "none" ]),
+            pa, pb, "trade");
+        if (!check["ok"]) return err(3, check["error"]);
+    }
+    foreach (mixed e in s["b_items"]) {
+        mapping check = item_d()->check_transfer(
+            e["uid"] ? e["inst"]
+                     : ([ "aegis": e["aegis"], "bound": "none" ]),
+            pb, pa, "trade");
+        if (!check["ok"]) return err(3, check["error"]);
+    }
+    int tax_a = bc()->tax_of(s["b_zeny"], "trade_tax");
+    int tax_b = bc()->tax_of(s["a_zeny"], "trade_tax");
+    give_entries(pa, s["b_items"]);
+    give_entries(pb, s["a_items"]);
+    if (s["b_zeny"] - tax_a > 0)
+        pa->gain_zeny(s["b_zeny"] - tax_a);
+    if (s["a_zeny"] - tax_b > 0)
+        pb->gain_zeny(s["a_zeny"] - tax_b);
+    int other_id = side == "a" ? s["b"] : s["a"];
+    map_delete(session_of, s["a"]);
+    map_delete(session_of, s["b"]);
+    map_delete(sessions, s["id"]);
+    snapshot_escrow();
+    write("[trade] done a=" + s["a"] + " b=" + s["b"] + "\n");
+    return ([ "ok": 1, "locked": 1, "done": 1, "session": s,
+              "other": other_id, "tax": tax_a + tax_b ]);
+}
+
+// 取消交易：雙方託管全額退回（player/other 任一可為
+// 離線方物件缺席——缺席方進待退回佇列，斷線路徑用）。
+mapping cancel_trade(int char_id, object player, object other) {
+    mapping s = session_of_char(char_id);
+    if (!s) return err(4, "不在交易中");
+    string side = side_of(s, char_id);
+    object pa = side == "a" ? player : other;
+    object pb = side == "a" ? other : player;
+    return_bundle(s["a"], pa, s["a_items"], s["a_zeny"]);
+    return_bundle(s["b"], pb, s["b_items"], s["b_zeny"]);
+    int other_id = side == "a" ? s["b"] : s["a"];
+    map_delete(session_of, s["a"]);
+    map_delete(session_of, s["b"]);
+    map_delete(sessions, s["id"]);
+    snapshot_escrow();
+    return ([ "ok": 1, "other": other_id, "session": s ]);
+}
+void return_bundle(int char_id, object player, mixed *items,
+                   int zeny) {
+    if (!sizeof(items) && !zeny) return;
+    if (player) {
+        give_entries(player, items);
+        if (zeny) player->gain_zeny(zeny);
+    } else {
+        merge_return(char_id,
+                     ([ "items": items, "zeny": zeny ]));
+        persist();
+    }
+}
+
+// 斷線清理：取消交易（對方線上物件由 map_d 傳入退回，
+// 自己進待退回佇列——物件即將銷毀不可直接退）、收
+// 線上攤（離線攤保留續賣，不在此收）、清邀請。回傳
+// 需通知的對方 char_id（0 = 無）。
+int on_disconnect(int char_id, object other) {
+    map_delete(trade_invites, char_id);
+    int notify = 0;
+    if (in_trade(char_id)) {
+        mapping r = cancel_trade(char_id, 0, other);
+        notify = r["other"] ? r["other"] : 0;
+    }
+    if (shops[char_id]) close_shop(char_id, 0);
+    // offline_shops[char_id] 刻意保留（離線擺攤續賣）
+    return notify;
+}
+
+// ---- 露天商店（vending，含離線擺攤）--------------------------------
+// 線上攤在 shops（執行期、斷線收攤退回、託管進
+// escrow_snapshot）；離線攤在 offline_shops（持久化、
+// 斷線保留、不進快照）。set_shop_offline 在兩者間搬移
+// 同一 shop 紀錄（items 託管不變、"offline" 旗標同步）。
+// query_shop/query_shops 涵蓋兩者；shop_add/remove/buy/
+// close 對兩者皆可用（賣家本人操作離線攤須已登入，
+// 轉回線上或直接收攤皆可）。購買原子：先全檢（買家
+// zeny/空間/負重/上限、攤位存量）後扣款移交，賣家
+// 得款扣 vending_tax——賣家線上物件存在時直接入帳，
+// seller_player 為 0（賣家離線）時得款進 pending_returns
+// 待其進圖領回；售罄自動下架（攤位保留空攤至收攤，
+// client 以 count 0 顯示售罄）。
+// code: 1 已有攤位 2 無攤位 3 價格不合法 4 存量不足
+//       5 zeny 不足 6 格數已滿 7 不可買自己攤位
+//       20/21/22 接收檢查
+
+// 線上或離線攤（同一賣家至多一攤，open/set_offline 把關）。
+mapping shop_of(int seller_id) {
+    return shops[seller_id] ? shops[seller_id]
+                            : offline_shops[seller_id];
+}
+mapping query_shop(int seller_id) { return shop_of(seller_id); }
+mixed *query_shops() {
+    mixed *out = ({});
+    foreach (mixed id in keys(shops)) out += ({ shops[id] });
+    foreach (mixed id in keys(offline_shops))
+        if (!shops[id]) out += ({ offline_shops[id] });
+    return out;
+}
+int query_offline_shop_count() { return sizeof(offline_shops); }
+
+// 線上攤轉離線（persist，斷線後續賣）/ 離線攤轉回線上
+// （託管改進 escrow_snapshot）。已在目標狀態回 ok 冪等；
+// 無攤位 code 2。轉換不動 items/價格/位置欄位。
+mapping set_shop_offline(object player, int on) {
+    if (!player) return err(2, "沒有露天商店");
+    int char_id = player->query_char_id();
+    if (on) {
+        if (offline_shops[char_id])
+            return ([ "ok": 1, "shop": offline_shops[char_id],
+                      "offline": 1 ]);
+        mapping shop = shops[char_id];
+        if (!shop) return err(2, "你沒有露天商店");
+        shop["offline"] = 1;
+        shop["offline_since"] = time();
+        offline_shops[char_id] = shop;
+        map_delete(shops, char_id);
+        // 快照重建排除離線攤並 persist（兩者同一次落盤）
+        snapshot_escrow();
+        return ([ "ok": 1, "shop": shop, "offline": 1 ]);
+    }
+    if (shops[char_id])
+        return ([ "ok": 1, "shop": shops[char_id],
+                  "offline": 0 ]);
+    mapping shop = offline_shops[char_id];
+    if (!shop) return err(2, "你沒有露天商店");
+    shop["offline"] = 0;
+    map_delete(shop, "offline_since");
+    shops[char_id] = shop;
+    map_delete(offline_shops, char_id);
+    snapshot_escrow();
+    return ([ "ok": 1, "shop": shop, "offline": 0 ]);
+}
+
+mapping open_shop(object player, string title, string map,
+                  int x, int y) {
+    int char_id = player->query_char_id();
+    if (shop_of(char_id)) return err(1, "你已有露天商店");
+    if (in_trade(char_id)) return err(1, "交易中不可擺攤");
+    shops[char_id] = ([
+        "seller": char_id, "name": player->query_name(),
+        "title": title && title != "" ? title : "露天商店",
+        "map": map, "x": x, "y": y, "items": ({}),
+        "created": time(), "offline": 0 ]);
+    return ([ "ok": 1, "shop": shops[char_id] ]);
+}
+
+// 上架：物品進託管定價（實例逐件、堆疊整批一格）。
+mapping shop_add_item(object player, string aegis, int count,
+                      int uid, int price) {
+    mapping shop = shop_of(player->query_char_id());
+    if (!shop) return err(2, "你沒有露天商店");
+    if (price <= 0 || price > bc()->query("vending_max_price"))
+        return err(3, "價格不合法");
+    int want = uid ? 1 : count;
+    if (sizeof(shop["items"]) + want >
+        bc()->query("vending_max_items"))
+        return err(6, "攤位格數已滿");
+    mapping r = take_entries(player, 0, aegis, count, uid,
+                             "trade");
+    if (!r["ok"]) return r;
+    foreach (mixed e in r["entries"]) e["price"] = price;
+    shop["items"] += r["entries"];
+    snapshot_escrow();
+    return ([ "ok": 1, "shop": shop, "entries": r["entries"] ]);
+}
+
+// 下架一格退回賣家（uid 或堆疊 aegis）。
+mapping shop_remove_item(object player, string aegis, int uid) {
+    mapping shop = shop_of(player->query_char_id());
+    if (!shop) return err(2, "你沒有露天商店");
+    mixed *items = shop["items"];
+    for (int i = 0; i < sizeof(items); i++) {
+        mapping e = items[i];
+        if (uid ? e["uid"] != uid
+                : (e["uid"] || e["aegis"] != aegis)) continue;
+        shop["items"] = items[0..i-1] + items[i+1..];
+        give_entries(player, ({ e }));
+        snapshot_escrow();
+        return ([ "ok": 1, "shop": shop ]);
+    }
+    return err(4, "攤位無此物品");
+}
+
+// 收攤：未售全退（player 缺席進待退回佇列）；線上與
+// 離線攤皆可收（on_disconnect 只對線上攤呼叫本函式）。
+mapping close_shop(int char_id, object player) {
+    mapping shop = shop_of(char_id);
+    if (!shop) return err(2, "沒有露天商店");
+    return_bundle(char_id, player, shop["items"], 0);
+    map_delete(shops, char_id);
+    map_delete(offline_shops, char_id);
+    snapshot_escrow();
+    return ([ "ok": 1, "shop": shop ]);
+}
+
+// 購買：uid 指定實例一件；堆疊以 aegis+count（可部分買，
+// 餘量留攤）。seller_player 為賣家線上物件時得款直接
+// 入帳；為 0（賣家離線，含離線攤）時可照常購買，得款
+// 扣稅進 pending_returns 待賣家進圖領回。check_transfer
+// 的賣家物件可為 0（item_d 只查實例本身與買家綁定）。
+// 回含 "proceeds" 賣家實得、"seller_offline" 0/1。
+mapping shop_buy(object buyer, object seller_player,
+                 int seller_id, string aegis, int count, int uid) {
+    mapping shop = shop_of(seller_id);
+    if (!shop) return err(2, "攤位不存在");
+    if (buyer->query_char_id() == seller_id)
+        return err(7, "不可購買自己的攤位");
+    mapping entry = 0;
+    int idx = -1;
+    for (int i = 0; i < sizeof(shop["items"]); i++) {
+        mapping e = shop["items"][i];
+        if (uid ? e["uid"] == uid
+                : (!e["uid"] && e["aegis"] == aegis)) {
+            entry = e; idx = i; break;
+        }
+    }
+    if (!entry) return err(4, "攤位無此物品");
+    int want = uid ? 1 : count;
+    if (want <= 0 || want > entry["count"])
+        return err(4, "攤位存量不足");
+    int total = entry["price"] * want;
+    if (buyer->query_zeny() < total) return err(5, "zeny 不足");
+    mapping bought = ([ "aegis": entry["aegis"], "count": want,
+                        "uid": entry["uid"],
+                        "inst": entry["inst"] ]);
+    mapping can = can_receive(buyer, ({ bought }), 0);
+    if (!can["ok"]) return can;
+    mapping check = item_d()->check_transfer(
+        entry["uid"] ? entry["inst"]
+                     : ([ "aegis": aegis, "bound": "none" ]),
+        seller_player, buyer, "trade");
+    if (!check["ok"]) return err(3, check["error"]);
+    // 原子移交：扣買家、給物品、賣家得款扣稅、攤位扣量。
+    // 全檢已畢，此後無失敗路徑（離線得款 merge 後由
+    // snapshot_escrow 的 persist 一併落盤）。
+    buyer->spend_zeny(total);
+    give_entries(buyer, ({ bought }));
+    int tax = bc()->tax_of(total, "vending_tax");
+    int proceeds = total - tax;
+    if (seller_player)
+        seller_player->gain_zeny(proceeds);
+    else if (proceeds > 0)
+        merge_return(seller_id,
+                     ([ "items": ({}), "zeny": proceeds ]));
+    int remaining = entry["count"] - want;
+    if (want >= entry["count"])
+        shop["items"] = shop["items"][0..idx-1] +
+                        shop["items"][idx+1..];
+    else
+        entry["count"] -= want;
+    snapshot_escrow();
+    write("[trade] vending " + buyer->query_name() + " bought " +
+          entry["aegis"] + " x" + want + " for " + total +
+          "z tax=" + tax +
+          (seller_player ? "" : " (seller offline)") + "\n");
+    return ([ "ok": 1, "shop": shop, "total": total,
+              "tax": tax, "proceeds": proceeds,
+              "seller_offline": seller_player ? 0 : 1,
+              "uid": entry["uid"],
+              "remaining": remaining ]);
+}
+
+// ---- 拍賣 ------------------------------------------------------------
+// 真結算託管模型：上架物品進 auction 紀錄託管（持久化），
+// 出價 zeny 託管在紀錄（high_bid），被超價者全額退回
+// pending_returns（本檔不知對方線上物件，一律待領回，
+// 同一出價者自我加價只扣差額、不繞 pending）。成交稅
+// auction_tax 自賣家得款扣；上架費 auction_fee 上架時
+// 扣、取消/流標不退。到期由 map_d tick 呼叫
+// auction_settle_expired(now) 結算：得標物與賣家得款皆
+// 進 pending_returns（進圖 claim_returns 領回），流標
+// 退物賣家 pending。達一口價（bid 金額 >= buyout 或
+// auction_buyout）立即成交：買家物件在場，物品直接
+// 入背包（先 can_receive 全檢），賣家得款扣稅進 pending。
+// 原子性：每操作先全檢（參數/存量/限制/zeny/空間）
+// 後才扣，失敗不動背包與紀錄。
+// NoAuction：check_transfer kind "auction" 查綁定/穿著/
+// 到期；item_d 尚未對映 NoAuction flag（見 take_entries
+// 註記），本段自行補查 item trade 表。
+// auction 紀錄：([ "id":, "seller":, "seller_name":,
+//   "aegis":, "count":, "uid": 首件 uid 或 0, "items": entries,
+//   "start_price":, "buyout_price": 0=無一口價,
+//   "current_price": 目前最高出價（無出價 0）,
+//   "high_bidder":, "high_bid":, "bids": 出價次數,
+//   "created":, "expires":, "status": active/sold/expired/
+//   cancelled, "winner":, "sold_price":, "tax":, "proceeds": ])
+// 結算/取消後紀錄保留供 query_auction 查詢（items 清空
+// 防重複給物）；紀錄不自動清除，量大時需運維清理
+// （誠實缺口，未建模保留期）。
+// code: 1 參數不合法（價格/時長） 2 拍賣不存在
+//       3 限制拒絕（綁定/NoAuction） 4 物品不足/未知物品
+//       5 zeny 不足 6 出價低於門檻 7 不可對自己拍賣出價
+//       8 已有出價不可取消 9 非賣家不可取消
+//       10 無一口價 11 已結算/已過期 12 無出價不可提前結標
+//       20/21/22 接收檢查
+
+mapping query_auction(int auction_id) {
+    return auctions[auction_id];
+}
+// 進行中拍賣（依 id 升序）；已結算紀錄不列。
+mixed *query_auctions() {
+    mixed *out = ({});
+    foreach (mixed id in sort_array(keys(auctions), 1))
+        if (auctions[id]["status"] == "active")
+            out += ({ auctions[id] });
+    return out;
+}
+int query_auction_count() { return sizeof(query_auctions()); }
+
+// 最低下一出價：無出價為起標價；有出價為現價 +
+// max(100, 現價 1%)。
+int auction_min_bid(mapping a) {
+    if (!a["high_bidder"]) return a["start_price"];
+    int inc = a["high_bid"] / 100;
+    if (inc < 100) inc = 100;
+    return a["high_bid"] + inc;
+}
+
+// 上架：物品託管 + 扣上架費。duration_sec 須 >0 且不超過
+// auction_max_hours；buyout_price 0 = 無一口價，否則
+// 須 >= start_price。uid 指定實例一件；無 uid 堆疊取
+// count、實例型取 count 件（精煉低者優先，同 take_entries）。
+mapping auction_create(object player, string aegis, int count,
+                       int uid, int start_price,
+                       int buyout_price, int duration_sec) {
+    mapping item = item_d()->query_by_aegis(aegis);
+    if (!item) return err(4, "未知物品");
+    if (start_price <= 0 || start_price > bc()->query("max_zeny"))
+        return err(1, "起標價不合法");
+    if (buyout_price < 0 ||
+        (buyout_price > 0 && buyout_price < start_price))
+        return err(1, "一口價不可低於起標價");
+    int max_sec = bc()->query("auction_max_hours") * 3600;
+    if (duration_sec <= 0 || duration_sec > max_sec)
+        return err(1, "刊登時長不合法（上限 " +
+                   bc()->query("auction_max_hours") + " 小時）");
+    if (!uid && count <= 0) return err(1, "數量不合法");
+    // NoAuction 補查（item_d kind 對映缺口，見段首註記）
+    mapping trade = mapp(item["trade"]) ? item["trade"] : ([]);
+    if (trade["NoAuction"])
+        return err(3, "此物品不可拍賣（NoAuction）");
+    int fee = bc()->query("auction_fee");
+    if (player->query_zeny() < fee)
+        return err(5, "zeny 不足（上架費 " + fee + "）");
+    // 全檢畢：取物進託管（check_transfer "auction" 在
+    // take_entries 內先檢後扣），再扣上架費；扣費意外
+    // 失敗時退物回背包，不留半套狀態。
+    mapping r = take_entries(player, 0, aegis, count, uid,
+                             "auction");
+    if (!r["ok"]) return r;
+    if (fee > 0 && !player->spend_zeny(fee)) {
+        give_entries(player, r["entries"]);
+        return err(5, "zeny 不足（上架費 " + fee + "）");
+    }
+    int id = next_auction_id++;
+    int total_count = 0;
+    foreach (mixed e in r["entries"]) total_count += e["count"];
+    auctions[id] = ([
+        "id": id, "seller": player->query_char_id(),
+        "seller_name": player->query_name(),
+        "aegis": aegis, "count": total_count,
+        "uid": r["entries"][0]["uid"],
+        "items": r["entries"],
+        "start_price": start_price,
+        "buyout_price": buyout_price,
+        "current_price": 0, "high_bidder": 0, "high_bid": 0,
+        "bids": 0, "created": time(),
+        "expires": time() + duration_sec,
+        "status": "active", "winner": 0, "sold_price": 0,
+        "tax": 0, "proceeds": 0 ]);
+    persist();
+    write("[trade] auction " + id + " " + player->query_name() +
+          " listed " + aegis + " x" + total_count +
+          " start=" + start_price + " buyout=" + buyout_price +
+          " fee=" + fee + "\n");
+    return ([ "ok": 1, "auction": auctions[id], "fee": fee,
+              "expires": auctions[id]["expires"] ]);
+}
+
+// 成交結算（內部）：買家物件在場（buyout 路徑）物品
+// 直接給；buyer 為 0（到期結算）物品進 pending。
+// 賣家得款一律扣稅進 pending（不知賣家線上物件）。
+// 呼叫前須完成全檢；本函式只做移交與紀錄更新。
+mapping auction_finish_sale(mapping a, object buyer,
+                            int winner_id, int price) {
+    int tax = bc()->tax_of(price, "auction_tax");
+    int proceeds = price - tax;
+    if (buyer)
+        give_entries(buyer, a["items"]);
+    else
+        merge_return(winner_id,
+                     ([ "items": a["items"], "zeny": 0 ]));
+    if (proceeds > 0)
+        merge_return(a["seller"],
+                     ([ "items": ({}), "zeny": proceeds ]));
+    a["items"] = ({});
+    a["status"] = "sold";
+    a["winner"] = winner_id;
+    a["sold_price"] = price;
+    a["current_price"] = price;
+    a["tax"] = tax;
+    a["proceeds"] = proceeds;
+    a["settled_at"] = time();
+    persist();
+    write("[trade] auction " + a["id"] + " sold to " +
+          winner_id + " for " + price + "z tax=" + tax + "\n");
+    return ([ "ok": 1, "auction": a, "sold": 1,
+              "price": price, "tax": tax,
+              "proceeds": proceeds ]);
+}
+
+// 出價核心（auction_bid / auction_buyout 共用）。
+// amount >= buyout_price（>0）時以一口價成交、只扣
+// 一口價（超額不扣）；最低加價門檻在一口價路徑不適用
+// （一口價本身即成交價）。前最高出價者全額退 pending；
+// 同人自我加價只扣差額。
+mapping auction_do_bid(object player, int auction_id,
+                       int amount, int buyout_only) {
+    mapping a = auctions[auction_id];
+    if (!a) return err(2, "拍賣不存在");
+    if (a["status"] != "active")
+        return err(11, "拍賣已結算");
+    if (a["expires"] <= time())
+        return err(11, "拍賣已過期，待結算");
+    int char_id = player->query_char_id();
+    if (char_id == a["seller"])
+        return err(7, "不可對自己的拍賣出價");
+    int buyout = a["buyout_price"];
+    if (buyout_only && buyout <= 0)
+        return err(10, "此拍賣無一口價");
+    int is_buyout = buyout > 0 && amount >= buyout;
+    int price = is_buyout ? buyout : amount;
+    if (!is_buyout && amount < auction_min_bid(a))
+        return err(6, "出價低於門檻 " + auction_min_bid(a));
+    // 自我加價已託管 high_bid，只需補差額；他人出價全額
+    int already = a["high_bidder"] == char_id
+        ? a["high_bid"] : 0;
+    int due = price - already;
+    if (due < 0) due = 0;
+    if (player->query_zeny() < due)
+        return err(5, "zeny 不足");
+    if (is_buyout) {
+        mapping can = can_receive(player, a["items"], 0);
+        if (!can["ok"]) return can;
+    }
+    // 全檢畢：扣款、退前最高出價、更新紀錄
+    int prev_bidder = a["high_bidder"];
+    int prev_bid = a["high_bid"];
+    if (due > 0) player->spend_zeny(due);
+    mapping refunded = 0;
+    if (prev_bidder && prev_bidder != char_id && prev_bid > 0) {
+        merge_return(prev_bidder,
+                     ([ "items": ({}), "zeny": prev_bid ]));
+        refunded = ([ "char_id": prev_bidder,
+                      "zeny": prev_bid ]);
+    }
+    a["high_bidder"] = char_id;
+    a["high_bidder_name"] = player->query_name();
+    a["high_bid"] = price;
+    a["current_price"] = price;
+    a["bids"]++;
+    a["last_bid_at"] = time();
+    if (is_buyout) {
+        mapping done = auction_finish_sale(a, player, char_id,
+                                           price);
+        done["refunded"] = refunded;
+        done["charged"] = due;
+        return done;
+    }
+    persist();
+    return ([ "ok": 1, "auction": a, "sold": 0,
+              "price": price, "charged": due,
+              "refunded": refunded,
+              "min_next_bid": auction_min_bid(a) ]);
+}
+
+mapping auction_bid(object player, int auction_id, int amount) {
+    if (amount <= 0) return err(6, "出價不合法");
+    return auction_do_bid(player, auction_id, amount, 0);
+}
+mapping auction_buyout(object player, int auction_id) {
+    mapping a = auctions[auction_id];
+    if (!a) return err(2, "拍賣不存在");
+    return auction_do_bid(player, auction_id,
+                          a["buyout_price"], 1);
+}
+
+// 取消：僅賣家且尚無出價；物品直接退回賣家背包（先
+// can_receive 全檢，空間不足保持刊登），上架費不退。
+mapping auction_cancel(object player, int auction_id) {
+    mapping a = auctions[auction_id];
+    if (!a) return err(2, "拍賣不存在");
+    if (a["status"] != "active")
+        return err(11, "拍賣已結算");
+    if (player->query_char_id() != a["seller"])
+        return err(9, "僅賣家可取消拍賣");
+    if (a["high_bidder"])
+        return err(8, "已有出價，不可取消");
+    mapping can = can_receive(player, a["items"], 0);
+    if (!can["ok"]) return can;
+    give_entries(player, a["items"]);
+    a["items"] = ({});
+    a["status"] = "cancelled";
+    a["settled_at"] = time();
+    persist();
+    return ([ "ok": 1, "auction": a ]);
+}
+
+// 提前結標（ro 經典 CZ_AUCTION_REQ_MY_SELL_STOP 形狀）：
+// 僅賣家且已有出價者，以目前最高價立即成交（得標物與
+// 賣家得款扣稅皆進 pending 待領，同到期結算）；無出價
+// 不可提前結標（取消刊登走 auction_cancel）。
+mapping auction_close_early(object player, int auction_id) {
+    mapping a = auctions[auction_id];
+    if (!a) return err(2, "拍賣不存在");
+    if (a["status"] != "active")
+        return err(11, "拍賣已結算");
+    if (player->query_char_id() != a["seller"])
+        return err(9, "僅賣家可提前結標");
+    if (!a["high_bidder"])
+        return err(12, "尚無出價，不可提前結標");
+    return auction_finish_sale(a, 0, a["high_bidder"],
+                               a["high_bid"]);
+}
+
+// 到期結算（map_d tick 呼叫，now 為 epoch，<=0 用 time()）：
+// 有出價者得物（pending）、賣家得款扣稅（pending）；
+// 無出價退物賣家（pending）、status expired。
+// 回 ([ "ok":1, "settled": 筆數, "ids": ({...}) ])。
+mapping auction_settle_expired(int now) {
+    if (now <= 0) now = time();
+    mixed *ids = ({});
+    foreach (mixed id in sort_array(keys(auctions), 1)) {
+        mapping a = auctions[id];
+        if (a["status"] != "active" || a["expires"] > now)
+            continue;
+        if (a["high_bidder"]) {
+            auction_finish_sale(a, 0, a["high_bidder"],
+                                a["high_bid"]);
+        } else {
+            merge_return(a["seller"],
+                         ([ "items": a["items"], "zeny": 0 ]));
+            a["items"] = ({});
+            a["status"] = "expired";
+            a["settled_at"] = now;
+            write("[trade] auction " + id +
+                  " expired unsold, returned to seller\n");
+        }
+        ids += ({ id });
+    }
+    if (sizeof(ids)) persist();
+    return ([ "ok": 1, "settled": sizeof(ids), "ids": ids ]);
+}
+
+// ---- 郵件 ------------------------------------------------------------
+// 寄送物品實例/堆疊/zeny 附件（託管進郵件紀錄持久化）、
+// 收件匣、領取附件、退信（收件者退回/過期自動退回寄件
+// 者）。NoMail/綁定走 check_transfer "mail"。手續費
+// mail_fee 寄送時扣除（退信不退費）。
+// code: 1 收件者不存在 2 附件格數已滿 3 zeny 不合法/不足
+//       4 郵件不存在 5 非收件者 6 已領取/已退回
+//       20/21/22 接收檢查
+
+mapping query_mail(int mail_id) { return mails[mail_id]; }
+int query_mail_count() { return sizeof(mails); }
+
+// 收件匣（未領取優先、新到舊；含已讀未領）。
+mixed *inbox(int char_id) {
+    expire_mails();
+    mixed *out = ({});
+    foreach (mixed id in sort_array(keys(mails), -1)) {
+        mapping m = mails[id];
+        if (m["to_char"] == char_id && !m["claimed"])
+            out += ({ m });
+    }
+    return out;
+}
+// 完整收件匣（含附件已領、待刪除者；rodex 清單形狀，
+// demo 收件匣仍用 inbox 只列未領）。
+mixed *inbox_all(int char_id) {
+    expire_mails();
+    mixed *out = ({});
+    foreach (mixed id in sort_array(keys(mails), -1)) {
+        mapping m = mails[id];
+        if (m["to_char"] == char_id && !m["returned_done"])
+            out += ({ m });
+    }
+    return out;
+}
+int unread_count(int char_id) {
+    int n = 0;
+    foreach (mixed m in inbox(char_id))
+        if (!m["read"]) n++;
+    return n;
+}
+
+// 寄信：entries 已由呼叫端以 take_entries 託管？否——
+// 本函式一站式：items 為 ({ ([aegis,count,uid]), ... })，
+// 逐項全檢後才扣除（任一失敗全退已扣項）。
+mapping send_mail(object sender, int to_char, string to_name,
+                  string title, string body, int zeny,
+                  mixed *items) {
+    if (!to_char) return err(1, "收件者不存在");
+    if (sizeof(items) > bc()->query("mail_max_items"))
+        return err(2, "附件格數已滿");
+    if (zeny < 0 || zeny > bc()->query("mail_max_zeny"))
+        return err(3, "附件 zeny 不合法");
+    int fee = bc()->query("mail_fee");
+    if (sender->query_zeny() < zeny + fee)
+        return err(3, "zeny 不足（含手續費）");
+    mixed *entries = ({});
+    foreach (mixed spec in items) {
+        mapping r = take_entries(sender, 0, spec["aegis"],
+                                 spec["count"], spec["uid"],
+                                 "mail");
+        if (!r["ok"]) {
+            give_entries(sender, entries);
+            return r;
+        }
+        entries += r["entries"];
+    }
+    sender->spend_zeny(zeny + fee);
+    int id = next_mail_id++;
+    mails[id] = ([
+        "id": id, "from_char": sender->query_char_id(),
+        "from_name": sender->query_name(),
+        "to_char": to_char, "to_name": to_name,
+        "title": title && title != "" ? title : "（無標題）",
+        "body": body ? body : "",
+        "zeny": zeny, "items": entries,
+        "created": time(),
+        "expires": time() +
+            bc()->query("mail_expire_days") * 86400,
+        "read": 0, "claimed": 0, "returned": 0 ]);
+    persist();
+    write("[trade] mail " + id + " " + sender->query_name() +
+          " -> " + to_name + " zeny=" + zeny + " items=" +
+          sizeof(entries) + "\n");
+    return ([ "ok": 1, "mail": mails[id], "fee": fee ]);
+}
+
+mapping read_mail(object player, int mail_id) {
+    expire_mails();
+    mapping m = mails[mail_id];
+    if (!m) return err(4, "郵件不存在");
+    if (m["to_char"] != player->query_char_id())
+        return err(5, "非收件者");
+    m["read"] = 1;
+    persist();
+    return ([ "ok": 1, "mail": m ]);
+}
+
+// 領取附件（物品+zeny 一次領；空間/負重/上限不過保留）。
+mapping claim_mail(object player, int mail_id) {
+    expire_mails();
+    mapping m = mails[mail_id];
+    if (!m) return err(4, "郵件不存在");
+    if (m["to_char"] != player->query_char_id())
+        return err(5, "非收件者");
+    if (m["claimed"]) return err(6, "附件已領取");
+    mapping can = can_receive(player, m["items"], m["zeny"]);
+    if (!can["ok"]) return can;
+    give_entries(player, m["items"]);
+    if (m["zeny"]) player->gain_zeny(m["zeny"]);
+    mapping got = ([ "items": m["items"], "zeny": m["zeny"] ]);
+    m["items"] = ({});
+    m["zeny"] = 0;
+    m["claimed"] = 1;
+    m["zeny_claimed"] = 1;
+    m["items_claimed"] = 1;
+    m["read"] = 1;
+    persist();
+    return ([ "ok": 1, "mail": m, "got": got ]);
+}
+
+// 分開領取 zeny（rodex CZ_REQ_ZENY_FROM_MAIL 形狀；
+// 物品附件保留。兩邊都領完 claimed 才成立，可刪信）。
+mapping claim_mail_zeny(object player, int mail_id) {
+    expire_mails();
+    mapping m = mails[mail_id];
+    if (!m) return err(4, "郵件不存在");
+    if (m["to_char"] != player->query_char_id())
+        return err(5, "非收件者");
+    if (m["claimed"] || m["zeny_claimed"] || !m["zeny"])
+        return err(6, "zeny 附件已領取或不存在");
+    mapping can = can_receive(player, ({}), m["zeny"]);
+    if (!can["ok"]) return can;
+    int got = m["zeny"];
+    player->gain_zeny(got);
+    m["zeny"] = 0;
+    m["zeny_claimed"] = 1;
+    if (!sizeof(m["items"])) m["claimed"] = 1;
+    m["read"] = 1;
+    persist();
+    return ([ "ok": 1, "mail": m, "got": got ]);
+}
+
+// 分開領取物品（rodex CZ_REQ_ITEM_FROM_MAIL 形狀；
+// zeny 附件保留。空間/負重不過整批保留）。
+mapping claim_mail_items(object player, int mail_id) {
+    expire_mails();
+    mapping m = mails[mail_id];
+    if (!m) return err(4, "郵件不存在");
+    if (m["to_char"] != player->query_char_id())
+        return err(5, "非收件者");
+    if (m["claimed"] || m["items_claimed"] ||
+        !sizeof(m["items"]))
+        return err(6, "物品附件已領取或不存在");
+    mapping can = can_receive(player, m["items"], 0);
+    if (!can["ok"]) return can;
+    mixed *got = m["items"];
+    give_entries(player, got);
+    m["items"] = ({});
+    m["items_claimed"] = 1;
+    if (!m["zeny"]) m["claimed"] = 1;
+    m["read"] = 1;
+    persist();
+    return ([ "ok": 1, "mail": m, "got": got ]);
+}
+
+// 退信：收件者主動退回（附件原樣寄回寄件者）。
+mapping return_mail(object player, int mail_id) {
+    mapping m = mails[mail_id];
+    if (!m) return err(4, "郵件不存在");
+    if (m["to_char"] != player->query_char_id())
+        return err(5, "非收件者");
+    if (m["claimed"] || m["zeny_claimed"] ||
+        m["items_claimed"])
+        return err(6, "附件已領取，不可退信");
+    return do_return(m, "收件者退回");
+}
+
+mapping do_return(mapping m, string reason) {
+    int id = next_mail_id++;
+    mails[id] = ([
+        "id": id, "from_char": m["to_char"],
+        "from_name": m["to_name"],
+        "to_char": m["from_char"], "to_name": m["from_name"],
+        "title": "退信：" + m["title"],
+        "body": reason + "，附件退回。",
+        "zeny": m["zeny"], "items": m["items"],
+        "created": time(),
+        "expires": time() +
+            bc()->query("mail_expire_days") * 86400,
+        "read": 0, "claimed": 0, "returned": 1 ]);
+    m["items"] = ({});
+    m["zeny"] = 0;
+    m["claimed"] = 1;
+    m["returned_done"] = 1;
+    persist();
+    return ([ "ok": 1, "mail": mails[id] ]);
+}
+
+// 過期掃描（收件匣/領取時懶執行；退回寄件者）。
+int expire_mails() {
+    int n = 0;
+    foreach (mixed id in keys(mails)) {
+        mapping m = mails[id];
+        if (!m["claimed"] && m["expires"] &&
+            m["expires"] <= time()) {
+            if (m["returned"]) {
+                // 退信再過期：進待退回佇列，不再 ping-pong
+                merge_return(m["to_char"], ([
+                    "items": m["items"], "zeny": m["zeny"] ]));
+                m["items"] = ({}); m["zeny"] = 0;
+                m["claimed"] = 1;
+                m["returned_done"] = 1;
+                persist();
+            } else
+                do_return(m, "郵件過期");
+            n++;
+        }
+    }
+    return n;
+}
+
+// 測試/管理：直接設定郵件到期（過期形狀驗證用）。
+int set_mail_expires(int mail_id, int expires) {
+    if (!mails[mail_id]) return 0;
+    mails[mail_id]["expires"] = expires;
+    persist();
+    return 1;
+}
+
+// 刪除郵件紀錄：附件全領完、或本來就無附件（rodex
+// 刪信形狀：有 zeny/物品附件未領不可刪）。
+int delete_mail(int mail_id) {
+    mapping m = mails[mail_id];
+    if (!m) return 0;
+    if (!m["claimed"] && (m["zeny"] || sizeof(m["items"])))
+        return 0;
+    map_delete(mails, mail_id);
+    persist();
+    return 1;
+}

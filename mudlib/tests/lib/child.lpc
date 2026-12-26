@@ -1,0 +1,6 @@
+// 繼承測試夾具：覆寫 describe()，但可用 :: 呼叫父類別。
+
+inherit "/tests/lib/base";
+
+string get_name() { return "child:" + ::get_name(); }
+string describe() { return "child(" + ::describe() + ")"; }

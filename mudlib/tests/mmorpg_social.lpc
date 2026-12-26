@@ -1,0 +1,307 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 組隊 / 公會 / 倉庫骨架（social_d + account_d storage）。
+// 用專屬 char_id 與名稱，結尾解散/清空，不污染存檔狀態。
+object make_player(int char_id, int account_id, string name) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": account_id,
+                          "name": name, "hp": 100, "max_hp": 100,
+                          "exp": 0, "job": 1, "level": 10,
+                          "zeny": 10000, "inventory": ([]),
+                          "skills": ([]) ]));
+    return player;
+}
+
+void do_tests() {
+    object social_d = load_object("/adm/daemons/social_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    mapping info_a = ([ "name": "SocialA", "level": 10,
+                        "map": "prontera" ]);
+    mapping info_b = ([ "name": "SocialB", "level": 9,
+                        "map": "prontera" ]);
+
+    // ---- 組隊 ----
+    mapping r = social_d->create_party(930001, "測試隊伍", info_a);
+    ASSERT_EQ(1, r["ok"]);
+    int party_id = r["party"]["id"];
+    ASSERT_EQ(930001, r["party"]["leader"]);
+    ASSERT_EQ(1, r["party"]["exp_share"]);
+    ASSERT_EQ(1, social_d->create_party(930001, "重複",
+                                        info_a)["code"]);
+    ASSERT_EQ(2, social_d->create_party(930002, "",
+                                        info_b)["code"]);
+    // 非隊長不可邀請；邀請/接受流程
+    ASSERT_EQ(3, social_d->invite_party(930002, 930003)["code"]);
+    ASSERT_EQ(1, social_d->invite_party(930001, 930002)["ok"]);
+    ASSERT_EQ(party_id,
+              social_d->pending_party_invite(930002)["party_id"]);
+    r = social_d->accept_party(930002, info_b);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, sizeof(r["party"]["members"]));
+    ASSERT_EQ(7, social_d->invite_party(930001, 930002)["code"]);
+    ASSERT_EQ(6, social_d->accept_party(930003, info_b)["code"]);
+    // 經驗分享：2 人總量 +20% 均分 -> 每人 60%
+    mapping shares = social_d->party_exp_shares(
+        social_d->query_party(party_id), ({ 930001, 930002 }),
+        1000, 500);
+    ASSERT_EQ(600, shares[930001]["base"]);
+    ASSERT_EQ(300, shares[930002]["job"]);
+    // 關閉分享後擊殺者全得（eligible 只有擊殺者時）
+    ASSERT_EQ(4, social_d->set_party_exp_share(930002, 0)["code"]);
+    ASSERT_EQ(1, social_d->set_party_exp_share(930001, 0)["ok"]);
+    shares = social_d->party_exp_shares(
+        social_d->query_party(party_id), ({ 930001 }), 1000, 500);
+    ASSERT_EQ(1000, shares[930001]["base"]);
+    social_d->set_party_exp_share(930001, 1);
+    // 隊長離開移交；最後一人離開解散
+    r = social_d->leave_party(930001);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(0, r["disbanded"]);
+    ASSERT_EQ(930002, r["party"]["leader"]);
+    r = social_d->leave_party(930002);
+    ASSERT_EQ(1, r["disbanded"]);
+    ASSERT_EQ(0, social_d->query_party(party_id));
+    ASSERT_EQ(3, social_d->leave_party(930002)["code"]);
+    // 解散權限
+    social_d->create_party(930001, "解散測試隊", info_a);
+    social_d->invite_party(930001, 930002);
+    social_d->accept_party(930002, info_b);
+    ASSERT_EQ(4, social_d->disband_party(930002)["code"]);
+    ASSERT_EQ(1, social_d->disband_party(930001)["ok"]);
+    ASSERT_EQ(0, social_d->party_id_of(930002));
+
+    // ---- 公會 ----
+    object pa = make_player(930011, 930100, "GuildA");
+    object pb = make_player(930012, 930101, "GuildB");
+    // 無 Emperium 不可建會；有則消耗
+    ASSERT_EQ(3, social_d->create_guild(pa, "測試公會")["code"]);
+    pa->add_item("Emperium", 1);
+    r = social_d->create_guild(pa, "測試公會");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, pa->query_item_count("Emperium"));
+    int guild_id = r["guild"]["id"];
+    ASSERT_EQ(930011, r["guild"]["master"]);
+    ASSERT_EQ(0, r["guild"]["members"][930011]["position"]);
+    ASSERT_EQ("會長", r["guild"]["positions"][0]["name"]);
+    pb->add_item("Emperium", 1);
+    ASSERT_EQ(2, social_d->create_guild(pb, "測試公會")["code"]);
+    // 邀請/接受；新成員預設成員職位、無邀請權
+    ASSERT_EQ(1, social_d->invite_guild(930011, 930012)["ok"]);
+    r = social_d->accept_guild(pb);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, r["guild"]["members"][930012]["position"]);
+    ASSERT_EQ(5, social_d->invite_guild(930012, 930013)["code"]);
+    // 職位調整：會長限定、不可設會長職位
+    ASSERT_EQ(5, social_d->set_guild_position(930012, 930012,
+                                              1)["code"]);
+    ASSERT_EQ(5, social_d->set_guild_position(930011, 930012,
+                                              0)["code"]);
+    r = social_d->set_guild_position(930011, 930012, 2);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, social_d->guild_can(930012, "invite"));
+    // 會長不可直接離會；成員可；解散會長限定
+    ASSERT_EQ(5, social_d->leave_guild(930011)["code"]);
+    ASSERT_EQ(1, social_d->leave_guild(930012)["ok"]);
+    ASSERT_EQ(0, social_d->guild_id_of(930012));
+    ASSERT_EQ(1, social_d->disband_guild(930011)["ok"]);
+    ASSERT_EQ(0, social_d->query_guild(guild_id));
+
+    // ---- 倉庫（帳號共享）----
+    object account_d = load_object("/adm/daemons/account_d");
+    // 用 hero 帳號（seed 2000001）驗證共享，結尾清空測試物品
+    object s1 = make_player(930021, 2000001, "StorageA");
+    object s2 = make_player(930022, 2000001, "StorageB");
+    s1->add_item("Jellopy", 5);
+    // 未開倉不可存；開倉收費 50，session 內再開不收
+    ASSERT_EQ(2, social_d->storage_deposit(s1, "Jellopy", 3)["code"]);
+    int zeny0 = s1->query_zeny();
+    r = social_d->open_storage(s1);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(50, r["fee"]);
+    ASSERT_EQ(zeny0 - 50, s1->query_zeny());
+    ASSERT_EQ(0, social_d->open_storage(s1)["fee"]);
+    r = social_d->storage_deposit(s1, "Jellopy", 3);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(3, r["storage_count"]);
+    ASSERT_EQ(2, s1->query_item_count("Jellopy"));
+    ASSERT_EQ(4, social_d->storage_deposit(s1, "Jellopy",
+                                           99)["code"]);
+    // 同帳號另一角色可領（共享）；領取需自己開倉
+    ASSERT_EQ(2, social_d->storage_withdraw(s2, "Jellopy",
+                                            1)["code"]);
+    social_d->open_storage(s2);
+    r = social_d->storage_withdraw(s2, "Jellopy", 2);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(1, r["storage_count"]);
+    ASSERT_EQ(2, s2->query_item_count("Jellopy"));
+    ASSERT_EQ(5, social_d->storage_withdraw(s2, "Jellopy",
+                                            99)["code"]);
+    // 清空測試物品、關倉後再開再收費
+    social_d->storage_withdraw(s2, "Jellopy", 1);
+    social_d->close_storage(930021);
+    ASSERT_EQ(0, social_d->storage_is_open(930021));
+    ASSERT_EQ(50, social_d->open_storage(s1)["fee"]);
+    social_d->close_storage(930021);
+    social_d->close_storage(930022);
+    ASSERT_EQ(0, account_d->storage_of(2000001)["Jellopy"]);
+
+
+    // ---- 公告 / 職位權限 / 踢除 / 公會倉庫（城戰深化）----
+    object pd = make_player(930031, 930200, "GuildD");
+    object pe = make_player(930032, 930201, "GuildE");
+    pd->add_item("Emperium", 1);
+    r = social_d->create_guild(pd, "倉庫測試會");
+    ASSERT_EQ(1, r["ok"]);
+    int guild_d = r["guild"]["id"];
+    social_d->invite_guild(930031, 930032);
+    ASSERT_EQ(1, social_d->accept_guild(pe)["ok"]);
+    // 成員職位：可存不可領、不可公告/踢除
+    ASSERT_EQ(1, social_d->guild_can(930032, "storage"));
+    ASSERT_EQ(0, social_d->guild_can(930032, "storage_withdraw"));
+    ASSERT_EQ(5, social_d->set_guild_notice(930032,
+                                            "大家好")["code"]);
+    ASSERT_EQ(1, social_d->set_guild_notice(930031,
+                                            "週六攻城")["ok"]);
+    ASSERT_EQ("週六攻城",
+              social_d->query_guild(guild_d)["notice"]);
+    // 會長開放成員公告權限後可公告
+    ASSERT_EQ(5, social_d->set_position_perm(930032, 3,
+                                             "notice", 1)["code"]);
+    ASSERT_EQ(9, social_d->set_position_perm(930031, 3,
+                                             "bogus", 1)["code"]);
+    ASSERT_EQ(1, social_d->set_position_perm(930031, 3,
+                                             "notice", 1)["ok"]);
+    ASSERT_EQ(1, social_d->set_guild_notice(930032,
+                                            "成員公告")["ok"]);
+    social_d->set_position_perm(930031, 3, "notice", 0);
+    // 公會倉庫：未開倉拒、成員存入可、領出拒
+    pe->add_item("Jellopy", 5);
+    ASSERT_EQ(2, social_d->guild_storage_deposit(
+        pe, "Jellopy", 3, 0)["code"]);
+    ASSERT_EQ(1, social_d->open_guild_storage(pe)["ok"]);
+    r = social_d->guild_storage_deposit(pe, "Jellopy", 3, 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, r["storage_count"]);
+    ASSERT_EQ(5, social_d->guild_storage_withdraw(
+        pe, "Jellopy", 1, 0)["code"]);
+    // 會長領出；實例裝備存領保留 uid/精煉
+    ASSERT_EQ(1, social_d->open_guild_storage(pd)["ok"]);
+    r = social_d->guild_storage_withdraw(pd, "Jellopy", 1, 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, r["storage_count"]);
+    mapping sword = pd->add_item_instance("Sword",
+                                         ([ "refine": 7 ]));
+    r = social_d->guild_storage_deposit(pd, "Sword", 1,
+                                        sword["uid"]);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(sword["uid"], r["uid"]);
+    r = social_d->guild_storage_list(pd);
+    ASSERT_EQ(1, sizeof(r["instances"]));
+    ASSERT_EQ(7, r["instances"][0]["refine"]);
+    r = social_d->guild_storage_withdraw(pd, "Sword", 1,
+                                         sword["uid"]);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(pd->query_instance(sword["uid"]));
+    // 綁定實例不可存公會倉庫
+    mapping bound = pd->add_item_instance("Knife", ([
+        "bound": "char", "bound_char": 930031 ]));
+    ASSERT_EQ(8, social_d->guild_storage_deposit(
+        pd, "Knife", 1, bound["uid"])["code"]);
+    // 升副會長後可領出；踢除權限與保護
+    social_d->set_guild_position(930031, 930032, 1);
+    ASSERT_EQ(1, social_d->guild_can(930032,
+                                     "storage_withdraw"));
+    r = social_d->guild_storage_withdraw(pe, "Jellopy", 2, 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, r["storage_count"]);
+    ASSERT_EQ(5, social_d->expel_guild(930032, 930031)["code"]);
+    ASSERT_EQ(13, social_d->expel_guild(930032, 930032)["code"]);
+    ASSERT_EQ(1, social_d->expel_guild(930031, 930032)["ok"]);
+    ASSERT_EQ(0, social_d->guild_id_of(930032));
+    ASSERT_EQ(0, social_d->guild_storage_is_open(930032));
+    social_d->close_guild_storage(930031);
+    ASSERT_EQ(1, social_d->disband_guild(930031)["ok"]);
+    destruct(pd);
+    destruct(pe);
+
+    // ---- 同盟時間戳 / 聊天收件人 / sync 快照 ----
+    object pf = make_player(930041, 930300, "AllyF");
+    object pg = make_player(930042, 930301, "AllyG");
+    pf->add_item("Emperium", 1);
+    pg->add_item("Emperium", 1);
+    int guild_f = social_d->create_guild(pf, "同盟時間會F")
+        ["guild"]["id"];
+    int guild_g = social_d->create_guild(pg, "同盟時間會G")
+        ["guild"]["id"];
+    social_d->invite_alliance(930041, guild_g);
+    ASSERT_EQ(1, social_d->accept_alliance(930042)["ok"]);
+    ASSERT(social_d->allied_since(guild_f, guild_g) > 0);
+    ASSERT_EQ(social_d->allied_since(guild_f, guild_g),
+              social_d->allied_since(guild_g, guild_f));
+    ASSERT_EQ(guild_g, social_d->guild_allies(guild_f)[0]);
+    // 公會聊天收件人（跨 node 轉發清單）
+    r = social_d->on_node_social(([ "op": "guild_chat",
+        "char_id": 930041, "text": "攻城集合" ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(guild_f, r["guild_id"]);
+    ASSERT_EQ(1, sizeof(r["recipients"]));
+    ASSERT_EQ(4, social_d->chat_recipients("guild",
+                                           930099)["code"]);
+    // 關係查詢 op
+    r = social_d->on_node_social(([ "op": "relation_query",
+        "guild_id": guild_f, "target_guild_id": guild_g ]));
+    ASSERT_EQ(1, r["relation"]);
+    ASSERT(r["since"] > 0);
+    // 解盟記錄 former_allies，重新結盟清除
+    ASSERT_EQ(1, social_d->break_alliance(930041, guild_g)["ok"]);
+    ASSERT(social_d->former_ally_broken_at(guild_f, guild_g) > 0);
+    ASSERT_EQ(0, social_d->allied_since(guild_f, guild_g));
+    social_d->invite_alliance(930041, guild_g);
+    ASSERT_EQ(1, social_d->accept_alliance(930042)["ok"]);
+    ASSERT_EQ(0, social_d->former_ally_broken_at(guild_f,
+                                                 guild_g));
+    ASSERT_EQ(1, social_d->break_alliance(930041, guild_g)["ok"]);
+    social_d->disband_guild(930041);
+    social_d->disband_guild(930042);
+    destruct(pf);
+    destruct(pg);
+
+    // 組隊/家庭聊天收件人
+    social_d->create_party(930051, "聊天測試隊", info_a);
+    social_d->invite_party(930051, 930052);
+    social_d->accept_party(930052, info_b);
+    r = social_d->chat_recipients("party", 930051);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, sizeof(r["recipients"]));
+    social_d->disband_party(930051);
+    object ph = make_player(930061, 930400, "FamilyH");
+    object pi = make_player(930062, 930401, "FamilyI");
+    ASSERT_EQ(1, social_d->propose_marriage(ph, pi)["ok"]);
+    ASSERT_EQ(1, social_d->accept_marriage(pi, ph)["ok"]);
+    r = social_d->chat_recipients("family", 930061);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, sizeof(r["recipients"]));
+    ASSERT_EQ(5, social_d->chat_recipients("family",
+                                           930099)["code"]);
+    ASSERT_EQ(1, social_d->divorce(930061)["ok"]);
+    destruct(ph);
+    destruct(pi);
+
+    // sync 快照：套用新序號、舊序號略過、不覆寫權威資料
+    int sync_seq = social_d->query_sync_seq() + 10;
+    mapping snapshot = social_d->sync_snapshot(sync_seq);
+    ASSERT_EQ(sync_seq, snapshot["seq"]);
+    r = social_d->apply_sync_snapshot(snapshot);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(sync_seq, social_d->query_sync_seq());
+    ASSERT_EQ(98, social_d->apply_sync_snapshot(snapshot)["code"]);
+    ASSERT_EQ(99, social_d->apply_sync_snapshot(([]))["code"]);
+    r = social_d->on_node_social(([ "op": "sync_snapshot",
+                                    "seq": sync_seq + 1 ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(sync_seq + 1, r["snapshot"]["seq"]);
+
+    // node topic 預留形狀
+    ASSERT_EQ(8, sizeof(social_d->node_topics()));
+    ASSERT_EQ(99, social_d->on_node_social(
+        ([ "op": "bogus", "char_id": 930001 ]))["code"]);
+}

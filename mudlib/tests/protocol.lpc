@@ -1,0 +1,590 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 通用協定引擎（MMORPG.md）：driver 提供 framing、
+// packet-table 分發、schema codec 與 crypto pipeline；以下每個
+// 遊戲專屬選擇皆為 LPC 設定、非 driver 程式碼。
+
+void do_tests() {
+    mmorpg_reset();
+
+    // ---- Example A：u16le cmd + u16le 總長度、fixed/variable
+    // packet table、rotating-key cmd 混淆（LCG 參數由
+    // LPC 提供；driver 只知通用機制）。
+    ASSERT_EQ(1, mmorpg_proto_define("login_a", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "packets": ([
+            0x0064: ([ "len": 56, "handler": "on_login", "fields": ({
+                ({ "version", "I" }), ({ "name", "s24" }), ({ "pass", "s24" }),
+            }) ]),
+            0x0065: ([ "len": -1, "handler": "on_chat", "fields": ({
+                ({ "text", "p2" }),
+            }) ]),
+        ]),
+        "crypto": ({ ({ "cmd_xor_lcg", 305419896, 1103515245, 12345, 16, 0x7fff, 2 }) }),
+    ])));
+    ASSERT_EQ(({ "login_a" }), mmorpg_proto_list());
+
+    int client = mmorpg_session_create("login_a", ([ "phase": "login" ]));
+    int server = mmorpg_session_create("login_a");
+    buffer wire = mmorpg_session_encode(client, 0x0064,
+        ([ "version": 20240001, "name": "hero", "pass": "secret" ]));
+    ASSERT_EQ(56, sizeof(wire));
+    // wire 上的 cmd 已混淆、非明文邏輯 cmd
+    ASSERT_NE(0x0064, mmorpg_unpack("<H", wire)[0]);
+    wire += mmorpg_session_encode(client, 0x0065, ([ "text": "hello world" ]));
+
+    // 以尷尬 chunk 餵串流：封包完成前無任何事
+    ASSERT_EQ(0, sizeof(mmorpg_session_feed(server, wire[0..9])));
+    mixed *packets = mmorpg_session_feed(server, wire[10..]);
+    ASSERT_EQ(2, sizeof(packets));
+    ASSERT_EQ(0x0064, packets[0]["cmd"]);
+    ASSERT_EQ("on_login", packets[0]["handler"]);
+    ASSERT_EQ(20240001, packets[0]["fields"]["version"]);
+    ASSERT_EQ("hero", packets[0]["fields"]["name"]);
+    ASSERT_EQ("secret", packets[0]["fields"]["pass"]);
+    ASSERT_EQ(0x0065, packets[1]["cmd"]);
+    ASSERT_EQ("hello world", packets[1]["fields"]["text"]);
+    ASSERT_EQ(2, mmorpg_session_info(server)["packets_in"]);
+    ASSERT_EQ("login", mmorpg_session_state(client)["phase"]);
+    mmorpg_session_state(client, ([ "phase": "char" ]));
+    ASSERT_EQ("char", mmorpg_session_state(client)["phase"]);
+    // payload 大小錯誤的 fixed-length 封包被原生拒絕
+    ASSERT(catch(mmorpg_proto_encode("login_a", 0x0064,
+        ([ "version": 1, "name": "x" ]))));
+    ASSERT_EQ(1, mmorpg_session_close(client));
+    ASSERT_EQ(0, mmorpg_session_close(client));
+    mmorpg_session_close(server);
+
+    // ---- Example B：不同遊戲形狀、零 driver 變更：
+    // u32be 長度前綴（計 cmd+payload，故 len_bias 4）、
+    // 其後 u16be cmd、cmd remapping、XOR payload + CRC32 trailer。
+    ASSERT_EQ(1, mmorpg_proto_define("game_b", ([
+        "endian": ">",
+        "len_offset": 0, "len_size": 4, "len_bias": 4,
+        "cmd_offset": 4, "cmd_size": 2,
+        "unknown": "raw",
+        "packets": ([
+            1: ([ "handler": "on_status", "fields": ({
+                ({ "hp", "i" }), ({ "name", "p1" }), ({ "ratio", "f" }),
+                ({ "tag", "z" }), ({ "pad", "x2" }), ({ "blob", "bytes" }),
+            }) ]),
+        ]),
+        "crypto": ({
+            ({ "cmd_map", ([ 1: 0x9001 ]) }),
+            ({ "xor", "s3cret-key" }),
+            ({ "checksum", "crc32", 4 }),
+        }),
+    ])));
+    int b_client = mmorpg_session_create("game_b");
+    int b_server = mmorpg_session_create("game_b");
+    buffer b_wire = mmorpg_session_encode(b_client, 1, ([
+        "hp": -5, "name": "mage", "ratio": 0.5, "tag": "vip",
+        "blob": mmorpg_pack("<HH", 7, 8),
+    ]));
+    // 長度前綴計其後一切
+    ASSERT_EQ(sizeof(b_wire) - 4, mmorpg_unpack(">I", b_wire)[0]);
+    ASSERT_EQ(0x9001, mmorpg_unpack(">H", b_wire[4..5])[0]);
+    mixed *b_packets = mmorpg_session_feed(b_server, b_wire);
+    ASSERT_EQ(1, sizeof(b_packets));
+    ASSERT_EQ(1, b_packets[0]["cmd"]);
+    ASSERT_EQ(-5, b_packets[0]["fields"]["hp"]);
+    ASSERT_EQ("mage", b_packets[0]["fields"]["name"]);
+    ASSERT_EQ(0.5, b_packets[0]["fields"]["ratio"]);
+    ASSERT_EQ("vip", b_packets[0]["fields"]["tag"]);
+    ASSERT_EQ(mmorpg_pack("<HH", 7, 8), b_packets[0]["fields"]["blob"]);
+    // 未知 cmd 原樣通過（長度欄位仍框住它）；
+    // 已知封包 checksum 損壞被拒絕
+    buffer bad = b_wire;
+    bad[sizeof(bad) - 5] ^= 0xff;
+    int b_server2 = mmorpg_session_create("game_b");
+    ASSERT(catch(mmorpg_session_feed(b_server2, bad)));
+    mmorpg_session_close(b_client);
+    mmorpg_session_close(b_server);
+    mmorpg_session_close(b_server2);
+
+    // ---- Pipeline 組合：zlib -> RC4 -> checksum，加 block
+    // cipher 協定；所有步驟皆 LPC 選定。
+    mmorpg_proto_define("packed_c", ([
+        "cmd_size": 1, "len_offset": 1, "len_size": 2,
+        "packets": ([ 7: ([ "handler": "on_blob",
+                             "fields": ({ ({ "data", "bytes" }) }) ]) ]),
+        "crypto": ({ ({ "zlib" }), ({ "rc4", "rc4-key" }),
+                     ({ "checksum", "fnv1a32", 4 }) }),
+    ]));
+    int c_client = mmorpg_session_create("packed_c");
+    int c_server = mmorpg_session_create("packed_c");
+    string big = repeat_string("compressible!", 40);
+    buffer c_wire = mmorpg_session_encode(c_client, 7, ([ "data": big ]));
+    ASSERT(sizeof(c_wire) < sizeof(big));
+    mixed *c_packets = mmorpg_session_feed(c_server, c_wire);
+    ASSERT_EQ(big, c_packets[0]["fields"]["data"]);
+    mmorpg_session_close(c_client);
+    mmorpg_session_close(c_server);
+
+    mmorpg_proto_define("block_d", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 9: ([ "fields": ({ ({ "block", "bytes16" }) }) ]) ]),
+        "crypto": ({ ({ "aes-ecb", "0123456789abcdef" }) }),
+    ]));
+    buffer plain16 = mmorpg_pack("<IIII", 1, 2, 3, 4);
+    buffer d_wire = mmorpg_proto_encode("block_d", 9, ([ "block": plain16 ]));
+    mixed *d_one = mmorpg_proto_decode("block_d", d_wire + allocate_buffer(3));
+    ASSERT_EQ(9, d_one[0]["cmd"]);
+    ASSERT_EQ(plain16, d_one[0]["fields"]["block"]);
+    ASSERT_EQ(3, sizeof(d_one[1])); // rest 回傳供串流迴圈
+    ASSERT_EQ(0, mmorpg_proto_decode("block_d", d_wire[0..5])); // 不完整
+
+    // ---- Guards：未知 cmd 策略與 per-session rate limit 亦為
+    // 設定。
+    mmorpg_proto_define("strict_e", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "unknown": "error", "max_packets_per_sec": 2,
+        "packets": ([ 1: 4 ]),
+    ]));
+    int e_server = mmorpg_session_create("strict_e");
+    ASSERT(catch(mmorpg_session_feed(e_server, mmorpg_frame(2, allocate_buffer(0)))));
+    mmorpg_session_close(e_server);
+    int e_client = mmorpg_session_create("strict_e");
+    int e_server2 = mmorpg_session_create("strict_e");
+    buffer three = mmorpg_session_encode(e_client, 1, allocate_buffer(0))
+                 + mmorpg_session_encode(e_client, 1, allocate_buffer(0))
+                 + mmorpg_session_encode(e_client, 1, allocate_buffer(0));
+    ASSERT(catch(mmorpg_session_feed(e_server2, three)));
+    mmorpg_session_close(e_client);
+    mmorpg_session_close(e_server2);
+
+    // ---- 重複記錄：schema "array" 欄位。三種計數模式：
+    // count_type 前綴、較早 count 欄位、rest-of-packet；
+    // 記錄可巢狀 array。所有 layout 選擇留 LPC 設定。
+    mmorpg_proto_define("list_f", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([
+            1: ([ "handler": "on_chars", "fields": ({
+                ([ "name": "chars", "type": "array", "count_type": "B",
+                   "fields": ({ ({ "char_id", "I" }), ({ "name", "s24" }) }) ]),
+            }) ]),
+            2: ([ "handler": "on_items", "fields": ({
+                ({ "count", "H" }),
+                ([ "name": "items", "type": "array", "count": "count",
+                   "fields": ({ ({ "id", "H" }), ({ "qty", "B" }) }) ]),
+            }) ]),
+            3: ([ "handler": "on_rows", "fields": ({
+                ({ "total", "I" }),
+                ([ "name": "rows", "type": "array",
+                   "fields": ({ ({ "a", "H" }), ({ "b", "H" }) }) ]),
+            }) ]),
+            4: ([ "handler": "on_groups", "fields": ({
+                ([ "name": "groups", "type": "array", "count_type": "H",
+                   "fields": ({ ({ "group", "B" }),
+                       ([ "name": "members", "type": "array",
+                          "count_type": "B",
+                          "fields": ({ ({ "id", "I" }) }) ]) }) ]),
+            }) ]),
+            6: ([ "handler": "on_party", "fields": ({
+                ([ "name": "parties", "type": "array", "count_type": "B",
+                   "fields": ({ ({ "n", "B" }),
+                       ([ "name": "members", "type": "array",
+                          "count": "n",
+                          "fields": ({ ({ "id", "H" }) }) ]) }) ]),
+            }) ]),
+            5: ([ "handler": "on_capped", "fields": ({
+                ([ "name": "slots", "type": "array", "count_type": "B",
+                   "max_count": 2,
+                   "fields": ({ ({ "id", "H" }) }) ]),
+            }) ]),
+        ]),
+    ]));
+    // count_type：count 前綴自動寫入、記錄隨後
+    buffer f_wire = mmorpg_proto_encode("list_f", 1, ([ "chars": ({
+        ([ "char_id": 1001, "name": "hero" ]),
+        ([ "char_id": 1002, "name": "mage" ]),
+    }) ]));
+    ASSERT_EQ(4 + 1 + 2 * (4 + 24), sizeof(f_wire));
+    ASSERT_EQ(2, f_wire[4]); // B count 前綴
+    mixed *f_one = mmorpg_proto_decode("list_f", f_wire);
+    ASSERT_EQ(2, sizeof(f_one[0]["fields"]["chars"]));
+    ASSERT_EQ(1001, f_one[0]["fields"]["chars"][0]["char_id"]);
+    ASSERT_EQ("hero", f_one[0]["fields"]["chars"][0]["name"]);
+    ASSERT_EQ(1002, f_one[0]["fields"]["chars"][1]["char_id"]);
+    ASSERT_EQ("mage", f_one[0]["fields"]["chars"][1]["name"]);
+    // 空 array 來回為零計數
+    buffer f_empty = mmorpg_proto_encode("list_f", 1, ([ "chars": ({}) ]));
+    ASSERT_EQ(5, sizeof(f_empty));
+    ASSERT_EQ(0, sizeof(mmorpg_proto_decode("list_f", f_empty)[0]["fields"]["chars"]));
+    // count 欄位：較早欄位承載記錄計數
+    buffer f_items = mmorpg_proto_encode("list_f", 2, ([
+        "count": 2,
+        "items": ({ ([ "id": 501, "qty": 3 ]), ([ "id": 502, "qty": 1 ]) }),
+    ]));
+    mixed *f_two = mmorpg_proto_decode("list_f", f_items);
+    ASSERT_EQ(2, f_two[0]["fields"]["count"]);
+    ASSERT_EQ(501, f_two[0]["fields"]["items"][0]["id"]);
+    ASSERT_EQ(3, f_two[0]["fields"]["items"][0]["qty"]);
+    ASSERT_EQ(502, f_two[0]["fields"]["items"][1]["id"]);
+    // count 欄位與 array 長度不符在編碼時被拒絕
+    ASSERT(catch(mmorpg_proto_encode("list_f", 2, ([
+        "count": 1,
+        "items": ({ ([ "id": 501, "qty": 3 ]), ([ "id": 502, "qty": 1 ]) }),
+    ]))));
+    // rest-of-packet：fixed-size 記錄直到 payload 結束
+    buffer f_rows = mmorpg_proto_encode("list_f", 3, ([
+        "total": 3,
+        "rows": ({ ([ "a": 1, "b": 2 ]), ([ "a": 3, "b": 4 ]),
+                   ([ "a": 5, "b": 6 ]) }),
+    ]));
+    mixed *f_three = mmorpg_proto_decode("list_f", f_rows);
+    ASSERT_EQ(3, sizeof(f_three[0]["fields"]["rows"]));
+    ASSERT_EQ(5, f_three[0]["fields"]["rows"][2]["a"]);
+    ASSERT_EQ(6, f_three[0]["fields"]["rows"][2]["b"]);
+    buffer f_norows = mmorpg_proto_encode("list_f", 3,
+        ([ "total": 0, "rows": ({}) ]));
+    ASSERT_EQ(0, sizeof(mmorpg_proto_decode("list_f", f_norows)[0]["fields"]["rows"]));
+    // 巢狀 array 遞迴
+    buffer f_groups = mmorpg_proto_encode("list_f", 4, ([ "groups": ({
+        ([ "group": 1, "members": ({ ([ "id": 11 ]), ([ "id": 12 ]) }) ]),
+        ([ "group": 2, "members": ({}) ]),
+    }) ]));
+    mixed *f_four = mmorpg_proto_decode("list_f", f_groups);
+    ASSERT_EQ(2, sizeof(f_four[0]["fields"]["groups"]));
+    ASSERT_EQ(12, f_four[0]["fields"]["groups"][0]["members"][1]["id"]);
+    ASSERT_EQ(0, sizeof(f_four[0]["fields"]["groups"][1]["members"]));
+    // 巢狀 array 的 count 可命名其記錄的較早欄位
+    buffer f_party = mmorpg_proto_encode("list_f", 6, ([ "parties": ({
+        ([ "n": 2, "members": ({ ([ "id": 21 ]), ([ "id": 22 ]) }) ]),
+    }) ]));
+    mixed *f_six = mmorpg_proto_decode("list_f", f_party);
+    ASSERT_EQ(2, sizeof(f_six[0]["fields"]["parties"][0]["members"]));
+    ASSERT_EQ(22, f_six[0]["fields"]["parties"][0]["members"][1]["id"]);
+    // count_type 跟隨協定 endianness
+    mmorpg_proto_define("list_be", ([
+        "endian": ">", "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 1: ([ "fields": ({
+            ([ "name": "vals", "type": "array", "count_type": "H",
+               "fields": ({ ({ "v", "H" }) }) ]),
+        }) ]) ]),
+    ]));
+    buffer be_wire = mmorpg_proto_encode("list_be", 1,
+        ([ "vals": ({ ([ "v": 0x0102 ]) }) ]));
+    ASSERT_EQ(0, be_wire[4]);
+    ASSERT_EQ(1, be_wire[5]); // u16be count = 1
+    ASSERT_EQ(0x0102,
+        mmorpg_proto_decode("list_be", be_wire)[0]["fields"]["vals"][0]["v"]);
+    // 截斷與荒謬計數拋出而非誤解碼：
+    // count 前綴說 2 記錄、payload 只容一筆
+    ASSERT(catch(mmorpg_proto_decode("list_f",
+        mmorpg_frame(1, f_wire[4..(sizeof(f_wire) - 11)]))));
+    // count 欄位宣稱 60000 記錄、其後無 payload
+    ASSERT(catch(mmorpg_proto_decode("list_f",
+        mmorpg_frame(2, mmorpg_pack("<H", 60000)))));
+    // rest-of-packet 帶尾隨部分記錄
+    ASSERT(catch(mmorpg_proto_decode("list_f",
+        mmorpg_frame(3, mmorpg_pack("<IHB", 1, 7, 9)))));
+    // max_count 封頂雙向
+    ASSERT(catch(mmorpg_proto_encode("list_f", 5, ([ "slots": ({
+        ([ "id": 1 ]), ([ "id": 2 ]), ([ "id": 3 ]) }) ]))));
+    ASSERT(catch(mmorpg_proto_decode("list_f",
+        mmorpg_frame(5, mmorpg_pack("<BHHH", 3, 1, 2, 3)))));
+    // schema 錯誤在定義時捕捉：兩種 count 模式同時、
+    // 以及非最後的 rest-of-packet array
+    ASSERT(catch(mmorpg_proto_define("bad_g", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 1: ([ "fields": ({
+            ([ "name": "x", "type": "array", "count_type": "B",
+               "count": "n", "fields": ({ ({ "id", "H" }) }) ]),
+        }) ]) ]),
+    ]))));
+    ASSERT(catch(mmorpg_proto_define("bad_h", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 1: ([ "fields": ({
+            ([ "name": "x", "type": "array",
+               "fields": ({ ({ "id", "H" }) }) ]),
+            ({ "tail", "B" }),
+        }) ]) ]),
+    ]))));
+
+    // ---- 整封包加密（scope "packet"）：header 也
+    // 加密。Framing "len_prefix" 把明文長度
+    // 前綴置於 blob 外，故任何 pipeline（此處 xor + checksum
+    // trailer，皆在 blob 內）仍能框定。
+    mmorpg_proto_define("sealed_a", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "packet", "framing": "len_prefix", "frame_len_size": 2,
+        "packets": ([
+            1: ([ "handler": "on_chat", "fields": ({ ({ "text", "p2" }) }) ]),
+            2: ([ "len": 16, "handler": "on_status", "fields": ({
+                ({ "hp", "I" }), ({ "name", "s8" }) }) ]),
+        ]),
+        "crypto": ({ ({ "xor", "sealed-key" }),
+                     ({ "checksum", "crc32", 4 }) }),
+    ]));
+    int sa_client = mmorpg_session_create("sealed_a");
+    int sa_server = mmorpg_session_create("sealed_a");
+    buffer sa_wire = mmorpg_session_encode(sa_client, 1,
+        ([ "text": "hello sealed" ]));
+    // 前綴計加密 blob；cmd 不在 wire 上
+    ASSERT_EQ(sizeof(sa_wire) - 2, mmorpg_unpack("<H", sa_wire)[0]);
+    ASSERT_NE(1, mmorpg_unpack("<H", sa_wire[2..3])[0]);
+    sa_wire += mmorpg_session_encode(sa_client, 2,
+        ([ "hp": 77, "name": "hero" ]));
+    ASSERT_EQ(0, sizeof(mmorpg_session_feed(sa_server, sa_wire[0..4])));
+    mixed *sa_packets = mmorpg_session_feed(sa_server, sa_wire[5..]);
+    ASSERT_EQ(2, sizeof(sa_packets));
+    ASSERT_EQ(1, sa_packets[0]["cmd"]);
+    ASSERT_EQ("hello sealed", sa_packets[0]["fields"]["text"]);
+    ASSERT_EQ(2, sa_packets[1]["cmd"]);
+    ASSERT_EQ(77, sa_packets[1]["fields"]["hp"]);
+    ASSERT_EQ("hero", sa_packets[1]["fields"]["name"]);
+    mmorpg_session_close(sa_client);
+    mmorpg_session_close(sa_server);
+
+    // Framing "trial"：完全無前綴；driver 試探性
+    // 解密 header（cloned state）以得知 cmd/length、等
+    // 整封包，再真正解密。Stream cipher +
+    // rotating cmd key、chunked feed、state 每封包推進一次。
+    mmorpg_proto_define("sealed_b", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "packet", "framing": "trial",
+        "packets": ([
+            1: ([ "handler": "on_chat", "fields": ({ ({ "text", "p2" }) }) ]),
+            2: ([ "len": 8, "handler": "on_move", "fields": ({
+                ({ "x", "H" }), ({ "y", "H" }) }) ]),
+        ]),
+        "crypto": ({ ({ "cmd_xor_lcg", 305419896, 1103515245, 12345,
+                        16, 0x7fff, 2 }),
+                     ({ "xor", "trial-key" }) }),
+    ]));
+    int sb_client = mmorpg_session_create("sealed_b");
+    int sb_server = mmorpg_session_create("sealed_b");
+    buffer sb_wire = mmorpg_session_encode(sb_client, 1,
+        ([ "text": "trial one" ]));
+    sb_wire += mmorpg_session_encode(sb_client, 2, ([ "x": 10, "y": 20 ]));
+    // 部分 header：trial 解密尚不能跑、未消耗任何東西
+    ASSERT_EQ(0, sizeof(mmorpg_session_feed(sb_server, sb_wire[0..1])));
+    // 完整 header 但部分封包：長度已知、仍等待，
+    // 且 trial 不得已推進 stream state
+    ASSERT_EQ(0, sizeof(mmorpg_session_feed(sb_server, sb_wire[2..6])));
+    mixed *sb_packets = mmorpg_session_feed(sb_server, sb_wire[7..]);
+    ASSERT_EQ(2, sizeof(sb_packets));
+    ASSERT_EQ("trial one", sb_packets[0]["fields"]["text"]);
+    ASSERT_EQ(2, sb_packets[1]["cmd"]);
+    ASSERT_EQ(10, sb_packets[1]["fields"]["x"]);
+    ASSERT_EQ(20, sb_packets[1]["fields"]["y"]);
+    mmorpg_session_close(sb_client);
+    mmorpg_session_close(sb_server);
+
+    // Block cipher 的 Trial framing：一整 block 被試探性
+    // 解密以讀 header（fixed 16-byte 封包）。
+    mmorpg_proto_define("sealed_c", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "packet", "framing": "trial",
+        "packets": ([ 9: ([ "len": 16, "fields": ({
+            ({ "block", "bytes12" }) }) ]) ]),
+        "crypto": ({ ({ "aes-ecb", "0123456789abcdef" }) }),
+    ]));
+    int sc_client = mmorpg_session_create("sealed_c");
+    int sc_server = mmorpg_session_create("sealed_c");
+    buffer sc_plain = mmorpg_pack("<III", 1, 2, 3);
+    buffer sc_wire = mmorpg_session_encode(sc_client, 9,
+        ([ "block": sc_plain ]));
+    ASSERT_EQ(16, sizeof(sc_wire));
+    ASSERT_NE(9, mmorpg_unpack("<H", sc_wire)[0]);
+    ASSERT_EQ(0, sizeof(mmorpg_session_feed(sc_server, sc_wire[0..7])));
+    mixed *sc_packets = mmorpg_session_feed(sc_server, sc_wire[8..]);
+    ASSERT_EQ(1, sizeof(sc_packets));
+    ASSERT_EQ(9, sc_packets[0]["cmd"]);
+    ASSERT_EQ(sc_plain, sc_packets[0]["fields"]["block"]);
+    mmorpg_session_close(sc_client);
+    mmorpg_session_close(sc_server);
+
+    // Scope/framing 設定錯誤在定義時捕捉：
+    // trial 不能框定改變長度步驟、framing 需 packet
+    // scope、未知 scope 被拒絕。
+    ASSERT(catch(mmorpg_proto_define("bad_scope1", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "packet", "framing": "trial",
+        "packets": ([ 1: 4 ]),
+        "crypto": ({ ({ "zlib" }) }),
+    ]))));
+    ASSERT(catch(mmorpg_proto_define("bad_scope2", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "framing": "trial",
+        "packets": ([ 1: 4 ]),
+    ]))));
+    ASSERT(catch(mmorpg_proto_define("bad_scope3", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "everything",
+        "packets": ([ 1: 4 ]),
+    ]))));
+
+    // ---- session 層 encode-once broadcast：outbound crypto
+    // state 相等的 session 共用一次 encode；分歧 state 分組
+    // 分開；每個 state 恰推進一次。
+    mmorpg_proto_define("bcast_a", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 0x0086: ([ "len": 12, "fields": ({
+            ({ "entity_id", "I" }), ({ "x", "H" }), ({ "y", "H" }) }) ]) ]),
+        "crypto": ({ ({ "cmd_xor_lcg", 305419896, 1103515245, 12345,
+                        16, 0x7fff, 2 }) }),
+    ]));
+    int bc1 = mmorpg_session_create("bcast_a");
+    int bc2 = mmorpg_session_create("bcast_a");
+    int bc3 = mmorpg_session_create("bcast_a");
+    int bs1 = mmorpg_session_create("bcast_a");
+    int bs2 = mmorpg_session_create("bcast_a");
+    int bs3 = mmorpg_session_create("bcast_a");
+    mapping move_body = ([ "entity_id": 42, "x": 50, "y": 51 ]);
+    mapping bc = mmorpg_session_encode_broadcast(
+        ({ bc1, bc2, bc3 }), 0x0086, move_body);
+    ASSERT_EQ(1, bc["encodes"]);
+    ASSERT_EQ(1, bc["groups"]);
+    ASSERT_EQ(bc["wires"][0], bc["wires"][1]);
+    ASSERT_EQ(bc["wires"][0], bc["wires"][2]);
+    ASSERT_EQ(42, mmorpg_session_feed(bs1, bc["wires"][0])[0]
+                   ["fields"]["entity_id"]);
+    ASSERT_EQ(42, mmorpg_session_feed(bs2, bc["wires"][1])[0]
+                   ["fields"]["entity_id"]);
+    ASSERT_EQ(42, mmorpg_session_feed(bs3, bc["wires"][2])[0]
+                   ["fields"]["entity_id"]);
+    ASSERT_EQ(1, mmorpg_session_info(bc1)["packets_out"]);
+    // 以 solo 封包使 bc3 分歧（餵其 peer 以保持同步），
+    // 再 broadcast：兩組、bc1/bc2 仍共用
+    buffer solo = mmorpg_session_encode(bc3, 0x0086, move_body);
+    mmorpg_session_feed(bs3, solo);
+    bc = mmorpg_session_encode_broadcast(({ bc1, bc2, bc3 }),
+                                         0x0086, move_body);
+    ASSERT_EQ(2, bc["encodes"]);
+    ASSERT_EQ(bc["wires"][0], bc["wires"][1]);
+    ASSERT_NE(bc["wires"][0], bc["wires"][2]);
+    ASSERT_EQ(50, mmorpg_session_feed(bs1, bc["wires"][0])[0]
+                   ["fields"]["x"]);
+    ASSERT_EQ(50, mmorpg_session_feed(bs2, bc["wires"][1])[0]
+                   ["fields"]["x"]);
+    ASSERT_EQ(50, mmorpg_session_feed(bs3, bc["wires"][2])[0]
+                   ["fields"]["x"]);
+    // copy-on-write：bc1 的 solo encode 不得擾動 bc2，後者
+    // 在上述 broadcast 後共用 bc1 推進後 state
+    buffer bc1_solo = mmorpg_session_encode(bc1, 0x0086, move_body);
+    mmorpg_session_feed(bs1, bc1_solo);
+    bc = mmorpg_session_encode_broadcast(({ bc1, bc2 }), 0x0086, move_body);
+    ASSERT_EQ(2, bc["encodes"]);
+    ASSERT_EQ(50, mmorpg_session_feed(bs1, bc["wires"][0])[0]
+                   ["fields"]["x"]);
+    ASSERT_EQ(50, mmorpg_session_feed(bs2, bc["wires"][1])[0]
+                   ["fields"]["x"]);
+    foreach (int s in ({ bc1, bc2, bc3, bs1, bs2, bs3 }))
+        mmorpg_session_close(s);
+
+    // xor phase 分組 + rc4 永不共用
+    mmorpg_proto_define("bcast_xor", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 1: ([ "fields": ({ ({ "text", "p2" }) }) ]) ]),
+        "crypto": ({ ({ "xor", "phase-key" }) }),
+    ]));
+    int bx1 = mmorpg_session_create("bcast_xor");
+    int bx2 = mmorpg_session_create("bcast_xor");
+    bc = mmorpg_session_encode_broadcast(({ bx1, bx2 }), 1,
+                                         ([ "text": "same" ]));
+    ASSERT_EQ(1, bc["encodes"]);
+    mmorpg_session_encode(bx2, 1, ([ "text": "longer solo packet" ]));
+    bc = mmorpg_session_encode_broadcast(({ bx1, bx2 }), 1,
+                                         ([ "text": "same" ]));
+    ASSERT_EQ(2, bc["encodes"]);
+    mmorpg_session_close(bx1);
+    mmorpg_session_close(bx2);
+
+    mmorpg_proto_define("bcast_rc4", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "packets": ([ 1: ([ "fields": ({ ({ "text", "p2" }) }) ]) ]),
+        "crypto": ({ ({ "rc4", "rc4-key" }) }),
+    ]));
+    int br1 = mmorpg_session_create("bcast_rc4");
+    int br2 = mmorpg_session_create("bcast_rc4");
+    bc = mmorpg_session_encode_broadcast(({ br1, br2 }), 1,
+                                         ([ "text": "same" ]));
+    ASSERT_EQ(2, bc["encodes"]); // rc4 state 不做 fingerprint
+    mmorpg_session_close(br1);
+    mmorpg_session_close(br2);
+
+    // ---- Example F：legacy frame（反轉長度 + header 隨機 seed
+    // byte + cmd 在加密 payload 首欄 + addkey 加法金鑰串流）。
+    // 早期 MMORPG 常見形狀，全部由 LPC 設定表達。
+    mmorpg_proto_define("legacy_f", ([
+        "endian": "<",
+        "cmd_size": 4, "cmd_in_payload": 1,
+        "header_size": 4,
+        "len_offset": 0, "len_size": 2, "len_bias": 4, "len_invert": 1,
+        "seed_offset": 2, "seed_invert": 1,
+        "unknown": "error",
+        "packets": ([
+            5: ([ "handler": "on_hello", "fields": ({
+                ({ "hello", "s12" }), ({ "major", "B" }),
+                ({ "minor", "B" }), ({ "patch", "B" }),
+            }) ]),
+            7: ([ "handler": "on_check", "fields": ({
+                ({ "id", "s20" }), ({ "pw", "s10" }),
+            }) ]),
+            16: ([ "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "servers", "type": "array", "count": "count",
+                   "fields": ({ ({ "name", "s32" }), ({ "port", "I" }),
+                                ({ "pad", "x36" }) }) ]),
+            }) ]),
+        ]),
+        "crypto": ({ ({ "addkey", "LOGIN" }) }),
+    ]));
+    int lf_client = mmorpg_session_create("legacy_f");
+    int lf_server = mmorpg_session_create("legacy_f");
+    buffer lf_wire = mmorpg_session_encode(lf_client, 7,
+        ([ "id": "hero", "pw": "secret" ]));
+    // header：u16 ~payload_len（payload=4 cmd+30 欄位=34）+ ~seed + 0
+    ASSERT_EQ(38, sizeof(lf_wire));
+    ASSERT_EQ((~34) & 0xffff, mmorpg_unpack("<H", lf_wire)[0]);
+    ASSERT_EQ(0, lf_wire[3]);
+    // 手工以已知 seed 組一包驗證公式：
+    // enc[i] = (~plain[i] + key[i%5] + seed) & 0xff
+    buffer lf_plain = mmorpg_pack("<I", 5) + "AglaiaClient"
+        + mmorpg_pack("BBB", 2, 2, 3);
+    string lf_key = "LOGIN";
+    buffer lf_manual = allocate_buffer(4 + sizeof(lf_plain));
+    int lf_seed = 0x5a;
+    lf_manual[0] = (~sizeof(lf_plain)) & 0xff;
+    lf_manual[1] = ((~sizeof(lf_plain)) >> 8) & 0xff;
+    lf_manual[2] = (~lf_seed) & 0xff;
+    lf_manual[3] = 0;
+    for (int k = 0; k < sizeof(lf_plain); k++)
+        lf_manual[4 + k] = ((~lf_plain[k]) + lf_key[k % 5] + lf_seed) & 0xff;
+    mixed *lf_packets = mmorpg_session_feed(lf_server, lf_manual + lf_wire);
+    ASSERT_EQ(2, sizeof(lf_packets));
+    ASSERT_EQ(5, lf_packets[0]["cmd"]);
+    ASSERT_EQ("AglaiaClient", lf_packets[0]["fields"]["hello"]);
+    ASSERT_EQ(2, lf_packets[0]["fields"]["major"]);
+    ASSERT_EQ(3, lf_packets[0]["fields"]["patch"]);
+    ASSERT_EQ(7, lf_packets[1]["cmd"]);
+    ASSERT_EQ("hero", lf_packets[1]["fields"]["id"]);
+    ASSERT_EQ("secret", lf_packets[1]["fields"]["pw"]);
+    // 伺服器列表形狀（count + 72B 記錄）往返
+    buffer lf_list = mmorpg_session_encode(lf_server, 16, ([
+        "count": 1,
+        "servers": ({ ([ "name": "AO-1", "port": 2000 ]) }),
+    ]));
+    ASSERT_EQ(4 + 4 + 1 + 72, sizeof(lf_list));
+    lf_packets = mmorpg_session_feed(lf_client, lf_list);
+    ASSERT_EQ(16, lf_packets[0]["cmd"]);
+    ASSERT_EQ("AO-1", lf_packets[0]["fields"]["servers"][0]["name"]);
+    ASSERT_EQ(2000, lf_packets[0]["fields"]["servers"][0]["port"]);
+    // addkey 每包 seed 隨機，broadcast 永不共用 encode
+    bc = mmorpg_session_encode_broadcast(({ lf_client, lf_server }), 7,
+                                         ([ "id": "a", "pw": "b" ]));
+    ASSERT_EQ(2, bc["encodes"]);
+    mmorpg_session_close(lf_client);
+    mmorpg_session_close(lf_server);
+    mmorpg_proto_remove("legacy_f");
+
+    ASSERT_EQ(1, mmorpg_proto_remove("strict_e"));
+    ASSERT_EQ(0, mmorpg_proto_remove("strict_e"));
+    mmorpg_reset();
+    ASSERT_EQ(({}), mmorpg_proto_list());
+}

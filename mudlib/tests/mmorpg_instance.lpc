@@ -1,0 +1,316 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// instance 副本骨架：instance_d 建立/進入/重置/銷毀/超時清理、
+// map_d 實例地圖註冊、script instance_* 指令與 'var 作用域。
+void do_tests() {
+    load_object("/adm/daemons/resource_d")->load_all();
+    object instance_d = load_object("/adm/daemons/instance_d");
+    object map_d = load_object("/adm/daemons/map_d");
+    object script_d = load_object("/adm/daemons/script_d");
+    object social_d = load_object("/adm/daemons/social_d");
+
+    mapping known = script_d->known_commands();
+    foreach (mixed cmd in ({ "instance_create", "instance_enter",
+            "instance_destroy", "instance_id", "has_instance",
+            "instance_warpall", "instance_reset",
+            "instance_complete" }))
+        ASSERT_EQ(1, known[cmd]);
+
+    // 定義查詢（id/繁中名）
+    ASSERT_EQ("封印試煉場",
+              instance_d->query_definition(1)["name_zh"]);
+    ASSERT_EQ(1, instance_d->query_definition("封印試煉場")["id"]);
+    ASSERT_EQ(0, instance_d->query_definition("不存在的副本"));
+
+    object owner = clone_object("/clone/player");
+    owner->setup_char(([ "char_id": 960001, "name": "InstOwner",
+                         "hp": 100, "exp": 0, "job": 7,
+                         "level": 50, "job_level": 50,
+                         "inventory": ([]), "skills": ([]) ]));
+    mapping op = ([ "ob": owner, "char_id": 960001,
+                    "account_id": 960001, "name": "InstOwner",
+                    "map": "prontera", "conn": 0 ]);
+    // 組隊：隊員可進、路人不可進（先清前次執行殘留隊伍，
+    // social_d 持久化跨執行）
+    social_d->leave_party(960001);
+    social_d->leave_party(960002);
+    social_d->leave_party(960003);
+    social_d->create_party(960001, "副本隊", ([]));
+    social_d->invite_party(960001, 960002);
+    social_d->accept_party(960002, ([]));
+    int party_id = social_d->party_of(960001)["id"];
+    // 冷卻已持久化：清掉前次執行殘留（專屬 char_id 隔離）
+    instance_d->clear_cooldown(1, 960001, party_id);
+
+    mapping r = instance_d->create_instance("封印試煉場", 960001,
+                                            party_id, 0);
+    ASSERT_EQ(1, r["ok"]);
+    int id = r["id"];
+    string imap = r["map"];
+    ASSERT_EQ(1, map_d->known_map(imap));
+    ASSERT_EQ("prt_maze01", map_d->query_instance_template(imap));
+    // 模板 spawn 複本（prt_maze01 共 8 隻）
+    ASSERT_EQ(8, map_d->count_script_monsters(imap, ""));
+    // NPC 複製（no_npc=0）：迷宮守衛 clone 進實例地圖，
+    // clone 名 instance_npcname 形狀、OnInit 在實例內跑
+    // （.ready clone 作用域、'guard_ready 落實例變數）
+    object npc_d = load_object("/adm/daemons/npc_d");
+    string clone_guard = id + "@迷宮守衛";
+    ASSERT_EQ(1, sizeof(r["npcs"]));
+    ASSERT_EQ(clone_guard, r["npcs"][0]);
+    mapping clone_rec = npc_d->query_script_by_name(clone_guard);
+    ASSERT_EQ(imap, clone_rec["map"]);
+    ASSERT_EQ("迷宮守衛", clone_rec["base_name"]);
+    ASSERT_EQ(id, clone_rec["instance_id"]);
+    ASSERT_EQ(52, clone_rec["x"]);
+    ASSERT(script_d->query_compiled(clone_guard) > 0);
+    ASSERT_EQ(1, script_d->has_label(clone_guard, "OnInit"));
+    ASSERT_EQ(1, script_d->query_npc_var(clone_guard, ".ready"));
+    ASSERT_EQ(1, instance_d->query_vars(id)["guard_ready"]);
+    ASSERT_EQ(1, npc_d->query_instance_npc_count(id));
+    // 重複建立回既有 id
+    r = instance_d->create_instance(1, 960001, party_id, 0);
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT_EQ(2, r["code"]);
+    ASSERT_EQ(id, r["id"]);
+    ASSERT_EQ(id, instance_d->find_for(1, 960001, 0));
+    // 未知副本
+    ASSERT_EQ(0, instance_d->create_instance("不存在", 960001,
+                                             0, 0)["ok"]);
+
+    // 進入：擁有者 + 隊員可進，路人拒絕
+    ASSERT_EQ(1, instance_d->enter_instance(id, op)["ok"]);
+    ASSERT_EQ(imap, op["map"]);
+    ASSERT_EQ(id, instance_d->instance_of_char(960001));
+    // 實例內與 clone 守衛對話：休息回復分支真結算，
+    // .talks 只進 clone 作用域（模板守衛不受影響）
+    int template_talks =
+        script_d->query_npc_var("迷宮守衛", ".talks");
+    owner->set_hp(10);
+    script_d->talk(0, op, clone_guard);
+    script_d->respond(0, 0);        // next -> menu
+    script_d->respond(0, 1);        // 休息回復
+    script_d->respond(0, 0);        // close
+    ASSERT_EQ(owner->query_max_hp(), owner->query_hp());
+    ASSERT_EQ(1, script_d->query_npc_var(clone_guard, ".talks"));
+    ASSERT_EQ(template_talks,
+              script_d->query_npc_var("迷宮守衛", ".talks"));
+    // 模板守衛在實例地圖不可對話（map 不符拒絕形狀）：
+    // 對話不開、.talks 不變
+    script_d->talk(0, op, "迷宮守衛");
+    ASSERT_EQ(0, script_d->in_dialogue(0));
+    object mate = clone_object("/clone/player");
+    mate->setup_char(([ "char_id": 960002, "name": "InstMate",
+                        "hp": 100, "exp": 0, "job": 8,
+                        "level": 50, "job_level": 50,
+                        "inventory": ([]), "skills": ([]) ]));
+    mapping mp = ([ "ob": mate, "char_id": 960002,
+                    "account_id": 960002, "name": "InstMate",
+                    "map": "prontera", "conn": 0 ]);
+    ASSERT_EQ(1, instance_d->enter_instance(id, mp)["ok"]);
+    object stranger = clone_object("/clone/player");
+    stranger->setup_char(([ "char_id": 960003, "name": "Stranger",
+                            "hp": 100, "exp": 0, "job": 9,
+                            "level": 50, "job_level": 50,
+                            "inventory": ([]), "skills": ([]) ]));
+    mapping sp = ([ "ob": stranger, "char_id": 960003,
+                    "account_id": 960003, "name": "Stranger",
+                    "map": "prontera", "conn": 0 ]);
+    ASSERT_EQ(0, instance_d->enter_instance(id, sp)["ok"]);
+    ASSERT_EQ("prontera", sp["map"]);
+
+    // script 指令 + 'var 作用域：擁有者寫入、隊員讀到同值
+    mapping sr = script_d->run_item_script(0, op,
+        ([ "aegis": "Inst_Test",
+           "script": "'progress = 3; InstId = instance_id();" +
+                     "InstHas = has_instance(\"封印試煉場\");" ]));
+    ASSERT_EQ(1, sr["ok"]);
+    ASSERT_EQ(id, owner->query_script_vars()["InstId"]);
+    ASSERT_EQ(1, owner->query_script_vars()["InstHas"]);
+    ASSERT_EQ(3, instance_d->query_vars(id)["progress"]);
+    sr = script_d->run_item_script(0, mp,
+        ([ "aegis": "Inst_Test2",
+           "script": "MateProgress = 'progress;" ]));
+    ASSERT_EQ(1, sr["ok"]);
+    ASSERT_EQ(3, mate->query_script_vars()["MateProgress"]);
+
+    // 重置：變數清除、怪重生、成員保留
+    map_d->kill_script_monsters(imap, "", 1);
+    ASSERT_EQ(0, map_d->count_script_monsters(imap, ""));
+    ASSERT_EQ(1, instance_d->reset_instance(id)["ok"]);
+    ASSERT_EQ(8, map_d->count_script_monsters(imap, ""));
+    ASSERT_EQ(0, instance_d->query_vars(id)["progress"]);
+    ASSERT_EQ(id, instance_d->instance_of_char(960001));
+    // 重置重新複製 NPC：clone 同名、.talks 歸零、OnInit
+    // 重跑（'guard_ready 回到實例變數）
+    ASSERT_EQ(1, npc_d->query_instance_npc_count(id));
+    ASSERT_EQ(0, script_d->query_npc_var(clone_guard, ".talks"));
+    ASSERT_EQ(1, script_d->query_npc_var(clone_guard, ".ready"));
+    ASSERT_EQ(1, instance_d->query_vars(id)["guard_ready"]);
+
+    // 銷毀：成員送回、地圖註銷、怪清除
+    ASSERT_EQ(1, instance_d->destroy_instance(id, "manual"));
+    ASSERT_EQ("prontera", op["map"]);
+    ASSERT_EQ("prontera", mp["map"]);
+    ASSERT_EQ(0, map_d->known_map(imap));
+    ASSERT_EQ(0, map_d->count_script_monsters(imap, ""));
+    ASSERT_EQ(0, instance_d->instance_of_char(960001));
+    ASSERT_EQ(0, instance_d->destroy_instance(id, "manual"));
+    // 銷毀清理 clone：紀錄/compiled/. 變數全清
+    ASSERT_EQ(0, npc_d->query_instance_npc_count(id));
+    ASSERT_EQ(0, npc_d->query_script_by_name(clone_guard));
+    ASSERT_EQ(0, script_d->query_compiled(clone_guard));
+    ASSERT_EQ(0, script_d->query_npc_var(clone_guard, ".ready"));
+
+    // 超時清理：time_limit 到期 sweep 銷毀；no_npc=1
+    // （instance_db NoNpc）不複製模板 NPC
+    r = instance_d->create_instance(1, 960001, party_id,
+        ([ "time_limit": 60, "idle_timeout": 0,
+           "no_npc": 1 ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, sizeof(r["npcs"]));
+    int id2 = r["id"];
+    ASSERT_EQ(0, npc_d->query_instance_npc_count(id2));
+    ASSERT_EQ(0, instance_d->sweep(time() + 30));
+    ASSERT_EQ(1, instance_d->sweep(time() + 61));
+    ASSERT_EQ(0, instance_d->query_instance(id2));
+    // 閒置清理：無成員且閒置逾時
+    r = instance_d->create_instance(1, 960001, party_id,
+        ([ "time_limit": 0, "idle_timeout": 30 ]));
+    ASSERT_EQ(1, r["ok"]);
+    int id3 = r["id"];
+    ASSERT_EQ(0, instance_d->sweep(time() + 10));
+    ASSERT_EQ(1, instance_d->sweep(time() + 31));
+    ASSERT_EQ(0, instance_d->query_instance(id3));
+    ASSERT_EQ(0, instance_d->query_count());
+
+    // ---- 段B 真流程：隊伍綁定快照/完成獎勵/冷卻/封包 ----
+    r = instance_d->create_instance(1, 960001, party_id, 0);
+    ASSERT_EQ(1, r["ok"]);
+    int id4 = r["id"];
+    ASSERT_EQ(1, r["packet"]["op"]);
+    ASSERT_EQ(0, r["packet"]["state"]);
+    ASSERT_EQ("封印試煉場", r["packet"]["name"]);
+    ASSERT(instance_d->remaining_time(id4) > 3500);
+    // 建立後新入隊者不在綁定快照內，不可進
+    social_d->invite_party(960001, 960003);
+    social_d->accept_party(960003, ([]));
+    ASSERT_EQ(0, instance_d->enter_instance(id4, sp)["ok"]);
+    // 綁定隊員退隊後仍可進（快照資格）
+    social_d->leave_party(960002);
+    ASSERT_EQ(1, instance_d->enter_instance(id4, op)["ok"]);
+    mapping er = instance_d->enter_instance(id4, mp);
+    ASSERT_EQ(1, er["ok"]);
+    ASSERT_EQ(2, er["packet"]["members"]);
+    ASSERT_EQ(12, er["packet"]["max_members"]);
+    // 離開副本：單人送回、實例保留
+    ASSERT_EQ(1, instance_d->leave_instance(id4, 960002)["ok"]);
+    ASSERT_EQ("prontera", mp["map"]);
+    ASSERT_EQ(1, instance_d->query_instance(id4)["state"] ==
+                 "open");
+    ASSERT_EQ(1, instance_d->enter_instance(id4, mp)["ok"]);
+
+    // 完成獎勵：在場成員 exp/zeny/物品，冪等不重發
+    int zeny_before = owner->query_zeny();
+    int potion_before = owner->query_item_count("White_Potion");
+    mapping cr = instance_d->complete_instance(id4, 0);
+    ASSERT_EQ(1, cr["ok"]);
+    ASSERT_EQ(1, cr["granted"][960001]);
+    ASSERT_EQ(1, cr["granted"][960002]);
+    ASSERT_EQ(zeny_before + 10000, owner->query_zeny());
+    ASSERT_EQ(potion_before + 3,
+              owner->query_item_count("White_Potion"));
+    ASSERT_EQ(1, cr["packet"]["state"]);   // 已完成
+    ASSERT_EQ(3, cr["packet"]["op"]);
+    cr = instance_d->complete_instance(id4, 0);
+    ASSERT_EQ(0, cr["ok"]);
+    ASSERT_EQ(2, cr["code"]);
+    ASSERT_EQ(zeny_before + 10000, owner->query_zeny());
+    // 完成後新成員不可再進（已在場者可重進形狀）
+    ASSERT_EQ(0, instance_d->enter_instance(id4, sp)["ok"]);
+    ASSERT_EQ(1, instance_d->destroy_instance(id4, "manual"));
+
+    // 冷卻：完成後同擁有者/隊伍重建被擋（code 4）
+    ASSERT(instance_d->cooldown_remaining(1, 960001,
+                                          party_id) > 3500);
+    r = instance_d->create_instance(1, 960001, party_id, 0);
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT_EQ(4, r["code"]);
+    ASSERT(r["cooldown"] > 3500);
+    // ignore_cooldown 活動/測試覆寫可建，銷毀不罰冷卻
+    r = instance_d->create_instance(1, 960001, party_id,
+        ([ "ignore_cooldown": 1, "cooldown": 0 ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, instance_d->destroy_instance(r["id"],
+                                              "manual"));
+    ASSERT_EQ(0, instance_d->query_count());
+
+    // 冷卻持久化重啟形狀：journal 落盤，daemon 重載
+    // （destruct + load_object 重跑 create 還原）後冷卻
+    // 仍在、重建仍被擋；clear_cooldown 後可建。
+    ASSERT(file_size("/data/instance.journal") > 0);
+    destruct(instance_d);
+    instance_d = load_object("/adm/daemons/instance_d");
+    ASSERT(instance_d->cooldown_remaining(1, 960001,
+                                          party_id) > 3500);
+    r = instance_d->create_instance(1, 960001, party_id, 0);
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT_EQ(4, r["code"]);
+    ASSERT(instance_d->clear_cooldown(1, 960001,
+                                      party_id) >= 1);
+    ASSERT_EQ(0, instance_d->cooldown_remaining(1, 960001,
+                                                party_id));
+    // 過期清理：短冷卻完成後 sweep 未來時刻清掉條目
+    r = instance_d->create_instance(1, 960001, party_id,
+        ([ "cooldown": 60 ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, instance_d->enter_instance(r["id"], op)["ok"]);
+    ASSERT_EQ(1, instance_d->complete_instance(r["id"], 0)["ok"]);
+    ASSERT_EQ(1, instance_d->destroy_instance(r["id"],
+                                              "manual"));
+    ASSERT(instance_d->cooldown_remaining(1, 960001,
+                                          party_id) > 0);
+    instance_d->sweep(time() + 61);
+    ASSERT_EQ(0, instance_d->cooldown_remaining(1, 960001,
+                                                party_id));
+    ASSERT_EQ(0, instance_d->query_count());
+
+    // ---- boss 偵破隱匿攻擊真結算（段B）----
+    // 一般怪攻擊隱匿者被閘門擋下；boss（Class Boss +
+    // Detector）無視隱匿命中，受擊解除隱匿。
+    owner->set_hp(100);
+    op["map"] = imap;   // 原生格子已載入（AOI 廣播需要）
+    owner->apply_status("SC_HIDING", ([ "hide": 1 ]),
+                        time() + 60);
+    ASSERT_EQ(1, map_d->player_sc_gate(op)["hidden"]);
+    object poring_ob = clone_object("/clone/mob");
+    poring_ob->setup_mob(([ "id": 1002, "name": "Poring",
+        "hp": 55, "attack": 50, "defense": 2, "level": 50,
+        "dex": 99, "race": "Plant", "class": "Normal",
+        "attack_delay": 1000, "modes": ([]) ]), 960101);
+    mapping poring_m = ([ "ob": poring_ob, "map": imap,
+                          "aggro": ([]),
+                          "next_attack_tick": 0 ]);
+    map_d->mob_attack_player(960101, poring_m, 0, op);
+    ASSERT_EQ(100, owner->query_hp());
+    ASSERT(owner->query_status("SC_HIDING"));
+    object boss_ob = clone_object("/clone/mob");
+    boss_ob->setup_mob(([ "id": 1086, "name": "黃金蟲",
+        "hp": 120000, "attack": 80, "defense": 80,
+        "level": 65, "dex": 90, "race": "Insect",
+        "class": "Boss", "attack_delay": 1500,
+        "element": "Fire",
+        "modes": ([ "aggressive": 1, "detector": 1 ]) ]),
+        960102);
+    mapping boss_m = ([ "ob": boss_ob, "map": imap,
+                        "aggro": ([]), "next_attack_tick": 0 ]);
+    map_d->mob_attack_player(960102, boss_m, 0, op);
+    ASSERT(owner->query_hp() < 100);
+    ASSERT(!owner->query_status("SC_HIDING"));
+    destruct(poring_ob);
+    destruct(boss_ob);
+
+    social_d->leave_party(960003);
+    social_d->leave_party(960001);
+}

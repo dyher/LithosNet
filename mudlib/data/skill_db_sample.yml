@@ -1,0 +1,1161 @@
+# Sample skill database in rAthena YAML format (Header/Body).
+# Field names follow rAthena's db/re/skill_db.yml definitions
+# (Id/Name/Description/MaxLevel/Type/TargetType/Range/CastTime/
+# Cooldown/AfterCastActDelay/SplashArea/Requires.SpCost...).
+# Hand-written sample covering Novice + six first jobs + six second
+# jobs + third-job representative skills (59 rows); Name keeps the rAthena aegis original, Description
+# is the zh-TW display name for the added rows (the original demo
+# rows keep their English descriptions). SM_BASH CastTime/Cooldown
+# and SM_MAGNUM SpCost are skeleton values so casting/cooldown paths
+# are exercised end to end; other numbers follow rAthena roughly.
+Header:
+  Type: SKILL_DB
+  Version: 3
+
+Body:
+  # ---- 初心者／劍士 ----
+  - Id: 1
+    Name: NV_BASIC
+    Description: 基本技能
+    MaxLevel: 9
+  - Id: 2
+    Name: SM_SWORD
+    Description: 單手劍使用熟練度
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5
+    Name: SM_BASH
+    Description: 狂擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    CastTime: 300
+    Cooldown: 3000
+    SpCost: 8
+  - Id: 6
+    Name: SM_PROVOKE
+    Description: 挑釁
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Requires:
+      SpCost: 4
+  - Id: 7
+    Name: SM_MAGNUM
+    Description: 怒爆
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Self
+    Element: Fire
+    SplashArea:
+      - Level: 1
+        Area: 2
+      - Level: 2
+        Area: 2
+      - Level: 3
+        Area: 3
+    SpCost: 5
+  - Id: 8
+    Name: SM_ENDURE
+    Description: 霸體
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Self
+    Duration1: 10000
+    Requires:
+      SpCost: 10
+
+  # ---- 法師 ----
+  - Id: 16
+    Name: MG_COLDBOLT
+    Description: 冰箭術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Water
+    CastTime: 700
+    Requires:
+      SpCost: 12
+  - Id: 19
+    Name: MG_FIREBOLT
+    Description: 火焰箭
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Fire
+    HitCount:
+      - Level: 1
+        Amount: 1
+      - Level: 5
+        Amount: 5
+      - Level: 10
+        Amount: 10
+    CastTime: 700
+    Requires:
+      SpCost: 12
+  - Id: 20
+    Name: MG_FIREBALL
+    Description: 火球術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    CastTime: 1500
+    SplashArea: 2
+    Requires:
+      SpCost: 25
+  - Id: 22
+    Name: MG_LIGHTNINGBOLT
+    Description: 雷擊術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    CastTime: 700
+    Requires:
+      SpCost: 12
+
+  # ---- 服事 ----
+  - Id: 25
+    Name: AL_PNEUMA
+    Description: 光之障壁
+    MaxLevel: 1
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    Duration1: 10000
+    SplashArea: 1
+    Requires:
+      SpCost: 10
+  - Id: 28
+    Name: AL_HEAL
+    Description: 治癒術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Support
+    Range: 9
+    AfterCastActDelay: 500
+    Requires:
+      SpCost:
+        - Level: 1
+          Amount: 13
+        - Level: 2
+          Amount: 16
+        - Level: 3
+          Amount: 19
+        - Level: 4
+          Amount: 22
+        - Level: 5
+          Amount: 25
+        - Level: 6
+          Amount: 28
+        - Level: 7
+          Amount: 31
+        - Level: 8
+          Amount: 34
+        - Level: 9
+          Amount: 37
+        - Level: 10
+          Amount: 40
+  - Id: 29
+    Name: AL_INCAGI
+    Description: 加速術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Support
+    Range: 9
+    CastTime: 1000
+    Duration1: 60000
+    Requires:
+      SpCost: 18
+  - Id: 34
+    Name: AL_BLESSING
+    Description: 天使之賜福
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Support
+    Range: 9
+    CastTime: 1000
+    Duration1: 60000
+    Requires:
+      SpCost: 28
+  - Id: 35
+    Name: AL_CURE
+    Description: 治療術
+    MaxLevel: 1
+    Type: Magic
+    TargetType: Support
+    Range: 9
+    Requires:
+      SpCost: 15
+
+  # ---- 商人／弓箭手／盜賊 ----
+  - Id: 42
+    Name: MC_MAMMONITE
+    Description: 金錢攻擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Requires:
+      SpCost: 5
+      HpCost: 5
+  - Id: 46
+    Name: AC_DOUBLE
+    Description: 二連矢
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    HitCount: 2
+    Requires:
+      SpCost: 12
+      AmmoAmount: 1
+      AmmoTypes:
+        Arrow: true
+      Equipment:
+        Bow: true
+  - Id: 47
+    Name: AC_SHOWER
+    Description: 箭雨
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 2
+    Requires:
+      SpCost: 15
+  - Id: 50
+    Name: TF_STEAL
+    Description: 偷竊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Requires:
+      SpCost: 10
+  - Id: 52
+    Name: TF_POISON
+    Description: 施毒
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Requires:
+      SpCost: 12
+
+  # ---- 二轉：騎士／祭司／巫師／鐵匠／獵人／刺客 ----
+  - Id: 56
+    Name: KN_PIERCE
+    Description: 連刺攻擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Requires:
+      SpCost: 7
+  - Id: 57
+    Name: KN_BRANDISHSPEAR
+    Description: 投擲長矛攻擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    SplashArea: 1
+    Requires:
+      SpCost: 12
+  - Id: 71
+    Name: PR_SANCTUARY
+    Description: 神聖之光
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    CastTime: 5000
+    Duration1: 5000
+    SplashArea: 2
+    Requires:
+      SpCost: 15
+  - Id: 80
+    Name: PR_MAGNUS
+    Description: 驅魔
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    CastTime: 15000
+    Cooldown: 6000
+    Duration1: 15000
+    SplashArea: 3
+    Requires:
+      SpCost: 40
+  - Id: 84
+    Name: WZ_METEOR
+    Description: 隕石術
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    CastTime: 7000
+    Duration1: 3000
+    SplashArea: 3
+    Requires:
+      SpCost: 20
+  - Id: 90
+    Name: WZ_STORMGUST
+    Description: 暴風雪
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    CastTime: 6000
+    Duration1: 4600
+    SplashArea: 3
+    Requires:
+      SpCost: 25
+  - Id: 110
+    Name: BS_HAMMERFALL
+    Description: 擊昏攻擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    SplashArea: 2
+    Requires:
+      SpCost: 10
+  - Id: 129
+    Name: HT_BLITZBEAT
+    Description: 閃電衝擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Requires:
+      SpCost: 10
+  - Id: 139
+    Name: AS_SONICBLOW
+    Description: 音速投擲
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 2000
+    Requires:
+      SpCost: 16
+
+  # ---- 第 3 段核心技能補齊（繁中名；Id/欄位形狀比照
+  # rAthena skill_db，數值骨架近似）----
+  # 初心者急救術：固定小量回復（map_d 結算）
+  - Id: 142
+    Name: NV_FIRSTAID
+    Description: 急救術
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Self
+    Requires:
+      SpCost: 3
+  # 劍士快速回復：被動（回復形狀，結算見 FORMULAS.md）
+  - Id: 4
+    Name: SM_RECOVERY
+    Description: 快速回復
+    MaxLevel: 10
+    Type: Weapon
+  # 法師念力連擊（靈屬性多段）/ 安全之牆（地面）
+  - Id: 11
+    Name: MG_NAPALMBEAT
+    Description: 念力連擊
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Ghost
+    HitCount: 3
+    CastTime: 1000
+    Requires:
+      SpCost: 9
+  - Id: 12
+    Name: MG_SAFETYWALL
+    Description: 安全之牆
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    Duration1: 5000
+    SplashArea: 1
+    Requires:
+      SpCost: 20
+  # 弓箭手被動（梟鷹 DEX/禿鷹 hit，map_d 公式結算）+
+  # 心神凝聚（狀態）
+  - Id: 43
+    Name: AC_OWL
+    Description: 梟鷹之眼
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 44
+    Name: AC_VULTURE
+    Description: 禿鷹之眼
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 45
+    Name: AC_CONCENTRATION
+    Description: 心神凝聚
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Requires:
+      SpCost: 35
+  # 獵人定位陷阱：Trap 形狀，消耗陷阱道具，踩中定身
+  - Id: 117
+    Name: HT_ANKLESNARE
+    Description: 定位陷阱
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Trap
+    Range: 3
+    Duration1: 5000
+    SplashArea: 1
+    Requires:
+      SpCost: 12
+      ItemCost:
+        - Item: Trap
+          Amount: 1
+  # 商人低買/高賣（被動，商店價格結算）/手推車/露天商店
+  - Id: 37
+    Name: MC_DISCOUNT
+    Description: 低買
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 38
+    Name: MC_OVERCHARGE
+    Description: 高賣
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 39
+    Name: MC_PUSHCART
+    Description: 手推車使用
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Self
+    Requires:
+      SpCost: 0
+  - Id: 41
+    Name: MC_VENDING
+    Description: 露天商店
+    MaxLevel: 10
+    Type: Weapon
+  # 服事天使之護（狀態 DEF）
+  - Id: 33
+    Name: AL_ANGELUS
+    Description: 天使之護
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Self
+    CastTime: 500
+    Duration1: 60000
+    Requires:
+      SpCost: 23
+  # 盜賊連續攻擊（被動雙擊）/隱匿（狀態）/解毒
+  - Id: 48
+    Name: TF_DOUBLE
+    Description: 連續攻擊
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 51
+    Name: TF_HIDING
+    Description: 隱匿
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Self
+    Duration1: 30000
+    Requires:
+      SpCost: 10
+  - Id: 49
+    Name: TF_DETOXIFY
+    Description: 解毒
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Requires:
+      SpCost: 10
+
+  # ---- 三轉代表技能（每職一招；Id/Name 形狀比照 rAthena
+  # skill_db，Description 繁中、數值骨架近似；專屬機制未建模）----
+  - Id: 2006
+    Name: RK_IGNITIONBREAK
+    Description: 致命爆裂
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Element: Fire
+    SplashArea: 2
+    Cooldown: 2000
+    Requires:
+      SpCost: 35
+  - Id: 2211
+    Name: WL_CRIMSONROCK
+    Description: 深紅之石
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Fire
+    SplashArea: 2
+    CastTime: 2000
+    Cooldown: 5000
+    Requires:
+      SpCost: 40
+  - Id: 2233
+    Name: RA_ARROWSTORM
+    Description: 箭雨風暴
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 3
+    Cooldown: 5200
+    Requires:
+      SpCost: 38
+      AmmoAmount: 1
+      AmmoTypes:
+        Arrow: true
+      Equipment:
+        Bow: true
+  - Id: 2040
+    Name: AB_ADORAMUS
+    Description: 讚美詩
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Holy
+    CastTime: 1000
+    Cooldown: 2000
+    Requires:
+      SpCost: 32
+  - Id: 2051
+    Name: AB_HIGHNESSHEAL
+    Description: 高等治癒術
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Support
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 60
+  - Id: 2278
+    Name: NC_AXEBOOMERANG
+    Description: 迴旋斧
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 18
+  - Id: 2022
+    Name: GC_CROSSIMPACT
+    Description: 十字衝擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 1000
+    Requires:
+      SpCost: 30
+  - Id: 2310
+    Name: LG_SHIELDPRESS
+    Description: 盾牌衝擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 2000
+    Requires:
+      SpCost: 22
+  - Id: 2449
+    Name: SO_PSYCHIC_WAVE
+    Description: 精神衝擊波
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Ghost
+    SplashArea: 2
+    CastTime: 2000
+    Cooldown: 5000
+    Requires:
+      SpCost: 45
+  - Id: 2418
+    Name: WM_SEVERE_RAINSTORM
+    Description: 暴風雨演奏
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Ground
+    Range: 9
+    SplashArea: 3
+    Duration1: 6000
+    Cooldown: 7000
+    Requires:
+      SpCost: 60
+  - Id: 2350
+    Name: WA_SWING_DANCE
+    Description: 搖擺舞
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 40
+  - Id: 2330
+    Name: SR_TIGERCANNON
+    Description: 虎炮
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 2000
+    Requires:
+      SpCost: 28
+      HpCost: 30
+  - Id: 2477
+    Name: GN_CARTCANNON
+    Description: 手推車加農砲
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 1
+    Cooldown: 1000
+    Requires:
+      SpCost: 24
+  - Id: 2284
+    Name: SC_FATALMENACE
+    Description: 致命威脅
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 2000
+    Requires:
+      SpCost: 30
+
+  # ---- 四轉代表技能（每職一招；Name 為 rAthena 四轉 aegis
+  # 形狀、Id 為骨架序號待真 skill_db 匯入校準，Description
+  # 繁中骨架譯名、數值骨架近似；專屬機制未建模）----
+  - Id: 5201
+    Name: DK_HACKANDSLASHER
+    Description: 龍騎士斬擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    SplashArea: 1
+    Cooldown: 1000
+    Requires:
+      SpCost: 40
+  - Id: 5202
+    Name: MT_AXE_STOMP
+    Description: 巨斧震地
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    SplashArea: 2
+    Cooldown: 3000
+    Requires:
+      SpCost: 45
+  - Id: 5203
+    Name: SHC_ETERNAL_SLASH
+    Description: 永恆斬擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 1000
+    Requires:
+      SpCost: 38
+  - Id: 5204
+    Name: AG_DEADLY_PROJECTION
+    Description: 致命投射
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Ghost
+    CastTime: 1500
+    Cooldown: 3000
+    Requires:
+      SpCost: 55
+  - Id: 5205
+    Name: CD_PETITIO
+    Description: 祈求之擊
+    MaxLevel: 10
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Holy
+    CastTime: 1000
+    Cooldown: 2000
+    Requires:
+      SpCost: 48
+  - Id: 5206
+    Name: WH_CALAMITY_GALE
+    Description: 災厄狂風
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 2
+    Cooldown: 4000
+    Requires:
+      SpCost: 50
+      AmmoAmount: 1
+      AmmoTypes:
+        Arrow: true
+      Equipment:
+        Bow: true
+  - Id: 5207
+    Name: IG_SHIELD_SHOOTING
+    Description: 盾牌射擊
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 2000
+    Requires:
+      SpCost: 42
+  - Id: 5208
+    Name: BO_ACIDIFIED_ZONE
+    Description: 酸性領域
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Ground
+    Range: 9
+    SplashArea: 2
+    Duration1: 8000
+    Cooldown: 6000
+    Requires:
+      SpCost: 60
+  - Id: 5209
+    Name: ABC_ABYSS_DAGGER
+    Description: 深淵匕首
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 1500
+    Requires:
+      SpCost: 40
+  - Id: 5210
+    Name: EM_DIAMOND_STORM
+    Description: 鑽石風暴
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Water
+    SplashArea: 3
+    CastTime: 2500
+    Cooldown: 6000
+    Requires:
+      SpCost: 70
+  - Id: 5211
+    Name: IQ_BLAZING_FLAME_BLAST
+    Description: 熾焰爆發
+    MaxLevel: 10
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    SplashArea: 1
+    Cooldown: 2000
+    Requires:
+      SpCost: 45
+      HpCost: 50
+  - Id: 5212
+    Name: TR_ROSEBLOSSOM
+    Description: 玫瑰綻放
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Ground
+    Range: 9
+    SplashArea: 3
+    Duration1: 8000
+    Cooldown: 7000
+    Requires:
+      SpCost: 65
+  - Id: 5213
+    Name: TR_RHYTHMSHOOTING
+    Description: 律動射擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 50
+
+  # ---- 擴充職業代表技能（跆拳道/拳聖/靈媒/忍者/影狼/朧/
+  # 槍手/叛亂者每職一招；Name 為 rAthena aegis 形狀、Id 為
+  # 骨架序號待真 skill_db 匯入校準，Description 繁中骨架譯名、
+  # 數值骨架近似；專屬機制未建模）----
+  - Id: 5301
+    Name: TK_STORMKICK
+    Description: 旋風腿
+    MaxLevel: 7
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 1000
+    Requires:
+      SpCost: 10
+  - Id: 5302
+    Name: SG_SUN_WARM
+    Description: 溫暖的太陽
+    MaxLevel: 3
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 20
+  - Id: 5303
+    Name: SL_KAIZEL
+    Description: 凱易哲
+    MaxLevel: 7
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 40
+  - Id: 5304
+    Name: NJ_HUUMA
+    Description: 風魔手裏劍投擲
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 1
+    Cooldown: 1000
+    Requires:
+      SpCost: 20
+  - Id: 5305
+    Name: KO_HUUMARANKA
+    Description: 風魔手裏劍-亂華
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 2
+    Cooldown: 2000
+    Requires:
+      SpCost: 45
+  - Id: 5306
+    Name: GS_TRIPLEACTION
+    Description: 三連射擊
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 1000
+    Requires:
+      SpCost: 20
+  - Id: 5307
+    Name: RL_FIRE_RAIN
+    Description: 火雨
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Ground
+    Range: 9
+    SplashArea: 3
+    Duration1: 6000
+    Cooldown: 5000
+    Requires:
+      SpCost: 50
+
+  # ---- 超級初心者／召喚師／靈魂使者代表技能（Name 為 aegis
+  # 形狀、Id 為骨架序號待真 skill_db 匯入校準——校準機制
+  # 見 skill_d skill_id_overrides，Description 繁中原創
+  # 敘述、數值骨架近似；超級初心者一轉技能全學未建模，
+  # 喵族海/陸/空三系歸屬與同系加成表在 job_d
+  # query_doram_branch / doram_branch_bonus，靈魂符咒等
+  # 專屬機制未建模，結算走既有 damage/heal/status/ground
+  # 路徑，誠實缺口）----
+  - Id: 5401
+    Name: SN_FALLENEMPIRE
+    Description: 隕星墜擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    SplashArea: 2
+    Cooldown: 3000
+    Requires:
+      SpCost: 40
+  - Id: 5402
+    Name: SN_GUARDIAN_ANGEL
+    Description: 守護天使的庇佑
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 30
+  - Id: 5033
+    Name: SU_PICKYPECK
+    Description: 啄啄攻擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    Cooldown: 1000
+    Requires:
+      SpCost: 15
+  - Id: 5028
+    Name: SU_CN_METEOR
+    Description: 貓薄荷隕石
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    Element: Neutral
+    SplashArea: 3
+    Duration1: 5000
+    CastTime: 1500
+    Cooldown: 5000
+    Requires:
+      SpCost: 60
+  - Id: 5039
+    Name: SU_TUNAPARTY
+    Description: 鮪魚派對
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 45
+  - Id: 5049
+    Name: SU_GROOMING
+    Description: 理毛整理
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 25
+  - Id: 5445
+    Name: SH_HYUN_ROKS_BREEZE
+    Description: 靈魂微風
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Wind
+    SplashArea: 2
+    CastTime: 1000
+    Cooldown: 3000
+    Requires:
+      SpCost: 55
+  - Id: 5448
+    Name: SH_BLESSING_OF_MYSTICAL_CREATURES
+    Description: 護身符結界
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 40
+  # 喵族三系代表技能增補（海/陸/空各 2，真 Id
+  # 骨架序號待真表校準；三系歸屬見 job_d 三系表）
+  - Id: 5038
+    Name: SU_TUNABELLY
+    Description: 鮪魚肚
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 40
+  - Id: 5040
+    Name: SU_BUNCHOFSHRIMP
+    Description: 一把蝦子
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Self
+    Duration1: 60000
+    Cooldown: 5000
+    Requires:
+      SpCost: 30
+  - Id: 5032
+    Name: SU_SCAROFTAROU
+    Description: 泰洛的傷痕
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: -1
+    SplashArea: 1
+    Cooldown: 2000
+    Requires:
+      SpCost: 25
+  - Id: 5036
+    Name: SU_LUNATICCARROTBEAT
+    Description: 瘋兔胡蘿蔔重擊
+    MaxLevel: 5
+    Type: Weapon
+    TargetType: Attack
+    Range: 9
+    Cooldown: 3000
+    Requires:
+      SpCost: 35
+  - Id: 5026
+    Name: SU_SV_STEMSPEAR
+    Description: 銀藤莖槍
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Earth
+    CastTime: 1000
+    Cooldown: 3000
+    Requires:
+      SpCost: 45
+  - Id: 5029
+    Name: SU_SV_ROOTTWIST
+    Description: 銀藤根纏
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Earth
+    Duration1: 10000
+    CastTime: 1000
+    Cooldown: 8000
+    Requires:
+      SpCost: 40
+  # 靈魂使者代表技能增補（真 Id）
+  - Id: 5437
+    Name: SH_HOGOGONG_STRIKE
+    Description: 靈魂爆發
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Attack
+    Range: 9
+    Element: Ghost
+    SplashArea: 2
+    CastTime: 1500
+    Cooldown: 5000
+    Requires:
+      SpCost: 70
+  - Id: 5440
+    Name: SH_MARINE_FESTIVAL_OF_KI_SUL
+    Description: 符咒法陣
+    MaxLevel: 5
+    Type: Magic
+    TargetType: Ground
+    Range: 9
+    Element: Neutral
+    SplashArea: 2
+    Duration1: 8000
+    CastTime: 1500
+    Cooldown: 8000
+    Requires:
+      SpCost: 60
+
+  # ---- 結婚技能（WE_ 形狀）：skill_d effect "family"，
+  # map_d 依 social_d 家庭關係結算夫妻 SP 轉移
+  # （WE_MALE/WE_FEMALE，授予依 gender 過濾見 social_d
+  # marriage_skills）與召喚伴侶/子女/父母；無關係或
+  # 對象離線時 map_d 拒絕施放 ----
+  - Id: 5409
+    Name: WE_MALE
+    Description: 丈夫的愛意
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Cooldown: 60000
+    Requires:
+      SpCost: 10
+  - Id: 5410
+    Name: WE_FEMALE
+    Description: 妻子的愛意
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Support
+    Range: 9
+    Cooldown: 60000
+    Requires:
+      SpCost: 10
+  - Id: 5411
+    Name: WE_CALLPARTNER
+    Description: 召喚伴侶
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Self
+    Cooldown: 60000
+    Requires:
+      SpCost: 20
+  - Id: 5412
+    Name: WE_CALLBABY
+    Description: 召喚養子
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Self
+    Cooldown: 60000
+    Requires:
+      SpCost: 20
+  - Id: 5413
+    Name: WE_CALLPARENT
+    Description: 召喚父母
+    MaxLevel: 1
+    Type: Weapon
+    TargetType: Self
+    Cooldown: 60000
+    Requires:
+      SpCost: 20
+
+  # ---- 特性技能形狀（四轉被動，每特性一招；aegis 為骨架
+  # 形狀待真表校準。特性數值結算在 formula_d trait_effects
+  # 以配點值計算，本技能等級目前只作學習形狀、未另加成，
+  # 誠實註記）----
+  - Id: 5414
+    Name: TRAIT_POW
+    Description: 威力特性修練
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5415
+    Name: TRAIT_STA
+    Description: 耐力特性修練
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5416
+    Name: TRAIT_WIS
+    Description: 智慧特性修練
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5417
+    Name: TRAIT_SPL
+    Description: 魔力特性修練
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5418
+    Name: TRAIT_CON
+    Description: 集中特性修練
+    MaxLevel: 10
+    Type: Weapon
+  - Id: 5419
+    Name: TRAIT_CRT
+    Description: 創造特性修練
+    MaxLevel: 10
+    Type: Weapon

@@ -1,0 +1,19 @@
+// 範例：傳送員（選單 + 傳送；不自動載入）
+// 學到的指令：mes / select / warp / close
+prontera,155,180,4	script	傳送員#範例	4_M_SAGE_A,{
+	mes "[傳送員]";
+	mes "想去哪裡？";
+	next;
+	switch (select("依斯魯得:吉芬:取消")) {
+	case 1:
+		warp "izlude",128,98;
+		end;
+	case 2:
+		warp "geffen",120,100;
+		end;
+	default:
+		mes "[傳送員]";
+		mes "隨時歡迎回來。";
+		close;
+	}
+}

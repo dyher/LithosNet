@@ -1,0 +1,34 @@
+// 物品基底（ES2 std/ 式）：由匯入的 item_db 列
+// （item_d）建成的執行期物品。地面掉落繼承它。aegis
+// 名稱不在 item_db 的掉落（部分匯入）仍以其
+// aegis 名稱存在於地面，item_id 0。
+//
+// 裝備掉落帶逐件實例紀錄（instance，形狀見 feature/inventory）：
+// 拾取時原 uid/精煉/卡片/options/bound 進背包。堆疊物品
+// instance 為 0，以 amount 計數。
+mapping item_def;
+string aegis;
+int amount;
+mapping instance;
+
+void setup_item(mapping def, string aegis_name, int n) {
+    item_def = def;
+    aegis = aegis_name;
+    amount = n ? n : 1;
+    instance = 0;
+}
+void setup_instance(mapping def, mapping inst) {
+    item_def = def;
+    instance = inst;
+    aegis = inst ? inst["aegis"] : "";
+    amount = 1;
+}
+mapping query_def() { return item_def; }
+string query_aegis() { return aegis; }
+int query_item_id() { return item_def ? item_def["id"]
+    : (instance ? instance["item_id"] : 0); }
+string query_name() { return item_def ? item_def["name"] : aegis; }
+int query_amount() { return amount; }
+mapping query_instance() { return instance; }
+int query_uid() { return instance ? instance["uid"] : 0; }
+int query_refine() { return instance ? instance["refine"] : 0; }

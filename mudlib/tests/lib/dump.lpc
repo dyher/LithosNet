@@ -1,0 +1,4 @@
+void create() {
+    write("FUNCS of /tests/lib/child:\n");
+    foreach (string f in functions(this_object())) write("  " + f + "\n");
+}

@@ -1,0 +1,2 @@
+// 由 map_d 依 mob_db 列 + npc spawn 行為每隻 spawn 的怪物 clone。
+inherit "/std/mob";

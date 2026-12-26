@@ -1,0 +1,17 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+class Point { int x; int y; }
+
+void do_tests() {
+    Point p = new(class Point);
+    p->x = 3;
+    p->y = 4;
+    ASSERT_EQ(3, p->x);
+    ASSERT_EQ(4, p->y);
+    ASSERT_EQ(1, classp(p));
+    ASSERT_EQ("class", typeof(p));
+    ASSERT_EQ(0, p->x == 0);
+    p->x++;
+    ASSERT_EQ(4, p->x);
+}

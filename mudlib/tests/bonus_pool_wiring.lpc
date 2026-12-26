@@ -1,0 +1,212 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// bonus 池消費接線（段B）：map_d effective_cast_ms /
+// effective_cooldown_ms 套新詠唱/冷卻池、RES/MRES/遠程
+// 減傷、C.RATE 暴擊、必中池。裝備池以手動 entries 餵
+// 聚合（同 mmorpg_bonus2 形狀）；技能 def 以手寫 mapping
+// 餵 map_d（skill_d 現行 def 無拆分欄位，拆分形狀另測）。
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    object map_d = load_object("/adm/daemons/map_d");
+
+    // ---- 技能 def 形狀：總和版（現行 skill_d）/ 拆分版 ----
+    mapping def_total = ([
+        "name": "TEST_CAST",
+        "cast_times": ({ 1000, 2000 }), "cast_time_ms": 1000,
+        "cooldowns": ({ 5000 }), "cooldown_ms": 5000,
+        "after_cast_delays": ({ 0 }), "after_cast_delay_ms": 0,
+    ]);
+    // 注意：本 LPC mapping + 會改左運算元，各 def 逐一
+    // 新建、不用 + 衍生（免互相污染）
+    mapping def_split = ([
+        "name": "TEST_CAST",
+        "cast_times": ({ 1500 }), "cast_time_ms": 1500,
+        "variable_cast_times": ({ 1000 }),
+        "fixed_cast_times": ({ 500 }),
+        "cooldowns": ({ 5000 }), "cooldown_ms": 5000,
+        "after_cast_delays": ({ 0 }), "after_cast_delay_ms": 0,
+    ]);
+    mapping def_fixed_only = ([
+        "name": "TEST_CAST",
+        "cast_times": ({ 1500 }), "cast_time_ms": 1500,
+        "fixed_cast_ms": 500,
+        "cooldowns": ({ 5000 }), "cooldown_ms": 5000,
+        "after_cast_delays": ({ 0 }), "after_cast_delay_ms": 0,
+    ]);
+    mapping def_instant = ([
+        "name": "TEST_CAST",
+        "cast_times": ({ 0 }), "cast_time_ms": 0,
+        "cooldowns": ({ 0 }), "cooldown_ms": 0,
+        "after_cast_delays": ({ 0 }), "after_cast_delay_ms": 0,
+    ]);
+
+    // ---- 玩家：A 無加成、B 裝備池、C 特性配點 ----
+    object pa_ob = clone_object("/clone/player");
+    pa_ob->setup_char(([ "char_id": 990101, "name": "PoolPlain",
+                         "hp": 100, "max_hp": 100, "exp": 0,
+                         "job": 1, "level": 10,
+                         "inventory": ([]), "skills": ([]) ]));
+    mapping pa = ([ "ob": pa_ob, "char_id": 990101,
+                    "name": "PoolPlain", "map": "prontera" ]);
+
+    item_d->add_rows(({ ([
+        "Id": 990101, "AegisName": "Pool_Test_Bow",
+        "Name": "池接線測試弓", "Type": "Weapon",
+        "SubType": "Bow", "Attack": 10,
+        "Locations": ([ "Right_Hand": 1 ]), "Slots": 0,
+    ]) }));
+    object pb_ob = clone_object("/clone/player");
+    pb_ob->setup_char(([ "char_id": 990102, "name": "PoolEquip",
+                         "hp": 100, "max_hp": 100, "exp": 0,
+                         "job": 1, "level": 10,
+                         "inventory": ([]), "skills": ([]) ]));
+    mapping pb = ([ "ob": pb_ob, "char_id": 990102,
+                    "name": "PoolEquip", "map": "prontera" ]);
+    pb_ob->add_item("Pool_Test_Bow", 1);
+    ASSERT_EQ(1, item_d->equip(pb_ob, "Pool_Test_Bow")["ok"]);
+    pb_ob->set_equip_bonuses("Right_Hand", ({
+        ([ "kind": "bonus", "name": "bVariableCastrate",
+           "args": ({ -30 }) ]),
+        ([ "kind": "bonus", "name": "bFixedCastrate",
+           "args": ({ -50 }) ]),
+        ([ "kind": "bonus", "name": "bVariableCast",
+           "args": ({ -100 }) ]),
+        ([ "kind": "bonus", "name": "bFixedCast",
+           "args": ({ -200 }) ]),
+        ([ "kind": "bonus", "name": "bDelayrate",
+           "args": ({ -10 }) ]),
+        ([ "kind": "bonus", "name": "bRes", "args": ({ 100 }) ]),
+        ([ "kind": "bonus", "name": "bMRes", "args": ({ 50 }) ]),
+        ([ "kind": "bonus", "name": "bCRate", "args": ({ 7 }) ]),
+        ([ "kind": "bonus", "name": "bPerfectHitAddRate",
+           "args": ({ 30 }) ]),
+        ([ "kind": "bonus", "name": "bLongAtkDef",
+           "args": ({ 10 }) ]),
+        ([ "kind": "bonus2", "name": "bVariableCastrate",
+           "args": ({ "TEST_CAST", -10 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillFixedCast",
+           "args": ({ "TEST_CAST", -50 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillDelay",
+           "args": ({ "TEST_CAST", -500 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillCooldown",
+           "args": ({ "TEST_CAST", -1000 }) ]),
+    }));
+
+    object pc_ob = clone_object("/clone/player");
+    pc_ob->setup_char(([ "char_id": 990103, "name": "PoolTrait",
+                         "hp": 100, "max_hp": 100, "exp": 0,
+                         "job": 1, "level": 10,
+                         "inventory": ([]), "skills": ([]),
+                         "trait_stats": ([ "sta": 50, "wis": 50,
+                                           "con": 40,
+                                           "crt": 30 ]) ]));
+    mapping pc = ([ "ob": pc_ob, "char_id": 990103,
+                    "name": "PoolTrait", "map": "prontera" ]);
+
+    // ---- 拆分形狀：無欄位全變動段、拆分版、只給 fixed ----
+    mapping split = map_d->cast_split_ms(def_total, 2);
+    ASSERT_EQ(0, split["split"]);
+    ASSERT_EQ(2000, split["variable_ms"]);
+    ASSERT_EQ(0, split["fixed_ms"]);
+    split = map_d->cast_split_ms(def_split, 1);
+    ASSERT_EQ(1, split["split"]);
+    ASSERT_EQ(1000, split["variable_ms"]);
+    ASSERT_EQ(500, split["fixed_ms"]);
+    split = map_d->cast_split_ms(def_fixed_only, 1);
+    ASSERT_EQ(1000, split["variable_ms"]);
+    ASSERT_EQ(500, split["fixed_ms"]);
+
+    // ---- 詠唱：段C 起變動段套素質縮短（劍士 DEX12/INT10
+    // -> 剩餘 74%）；裝備池逐段結算後再套素質係數 ----
+    ASSERT_EQ(740, map_d->effective_cast_ms(pa, def_total, 1));
+    ASSERT_EQ(1480, map_d->effective_cast_ms(pa, def_total, 2));
+    ASSERT_EQ(1240, map_d->effective_cast_ms(pa, def_split, 1));
+    // 拆分版：變動 1000 套 -40%（-30 全域 -10 逐技能）
+    // =600 再 -100ms =500；固定 500 套 -50% =250 再
+    // -200-50ms 下限 0；總 500
+    ASSERT_EQ(370, map_d->effective_cast_ms(pb, def_split, 1));
+    // 總和版：全視為變動段 500，固定毫秒池無段可套
+    // （-250 夾 0），總仍 500——skill_d 補拆分欄位前
+    // 固定池對現行技能不生效的誠實形狀
+    ASSERT_EQ(370, map_d->effective_cast_ms(pb, def_total, 1));
+    // CON 配點 40 -> cast_pct 10：1000 -> 900
+    ASSERT_EQ(666, map_d->effective_cast_ms(pc, def_total, 1));
+
+    // ---- 冷卻：delay_rate + skill_delay + skill_cooldown ----
+    ASSERT_EQ(5000, map_d->effective_cooldown_ms(
+        def_total, 1, pa));
+    // 5000 套 -10% =4500，再 -500-1000 =3000
+    ASSERT_EQ(3000, map_d->effective_cooldown_ms(
+        def_total, 1, pb));
+    // 逐技能池不套其他技能：只剩 delay_rate
+    mapping def_other = ([
+        "name": "OTHER_CAST",
+        "cast_times": ({ 1000 }), "cast_time_ms": 1000,
+        "cooldowns": ({ 5000 }), "cooldown_ms": 5000,
+        "after_cast_delays": ({ 0 }), "after_cast_delay_ms": 0,
+    ]);
+    ASSERT_EQ(4500, map_d->effective_cooldown_ms(
+        def_other, 1, pb));
+    // p=0 顯示路徑只算逐級值
+    ASSERT_EQ(5000, map_d->effective_cooldown_ms(
+        def_total, 1, 0));
+
+    // ---- RES/MRES/遠程減傷（incoming_damage_after_pools）----
+    ASSERT_EQ(1000, map_d->incoming_damage_after_pools(
+        pa, 1000, 0, 0));
+    ASSERT_EQ(0, map_d->incoming_damage_after_pools(
+        pb, 0, 0, 1));
+    // RES 100 -> 減傷 33%：670；遠程再套 long_atk_def
+    // 10%：603；MRES 50 -> 減傷 20%：800（遠程旗標不套
+    // 魔法）
+    ASSERT_EQ(670, map_d->incoming_damage_after_pools(
+        pb, 1000, 0, 0));
+    ASSERT_EQ(603, map_d->incoming_damage_after_pools(
+        pb, 1000, 0, 1));
+    ASSERT_EQ(800, map_d->incoming_damage_after_pools(
+        pb, 1000, 1, 0));
+    ASSERT_EQ(800, map_d->incoming_damage_after_pools(
+        pb, 1000, 1, 1));
+    // STA 配點 50 -> res 10 -> 減傷 4%：960
+    ASSERT_EQ(960, map_d->incoming_damage_after_pools(
+        pc, 1000, 0, 0));
+    // 弓判定（PvP 遠程減傷用）
+    ASSERT_EQ(1, map_d->ranged_weapon(pb));
+    ASSERT_EQ(0, map_d->ranged_weapon(pa));
+
+    // ---- C.RATE 暴擊：裝備池 +7；CRT 配點只算一次 ----
+    mapping mob_def = ([ "level": 99, "agi": 99, "luk": 0 ]);
+    int crit_a = map_d->combat_formula(pa, mob_def)
+        ["crit_chance"];
+    ASSERT_EQ(crit_a + 7, map_d->combat_formula(pb, mob_def)
+        ["crit_chance"]);
+    // CRT 30 -> crit 10（c_rate 同值不重複加）
+    ASSERT_EQ(crit_a + 10, map_d->combat_formula(pc, mob_def)
+        ["crit_chance"]);
+
+    // ---- 必中池：高 flee 下基礎命中夾 5，+30 -> 35 ----
+    ASSERT_EQ(5, map_d->player_hit_rate(pa, mob_def));
+    ASSERT_EQ(35, map_d->player_hit_rate(pb, mob_def));
+
+    // ---- 毫秒池對瞬發技能：正值可加、負值夾 0 ----
+    ASSERT_EQ(0, map_d->effective_cast_ms(pb, def_instant, 1));
+    pb_ob->set_equip_bonuses("Right_Hand", ({
+        ([ "kind": "bonus", "name": "bVariableCast",
+           "args": ({ 300 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillCooldown",
+           "args": ({ "TEST_CAST", -1000 }) ]),
+        ([ "kind": "bonus", "name": "bCastRate",
+           "args": ({ -20 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillCastRate",
+           "args": ({ "TEST_CAST", -50 }) ]),
+    }));
+    ASSERT_EQ(222, map_d->effective_cast_ms(pb, def_instant, 1));
+    // 舊池回歸：cast_rate -20 + skill_cast_rate -50 套
+    // 總和版 1000 -> 300，再加 variable_cast 300ms -> 600
+    // （舊行為 300 + 新毫秒池；新池為 0 時即舊值）
+    ASSERT_EQ(444, map_d->effective_cast_ms(pb, def_total, 1));
+    // 基礎冷卻 0 不因 skill_cooldown 變負
+    ASSERT_EQ(0, map_d->effective_cooldown_ms(
+        def_instant, 1, pb));
+}

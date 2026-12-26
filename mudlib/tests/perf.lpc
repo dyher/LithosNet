@@ -1,0 +1,284 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// Performance architecture (MMORPG.md "效能架構"): native entity batch
+// tick、worker pool jobs、journal+snapshot store、coalesced transport。
+
+mapping job_results;   // job id -> result mapping
+int got_connect;
+buffer client_got;
+
+void on_job(int id, mapping result) { job_results[id] = result; }
+void on_connect(int conn, mapping info) { got_connect = conn; }
+void on_disconnect(int conn, string reason) { }
+void client_read(int fd, buffer data) { client_got += data; }
+void client_close(int fd) { }
+
+// Poll worker 送達直到 n 個結果到達或約 5s poll 經過。
+// （正式環境 event loop 每 iteration 做此事；測試
+// 框架手動驅動。短 busy loop 加 poll 已足夠，
+// 因這裡 jobs 很小；經 call_out sleep 無法
+// 同步使用，故在 perf_counter_ns 上 spin。）
+void wait_jobs(int n) {
+    int deadline = perf_counter_ns() + 5000000000;
+    while (sizeof(job_results) < n && perf_counter_ns() < deadline)
+        mmorpg_job_poll();
+}
+
+void do_tests() {
+    mmorpg_reset();
+    job_results = ([]);
+    got_connect = 0;
+    client_got = allocate_buffer(0);
+
+    // ---- entity behaviors：wander 留在家、確定性 ----
+    mmorpg_map_create("perf_map", 100, 100, 16);
+    mmorpg_entity_add("perf_map", 2001, 50, 50, 2);
+    mmorpg_entity_add("perf_map", 2002, 50, 50, 2);
+    ASSERT_EQ(1, mmorpg_entity_behavior("perf_map", 2001,
+        ([ "mode": "wander", "radius": 3, "seed": 42 ])));
+    ASSERT_EQ(1, mmorpg_entity_behavior("perf_map", 2002,
+        ([ "mode": "wander", "radius": 3, "seed": 42 ])));
+    ASSERT_EQ(0, mmorpg_entity_behavior("perf_map", 9999,
+        ([ "mode": "wander" ])));
+    ASSERT(catch(mmorpg_entity_behavior("perf_map", 2001,
+        ([ "mode": "dance" ]))));
+    ASSERT_EQ("wander", mmorpg_entity_behaviors("perf_map")[2001]);
+    int moves = 0;
+    for (int t = 0; t < 50; t++) {
+        mixed *events = mmorpg_entity_tick("perf_map");
+        foreach (mixed ev in events) {
+            ASSERT_EQ("move", ev["type"]);
+            ASSERT(ev["x"] >= 47 && ev["x"] <= 53);
+            ASSERT(ev["y"] >= 47 && ev["y"] <= 53);
+            moves++;
+        }
+        // 相同 seed + 相同起點：兩 patrol 保持同步
+        ASSERT_EQ(mmorpg_entity_pos("perf_map", 2001),
+                  mmorpg_entity_pos("perf_map", 2002));
+    }
+    ASSERT(moves > 20);
+
+    // ---- expire behavior 移除 entity、now_ms 驅動時鐘 ----
+    mmorpg_entity_add("perf_map", 3001, 10, 10, 3);
+    ASSERT_EQ(1, mmorpg_entity_behavior("perf_map", 3001,
+        ([ "mode": "expire", "ttl_ms": 1000 ])));
+    // 尚未到期（時鐘在 0）：3001 無 expire 事件
+    mixed *evs = mmorpg_entity_tick("perf_map", ([ "now_ms": 0 ]));
+    foreach (mixed ev in evs) ASSERT(ev["id"] != 3001);
+    ASSERT(mmorpg_entity_pos("perf_map", 3001));
+    evs = mmorpg_entity_tick("perf_map", ([ "now_ms": 999999999999 ]));
+    int expired = 0;
+    foreach (mixed ev in evs)
+        if (ev["id"] == 3001 && ev["type"] == "expire") expired = 1;
+    ASSERT_EQ(1, expired);
+    ASSERT_EQ(0, mmorpg_entity_pos("perf_map", 3001));
+    ASSERT_EQ(0, mmorpg_entity_behaviors("perf_map")[3001]);
+
+    // ---- path behavior 跟隨原生路線並抵達 ----
+    mmorpg_entity_add("perf_map", 2003, 10, 10, 2);
+    ASSERT_EQ(1, mmorpg_entity_behavior("perf_map", 2003,
+        ([ "mode": "path", "target_x": 13, "target_y": 10 ])));
+    int arrived = 0, steps = 0;
+    for (int t = 0; t < 10 && !arrived; t++) {
+        foreach (mixed ev in mmorpg_entity_tick("perf_map")) {
+            if (ev["id"] != 2003) continue;
+            steps++;
+            if (ev["type"] == "arrive") arrived = 1;
+        }
+    }
+    ASSERT_EQ(1, arrived);
+    ASSERT_EQ(3, steps);
+    ASSERT_EQ(({ 13, 10, 2 }), mmorpg_entity_pos("perf_map", 2003));
+    // 不可達目標：註冊拒絕
+    for (int y = 0; y < 100; y++) mmorpg_map_set_blocked("perf_map", 20, y, 1);
+    ASSERT_EQ(0, mmorpg_entity_behavior("perf_map", 2003,
+        ([ "mode": "path", "target_x": 30, "target_y": 10 ])));
+    // clear + max_events 預算
+    ASSERT_EQ(1, mmorpg_entity_behavior("perf_map", 2001, 0));
+    ASSERT_EQ(0, mmorpg_entity_behavior("perf_map", 2001, 0));
+    evs = mmorpg_entity_tick("perf_map", ([ "max_events": 1 ]));
+    ASSERT(sizeof(evs) <= 1);
+    mmorpg_map_destroy("perf_map");
+
+    // ---- AI behavior：aggressive acquire + assist + chase + leash ----
+    mmorpg_map_create("ai_map", 60, 60, 16);
+    mmorpg_entity_add("ai_map", 150001, 30, 30, 1);   // player kind 1
+    mmorpg_entity_add("ai_map", 2001, 36, 30, 2);     // aggressive mob
+    mmorpg_entity_add("ai_map", 2002, 38, 32, 2);     // assist ally
+    mmorpg_entity_add("ai_map", 2003, 55, 55, 2);     // passive mob
+    mapping ai_cfg = ([ "mode": "ai", "aggressive": 1, "assist": 1,
+        "group": 1001, "sight_range": 10, "attack_range": 1,
+        "leash_radius": 20, "radius": 3, "seed": 7,
+        "interval_ms": 500, "wander_interval_ms": 2000 ]);
+    ASSERT_EQ(1, mmorpg_entity_behavior("ai_map", 2001, ai_cfg));
+    ASSERT_EQ(1, mmorpg_entity_behavior("ai_map", 2002, ai_cfg));
+    ASSERT_EQ(1, mmorpg_entity_behavior("ai_map", 2003,
+        ([ "mode": "ai", "aggressive": 0, "radius": 3, "seed": 9,
+           "interval_ms": 500 ])));
+    evs = mmorpg_entity_tick("ai_map", ([ "now_ms": 1000 ]));
+    int acquires = 0, assists = 0;
+    foreach (mixed ev in evs) {
+        if (ev["type"] == "acquire") {
+            acquires++;
+            ASSERT_EQ(150001, ev["target"]);
+            if (ev["assist"]) assists++;
+        }
+    }
+    ASSERT_EQ(2, acquires);       // aggressor + assist ally
+    ASSERT_EQ(1, assists);
+    ASSERT_EQ(150001,
+        mmorpg_entity_behavior_info("ai_map", 2001)["target_id"]);
+    // interval 門：立即第二次 tick 不推進任何事
+    evs = mmorpg_entity_tick("ai_map", ([ "now_ms": 1100 ]));
+    foreach (mixed ev in evs) ASSERT(ev["id"] != 2001);
+    // chase 縮短距離並以 in_range 結束；passive mob 永不鎖定
+    int in_range = 0;
+    for (int t = 0; t < 12 && !in_range; t++) {
+        evs = mmorpg_entity_tick("ai_map",
+            ([ "now_ms": 1500 + t * 500 ]));
+        foreach (mixed ev in evs)
+            if (ev["id"] == 2001 && ev["type"] == "in_range")
+                in_range = 1;
+    }
+    ASSERT_EQ(1, in_range);
+    mixed *mpos = mmorpg_entity_pos("ai_map", 2001);
+    ASSERT(mpos[0] >= 29 && mpos[0] <= 31 && mpos[1] >= 29 && mpos[1] <= 31);
+    ASSERT_EQ(0, mmorpg_entity_behavior_info("ai_map", 2003)["target_id"]);
+    // passive mob 上的強制目標（damage aggro），再 clear
+    ASSERT_EQ(1, mmorpg_entity_behavior_target("ai_map", 2003, 150001));
+    ASSERT_EQ(150001,
+        mmorpg_entity_behavior_info("ai_map", 2003)["target_id"]);
+    ASSERT_EQ(1, mmorpg_entity_behavior_target("ai_map", 2003, 0));
+    ASSERT_EQ(0, mmorpg_entity_behavior_target("ai_map", 9999, 150001));
+    // 目標消失：lost(gone) + 回家
+    mmorpg_entity_remove("ai_map", 150001);
+    int lost = 0;
+    evs = mmorpg_entity_tick("ai_map", ([ "now_ms": 20000 ]));
+    foreach (mixed ev in evs)
+        if (ev["id"] == 2001 && ev["type"] == "lost" &&
+            ev["reason"] == "gone") lost = 1;
+    ASSERT_EQ(1, lost);
+    ASSERT_EQ(1, mmorpg_entity_behavior_info("ai_map", 2001)["returning"]);
+    int returned = 0;
+    for (int t = 0; t < 20 && !returned; t++) {
+        evs = mmorpg_entity_tick("ai_map",
+            ([ "now_ms": 20500 + t * 500 ]));
+        foreach (mixed ev in evs)
+            if (ev["id"] == 2001 && ev["type"] == "returned")
+                returned = 1;
+    }
+    ASSERT_EQ(1, returned);
+    ASSERT_EQ(({ 36, 30, 2 }), mmorpg_entity_pos("ai_map", 2001));
+    mmorpg_map_destroy("ai_map");
+
+    // ---- worker pool：path / hash / compress / parse off-thread ----
+    mapping cfg = mmorpg_job_config(([ "workers": 2, "max_queue": 64 ]));
+    ASSERT_EQ(2, cfg["workers"]);
+    mmorpg_map_create("job_map", 50, 50, 16);
+    int j1 = mmorpg_job_submit("path",
+        ([ "map": "job_map", "x0": 0, "y0": 0, "x1": 3, "y1": 0 ]),
+        this_object(), "on_job");
+    int j2 = mmorpg_job_submit("hash", ([ "data": "abc" ]),
+        this_object(), "on_job");
+    int j3 = mmorpg_job_submit("compress",
+        ([ "data": "hello hello hello hello" ]), (: on_job :));
+    int j4 = mmorpg_job_submit("parse_yaml",
+        ([ "data": "a: 1\nb:\n  - x\n  - y\n" ]), this_object(), "on_job");
+    int j5 = mmorpg_job_submit("path",
+        ([ "map": "no_such_map", "x0": 0, "y0": 0, "x1": 1, "y1": 1 ]),
+        this_object(), "on_job");
+    ASSERT(j1 > 0 && j2 > j1);
+    ASSERT(catch(mmorpg_job_submit("dance", ([]), this_object(), "on_job")));
+    wait_jobs(5);
+    ASSERT_EQ(5, sizeof(job_results));
+    ASSERT_EQ(1, job_results[j1]["ok"]);
+    ASSERT_EQ(3, sizeof(job_results[j1]["result"]));
+    ASSERT_EQ(({ 3, 0 }), job_results[j1]["result"][2]);
+    ASSERT_EQ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              job_results[j2]["result"]); // sha256("abc")
+    ASSERT_EQ(1, job_results[j3]["ok"]);
+    ASSERT(sizeof(job_results[j3]["result"]) > 0);
+    ASSERT_EQ(1, job_results[j4]["result"]["a"]);
+    ASSERT_EQ(({ "x", "y" }), job_results[j4]["result"]["b"]);
+    ASSERT_EQ(0, job_results[j5]["ok"]); // error 送達、不拋出
+    ASSERT(job_results[j5]["error"]);
+    ASSERT_EQ(0, mmorpg_job_info(j1)); // 已送達 jobs 被遺忘
+    mmorpg_map_destroy("job_map");
+
+    // ---- journal + snapshot store ----
+    // 每次執行唯一 dir 不必要：先 close + rm 殘留
+    mmorpg_store_open("perf_store", "/data/bench_store",
+        ([ "fsync": "always", "snapshot_every": 4 ]));
+    // 不論先前測試執行，自已知狀態開始
+    foreach (mixed k in mmorpg_store_keys("perf_store"))
+        mmorpg_store_delete("perf_store", k);
+    int seq = mmorpg_store_put("perf_store", "hero",
+        ([ "level": 10, "zeny": 1000, "bag": ({ 501, 502 }) ]));
+    ASSERT(seq > 0);
+    mmorpg_store_put("perf_store", "mage", ([ "level": 5 ]));
+    ASSERT_EQ(10, mmorpg_store_get("perf_store", "hero")["level"]);
+    ASSERT_EQ(({ 501, 502 }), mmorpg_store_get("perf_store", "hero")["bag"]);
+    ASSERT_EQ(0, mmorpg_store_get("perf_store", "nobody"));
+    mmorpg_store_delete("perf_store", "mage");
+    ASSERT_EQ(0, mmorpg_store_get("perf_store", "mage"));
+    // snapshot_every=4 已至少 compact 一次；再強制一次
+    mmorpg_store_snapshot("perf_store");
+    mapping sinfo = mmorpg_store_info("perf_store");
+    ASSERT_EQ(0, sinfo["since_snapshot"]);
+    ASSERT_EQ(1, sinfo["keys"]);
+    mmorpg_store_put("perf_store", "after", 42);
+    ASSERT_EQ(1, mmorpg_store_close("perf_store"));
+    // 重開：snapshot + journal replay 還原一切
+    sinfo = mmorpg_store_open("perf_store", "/data/bench_store",
+        ([ "fsync": "batch" ]));
+    ASSERT_EQ(1, sinfo["snapshot_loaded"]);
+    ASSERT(sinfo["recovered_records"] >= 1);
+    ASSERT_EQ(0, sinfo["dropped_tail_bytes"]);
+    ASSERT_EQ(42, mmorpg_store_get("perf_store", "after"));
+    ASSERT_EQ(1000, mmorpg_store_get("perf_store", "hero")["zeny"]);
+    ASSERT_EQ(({ "perf_store" }), mmorpg_store_list());
+    mmorpg_store_close("perf_store");
+    // 模擬 torn tail：附加垃圾到 journal、重開
+    write_file("/data/bench_store/perf_store.journal", "GARBAGE-TAIL", 0);
+    // write_file 附加？不論如何確保垃圾在尾端，藉由
+    // 檢查 recovery 回報 dropped bytes 且資料存活
+    sinfo = mmorpg_store_open("perf_store", "/data/bench_store");
+    ASSERT(sinfo["dropped_tail_bytes"] > 0);
+    ASSERT_EQ(42, mmorpg_store_get("perf_store", "after"));
+    mmorpg_store_close("perf_store");
+
+    // ---- coalesced transport：sends 排隊直到 flush ----
+    mmorpg_proto_define("perf_echo", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "packets": ([
+            0x0002: ([ "len": -1, "fields": ({ ({ "text", "p2" }) }) ]),
+        ]),
+    ]));
+    int listener = mmorpg_listen(0, "perf_echo", this_object(),
+        ([ "address": "127.0.0.1", "flush": "coalesce",
+           "flush_bytes": 100000 ]));
+    ASSERT_EQ("coalesce", mmorpg_listener_info(listener)["flush"]);
+    int port = mmorpg_listener_info(listener)["port"];
+    int fd = socket_create(3, "client_read", "client_close");
+    socket_connect(fd, "127.0.0.1 " + port, "client_read", "client_close");
+    for (int i = 0; i < 200 && !got_connect; i++) mmorpg_transport_poll();
+    ASSERT(got_connect > 0);
+    int queued = mmorpg_conn_send(got_connect, 0x0002, ([ "text": "one" ]));
+    queued += mmorpg_conn_send(got_connect, 0x0002, ([ "text": "two" ]));
+    ASSERT(queued > 0);
+    ASSERT_EQ(queued, mmorpg_conn_info(got_connect)["queued_out"]);
+    ASSERT_EQ(0, sizeof(client_got)); // wire 上尚無任何東西
+    ASSERT_EQ(queued, mmorpg_conn_flush(got_connect));
+    ASSERT_EQ(0, mmorpg_conn_info(got_connect)["queued_out"]);
+    for (int i = 0; i < 200 && sizeof(client_got) < queued; i++)
+        mmorpg_transport_poll();
+    ASSERT_EQ(queued, sizeof(client_got));
+    mixed *decoded = mmorpg_proto_decode("perf_echo", client_got);
+    ASSERT_EQ("one", decoded[0]["fields"]["text"]);
+    socket_close(fd);
+    mmorpg_listener_close(listener);
+    mmorpg_reset();
+}

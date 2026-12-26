@@ -1,0 +1,304 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 逐件裝備實例（段1）：唯一 uid、逐件精煉/卡片/options、
+// 舊存檔遷移、精煉 +11..+20、綁定交易檢查、倉庫實例存取。
+object make_player(int char_id, int account_id, string name) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": account_id,
+                          "name": name, "hp": 100, "max_hp": 100,
+                          "exp": 0, "job": 1, "level": 10,
+                          "zeny": 1000000, "inventory": ([]),
+                          "skills": ([]) ]));
+    return player;
+}
+
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    mapping sword = item_d->query_by_aegis("Sword");
+
+    // ---- 唯一性：同 aegis 多件各自獨立 ----
+    object player = make_player(940001, 940100, "InstTester");
+    player->add_item("Sword", 3);
+    player->add_item("Red_Potion", 5);
+    player->add_item("Arrow", 100);
+    ASSERT_EQ(3, player->query_item_count("Sword"));
+    ASSERT_EQ(3, sizeof(player->query_instances()));
+    // 消耗品/彈藥維持堆疊，不生成實例
+    ASSERT_EQ(5, player->query_stack_inventory()["Red_Potion"]);
+    ASSERT_EQ(100, player->query_stack_inventory()["Arrow"]);
+    mixed *insts = player->instances_of("Sword");
+    int uid1 = insts[0]["uid"];
+    int uid2 = insts[1]["uid"];
+    int uid3 = insts[2]["uid"];
+    ASSERT(uid1 && uid2 && uid3);
+    ASSERT(uid1 != uid2 && uid2 != uid3 && uid1 != uid3);
+    ASSERT_EQ(1101, insts[0]["item_id"]);
+    ASSERT_EQ("none", insts[0]["bound"]);
+    ASSERT_EQ(0, insts[0]["expire"]);
+    ASSERT_EQ(0, sizeof(insts[0]["options"]));
+
+    // 逐件精煉/鑲卡不互相污染
+    player->add_item("Phracon", 10);
+    player->add_item("Poring_Card", 1);
+    mapping r = item_d->refine_instance(player, uid2, "normal",
+                                        9999, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(uid2, r["uid"]);
+    ASSERT_EQ(1, player->query_refine_uid(uid2));
+    ASSERT_EQ(0, player->query_refine_uid(uid1));
+    r = item_d->insert_card_instance(player, uid2,
+                                     "Poring_Card", 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, sizeof(player->query_cards_uid(uid2)));
+    ASSERT_EQ(0, sizeof(player->query_cards_uid(uid1)));
+
+    // 指定 uid 穿裝：精煉+卡片那件；卸下後穿另一件無加成殘留
+    r = item_d->equip_instance(player, uid2, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(uid2, r["uid"]);
+    ASSERT_EQ(uid2, player->query_equipped_uid("Right_Hand"));
+    ASSERT_EQ(27, player->query_equip_bonus()["attack"]);
+    ASSERT_EQ(2, player->query_equip_bonus()["luk"]);
+    item_d->unequip(player, "Right_Hand", 0);
+    item_d->equip_instance(player, uid1, 0);
+    ASSERT_EQ(25, player->query_equip_bonus()["attack"]);
+    ASSERT_EQ(0, player->query_equip_bonus()["luk"]);
+    item_d->unequip(player, "Right_Hand", 0);
+
+    // options 附魔結算（id 1=STR、9=ATK；未知 id 不結算不丟棄）
+    mapping enchanted = player->add_item_instance("Knife", ([
+        "options": ({ ([ "id": 1, "value": 3, "param": 0 ]),
+                      ([ "id": 9, "value": 5, "param": 0 ]),
+                      ([ "id": 999, "value": 50, "param": 0 ]) }) ]));
+    item_d->equip_instance(player, enchanted["uid"], 0);
+    ASSERT_EQ(3, player->query_equip_bonus()["str"]);
+    // Knife ATK 17 + option 5 + STR 3
+    ASSERT_EQ(25, player->query_equip_bonus()["attack"]);
+    item_d->unequip(player, "Right_Hand", 0);
+
+    // expire 形狀：到期 prune、未到期保留
+    mapping rented = player->add_item_instance("Guard", ([
+        "expire": time() + 3600 ]));
+    mapping stale = player->add_item_instance("Guard", ([
+        "expire": time() - 5 ]));
+    ASSERT_EQ(1, sizeof(player->prune_expired_instances(time())));
+    ASSERT(player->query_instance(rented["uid"]));
+    ASSERT_EQ(0, player->query_instance(stale["uid"]));
+
+    // ---- 舊存檔遷移不遺失 ----
+    object old = clone_object("/clone/player");
+    old->setup_char(([ "char_id": 940002, "account_id": 940101,
+                       "name": "LegacyTester", "hp": 100,
+                       "max_hp": 100, "exp": 0, "job": 1,
+                       "level": 10, "zeny": 1000,
+                       "inventory": ([ "Sword": 2,
+                                       "Cotton_Shirt": 1,
+                                       "Jellopy": 7 ]),
+                       "equipment": ([
+                           "Right_Hand": "Sword",
+                           "Armor": "Cotton_Shirt" ]),
+                       "equip_state": ([
+                           "Sword": ([ "refine": 7,
+                               "cards": ({ "Poring_Card" }) ]),
+                           "Cotton_Shirt": ([ "refine": 3,
+                                              "cards": ({}) ]) ]),
+                       "skills": ([]) ]));
+    ASSERT_EQ(2, old->query_item_count("Sword"));
+    ASSERT_EQ(1, old->query_item_count("Cotton_Shirt"));
+    ASSERT_EQ(7, old->query_item_count("Jellopy"));
+    ASSERT_EQ(3, sizeof(old->query_instances()));
+    // 穿著件帶舊精煉/卡片，另一件 Sword 為白件
+    mapping worn = old->query_equipped_instance("Right_Hand");
+    ASSERT(worn);
+    ASSERT_EQ(7, worn["refine"]);
+    ASSERT_EQ(1, sizeof(worn["cards"]));
+    ASSERT_EQ(3, old->query_equipped_instance("Armor")["refine"]);
+    int white = 0;
+    foreach (mixed inst in old->instances_of("Sword"))
+        if (!old->is_worn_uid(inst["uid"]) &&
+            inst["refine"] == 0)
+            white++;
+    ASSERT_EQ(1, white);
+    // 新存檔 round-trip：uid 穩定、穿著/精煉保留
+    mapping saved = old->save_fields();
+    ASSERT_EQ(0, saved["inventory"]["Sword"]);
+    ASSERT_EQ(7, saved["inventory"]["Jellopy"]);
+    object restored = clone_object("/clone/player");
+    restored->setup_char(([ "char_id": 940002,
+                            "account_id": 940101,
+                            "name": "LegacyTester", "hp": 100,
+                            "max_hp": 100, "exp": 0, "job": 1,
+                            "level": 10, "zeny": 1000,
+                            "inventory": saved["inventory"],
+                            "equipment": saved["equipment"],
+                            "item_instances":
+                                saved["item_instances"],
+                            "skills": ([]) ]));
+    ASSERT_EQ(worn["uid"],
+              restored->query_equipped_uid("Right_Hand"));
+    ASSERT_EQ(7, restored->query_refine("Sword"));
+    ASSERT_EQ(3, sizeof(restored->query_instances()));
+
+    // ---- 精煉 +11..+20 形狀 ----
+    ASSERT_EQ(20, item_d->refine_config()["max_refine"]);
+    ASSERT_EQ(1000, item_d->refine_rate(sword, 11, "normal"));
+    ASSERT_EQ(50, item_d->refine_rate(sword, 20, "normal"));
+    ASSERT_EQ(3050, item_d->refine_rate(sword, 20, "enriched"));
+    ASSERT_EQ(-1, item_d->refine_rate(sword, 21, "normal"));
+    // 加成：+10 = 20、+11 = 24、+20 = 60（武器等級1 每級2，
+    // +11 起雙倍）
+    ASSERT_EQ(20, item_d->refine_bonus(sword, 10)["attack"]);
+    ASSERT_EQ(24, item_d->refine_bonus(sword, 11)["attack"]);
+    ASSERT_EQ(60, item_d->refine_bonus(sword, 20)["attack"]);
+    ASSERT_EQ("Oridecon",
+              item_d->refine_material_for(sword, "normal", 11));
+    ASSERT_EQ(100, item_d->refine_fee_for(sword, 11));
+
+    object hi = make_player(940003, 940102, "HighRefine");
+    mapping hi_sword = hi->add_item_instance("Sword",
+                                             ([ "refine": 10 ]));
+    hi->add_item("HD_Oridecon", 3);
+    hi->add_item("Oridecon", 3);
+    int hi_uid = hi_sword["uid"];
+    // HD 衝 +11 失敗：下限保護停在 +10、不降不破
+    r = item_d->refine_instance(hi, hi_uid, "hd", 9999, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(0, r["success"]);
+    ASSERT_EQ(1, r["protected"]); ASSERT_EQ(0, r["downgraded"]);
+    ASSERT_EQ(10, hi->query_refine_uid(hi_uid));
+    // HD 成功 +11；一般礦衝 +12 失敗：損壞保留、不銷毀
+    r = item_d->refine_instance(hi, hi_uid, "hd", 0, 0);
+    ASSERT_EQ(1, r["success"]); ASSERT_EQ(11, r["refine"]);
+    item_d->equip_instance(hi, hi_uid, 0);
+    ASSERT_EQ(49, hi->query_equip_bonus()["attack"]);  // 25+24
+    r = item_d->refine_instance(hi, hi_uid, "normal", 9999, 0);
+    ASSERT_EQ(0, r["success"]); ASSERT_EQ(1, r["broken"]);
+    ASSERT_EQ(0, r["destroyed"]); ASSERT_EQ(11, r["refine"]);
+    ASSERT_EQ(1, hi->query_item_count("Sword"));
+    ASSERT_EQ(0, hi->query_equipped("Right_Hand"));  // 自動卸下
+    // 損壞不可穿、不可精煉；修復後可穿
+    ASSERT_EQ(0, item_d->equip_instance(hi, hi_uid, 0)["ok"]);
+    ASSERT_EQ(7, item_d->refine_instance(hi, hi_uid, "hd",
+                                         0, 0)["code"]);
+    r = item_d->repair_instance(hi, hi_uid);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, item_d->equip_instance(hi, hi_uid, 0)["ok"]);
+    ASSERT_EQ(49, hi->query_equip_bonus()["attack"]);
+    // HD 高段降級：+12 失敗降回 +11（下限 10 之上正常降）
+    hi->update_instance(hi_uid, ([ "refine": 12 ]));
+    r = item_d->refine_instance(hi, hi_uid, "hd", 9999, 0);
+    ASSERT_EQ(1, r["downgraded"]); ASSERT_EQ(11, r["refine"]);
+
+    // ---- 綁定 / 交易檢查介面（段2 用）----
+    object other = make_player(940004, 940103, "OtherTester");
+    mapping char_bound = player->add_item_instance("Sword", ([
+        "bound": "char", "bound_account": 940100,
+        "bound_char": 940001 ]));
+    mapping acct_bound = player->add_item_instance("Sword", ([
+        "bound": "account", "bound_account": 940100 ]));
+    mapping free_inst = player->query_instance(uid3);
+    ASSERT_EQ(0, item_d->can_trade_instance(
+        player, char_bound, other)["ok"]);
+    ASSERT_EQ(1, item_d->can_trade_instance(
+        player, char_bound, other)["code"]);
+    ASSERT_EQ(0, item_d->check_transfer(
+        char_bound, player, player, "storage")["ok"]);
+    ASSERT_EQ(0, item_d->check_transfer(
+        char_bound, player, 0, "drop")["ok"]);
+    ASSERT_EQ(0, item_d->can_trade_instance(
+        player, acct_bound, other)["ok"]);
+    ASSERT_EQ(2, item_d->can_trade_instance(
+        player, acct_bound, other)["code"]);
+    // 帳號綁定同帳號可存倉、不可賣店
+    ASSERT_EQ(1, item_d->check_transfer(
+        acct_bound, player, player, "storage")["ok"]);
+    ASSERT_EQ(0, item_d->check_transfer(
+        acct_bound, player, 0, "sell")["ok"]);
+    ASSERT_EQ(1, item_d->can_trade_instance(
+        player, free_inst, other)["ok"]);
+    // 穿著中不可交易；Trade NoSell 欄位結算（Rosary）
+    item_d->equip_instance(player, uid3, 0);
+    ASSERT_EQ(4, item_d->can_trade_instance(
+        player, free_inst, other)["code"]);
+    item_d->unequip(player, "Right_Hand", 0);
+    mapping rosary = player->add_item_instance("Rosary", 0);
+    ASSERT_EQ(3, item_d->check_transfer(
+        rosary, player, 0, "sell")["code"]);
+    ASSERT_EQ(1, item_d->can_trade_instance(
+        player, rosary, other)["ok"]);
+
+    // ---- 倉庫實例存取（hero 帳號，結尾清空）----
+    object social_d = load_object("/adm/daemons/social_d");
+    object account_d = load_object("/adm/daemons/account_d");
+    object keeper = make_player(940005, 2000001, "KeeperTester");
+    ASSERT_EQ(1, social_d->open_storage(keeper)["ok"]);
+    // 清掉先前失敗跑殘留的倉庫實例（測試可重跑）
+    foreach (mixed inst in
+             social_d->storage_list(keeper)["instances"])
+        account_d->storage_take_instance(2000001, inst["uid"]);
+    // 舊倉庫裝備計數遷移：直接塞 stack 計數後列表觸發遷移
+    account_d->storage_add(2000001, "Knife", 1);
+    mapping list = social_d->storage_list(keeper);
+    ASSERT_EQ(1, list["ok"]);
+    int migrated_uid = 0;
+    foreach (mixed inst in list["instances"])
+        if (inst["aegis"] == "Knife") migrated_uid = inst["uid"];
+    ASSERT(migrated_uid);
+    ASSERT_EQ(0, account_d->storage_of(2000001)["Knife"]);
+    r = social_d->storage_withdraw(keeper, "Knife", 1,
+                                   migrated_uid);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(migrated_uid, r["uid"]);
+    ASSERT(keeper->query_instance(migrated_uid));
+
+    // 精煉件存入/領出 uid 與狀態保留
+    mapping keeper_sword = keeper->add_item_instance("Sword", ([
+        "refine": 9, "cards": ({ "Poring_Card" }) ]));
+    int keeper_uid = keeper_sword["uid"];
+    r = social_d->storage_deposit(keeper, "Sword", 1, keeper_uid);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(keeper_uid, r["uid"]);
+    ASSERT_EQ(0, keeper->query_item_count("Sword"));
+    list = social_d->storage_list(keeper);
+    int found = 0;
+    foreach (mixed inst in list["instances"])
+        if (inst["uid"] == keeper_uid && inst["refine"] == 9 &&
+            sizeof(inst["cards"]) == 1)
+            found = 1;
+    ASSERT_EQ(1, found);
+    r = social_d->storage_withdraw(keeper, "Sword", 1, keeper_uid);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(9, keeper->query_refine_uid(keeper_uid));
+    // 穿著中存倉拒絕（code 9）、角色綁定存倉拒絕（code 8）
+    item_d->equip_instance(keeper, keeper_uid, 0);
+    ASSERT_EQ(9, social_d->storage_deposit(
+        keeper, "Sword", 1, keeper_uid)["code"]);
+    item_d->unequip(keeper, "Right_Hand", 0);
+    mapping keeper_bound = keeper->add_item_instance("Sword", ([
+        "bound": "char", "bound_account": 2000001,
+        "bound_char": 940005 ]));
+    ASSERT_EQ(8, social_d->storage_deposit(
+        keeper, "Sword", 1, keeper_bound["uid"])["code"]);
+    social_d->close_storage(940005);
+    // 清空測試倉庫殘留（防污染其他測試/存檔）
+    ASSERT_EQ(0, sizeof(account_d->storage_items_of(2000001)));
+
+    // ---- 地面實例採用（拾取路徑的狀態保留）----
+    mapping ground_inst = item_d->new_item_instance("Sword", ([
+        "refine": 5, "cards": ({ "Fabre_Card" }) ]));
+    object gitem = clone_object("/clone/item");
+    gitem->setup_instance(sword, ground_inst);
+    ASSERT_EQ(ground_inst["uid"], gitem->query_uid());
+    ASSERT_EQ(5, gitem->query_refine());
+    mapping adopted = other->add_instance(
+        gitem->query_instance());
+    ASSERT_EQ(ground_inst["uid"], adopted["uid"]);
+    ASSERT_EQ(5, other->query_refine_uid(adopted["uid"]));
+    ASSERT_EQ(1, sizeof(other->query_cards_uid(adopted["uid"])));
+
+    // 實例清單封包 encode（0 值欄位不遺失）
+    load_object("/adm/protocols")->define_protocols();
+    mixed *records = load_object("/adm/daemons/map_d")
+        ->instance_records(player, player->query_instances());
+    string wire = mmorpg_proto_encode("map", 0x00c6, ([
+        "count": sizeof(records), "items": records ]));
+    ASSERT_EQ(4 + 1 + 42 * sizeof(records), sizeof(wire));
+}

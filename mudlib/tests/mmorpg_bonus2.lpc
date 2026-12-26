@@ -1,0 +1,259 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// bonus3..5 與高頻缺失 bonus 結算（段B）：item_d 聚合池
+// （詠唱拆分/特性池/不可破壞/條件池）、formula_d 校準形狀、
+// auriga txt 11/21/22 欄全對映。script_d bonus 名稱表由整合
+// 者補（bVariableCastrate 等），本測試以手動 entries 餵聚合，
+// 不依賴名稱表先行落地。
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    object formula_d = load_object("/adm/daemons/formula_d");
+
+    // ---- 對映表形狀（script_d 補名後即生效的契約）----
+    mapping flat = item_d->flat_bonus_keys();
+    ASSERT_EQ("variable_cast_rate", flat["bVariableCastrate"]);
+    ASSERT_EQ("delay_rate", flat["bDelayrate"]);
+    ASSERT_EQ("p_atk", flat["bPAtk"]);
+    ASSERT_EQ("s_matk", flat["bSMatk"]);
+    ASSERT_EQ("pow", flat["bPow"]);
+    ASSERT_EQ("crt", flat["bCrt"]);
+    ASSERT_EQ("res", flat["bRes"]);
+    ASSERT_EQ("mres", flat["bMRes"]);
+    ASSERT_EQ("c_rate", flat["bCRate"]);
+    ASSERT_EQ("fixed_cast", flat["bFixedCast"]);
+    ASSERT_EQ("fixed_cast_rate", flat["bFixedCastrate"]);
+    ASSERT_EQ("perfect_hit_add_rate", flat["bPerfectHitAddRate"]);
+    ASSERT_EQ("hp_regen_rate", flat["bHPrecovRate"]);
+    ASSERT_EQ("sp_regen_rate", flat["bSPrecovRate"]);
+    ASSERT_EQ("long_atk_def", flat["bLongAtkDef"]);
+    mapping cond = item_d->cond_bonus_keys();
+    ASSERT_EQ("skill_cooldown", cond["bSkillCooldown"]);
+    ASSERT_EQ("magic_add_size", cond["bMagicAddSize"]);
+    ASSERT_EQ("magic_add_class", cond["bMagicAddClass"]);
+    ASSERT_EQ("res_eff", cond["bResEff"]);
+    ASSERT_EQ("unbreakable_weapon",
+              item_d->unbreakable_bonus_keys()
+                  ["bUnbreakableWeapon"][0]);
+    mapping empty = item_d->empty_bonus();
+    ASSERT_EQ(0, empty["p_atk"]);
+    ASSERT_EQ(0, empty["traits"]["pow"]);
+    ASSERT_EQ(0, sizeof(empty["skill_cooldown"]));
+    ASSERT_EQ(0, sizeof(empty["unbreakable"]));
+
+    // ---- 聚合：手動 entries 餵已穿裝備欄位 ----
+    item_d->add_rows(({ ([
+        "Id": 990001, "AegisName": "Bonus2_Test_Sword",
+        "Name": "段B測試劍", "Type": "Weapon", "Attack": 10,
+        "Locations": ([ "Right_Hand": 1 ]), "Slots": 0,
+    ]) }));
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 990001, "name": "Bonus2Tester",
+                          "hp": 100, "max_hp": 100, "exp": 0,
+                          "job": 1, "level": 10,
+                          "inventory": ([]), "skills": ([]) ]));
+    player->add_item("Bonus2_Test_Sword", 1);
+    mapping r = item_d->equip(player, "Bonus2_Test_Sword");
+    ASSERT_EQ(1, r["ok"]);
+    player->set_equip_bonuses("Right_Hand", ({
+        ([ "kind": "bonus", "name": "bVariableCastrate",
+           "args": ({ -30 }) ]),
+        ([ "kind": "bonus", "name": "bFixedCastrate",
+           "args": ({ -50 }) ]),
+        ([ "kind": "bonus", "name": "bFixedCast",
+           "args": ({ -200 }) ]),
+        ([ "kind": "bonus", "name": "bDelayrate",
+           "args": ({ -10 }) ]),
+        ([ "kind": "bonus", "name": "bPAtk", "args": ({ 3 }) ]),
+        ([ "kind": "bonus", "name": "bSMatk", "args": ({ 4 }) ]),
+        ([ "kind": "bonus", "name": "bRes", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bMRes", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bCRate", "args": ({ 7 }) ]),
+        ([ "kind": "bonus", "name": "bPerfectHitAddRate",
+           "args": ({ 5 }) ]),
+        ([ "kind": "bonus", "name": "bLongAtkDef",
+           "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bHPrecovRate",
+           "args": ({ 20 }) ]),
+        ([ "kind": "bonus", "name": "bSPrecovRate",
+           "args": ({ 30 }) ]),
+        // 裝備特性點各 10：trait_effects 增量折入既有池
+        ([ "kind": "bonus", "name": "bPow", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bSta", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bWis", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bSpl", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bCon", "args": ({ 10 }) ]),
+        ([ "kind": "bonus", "name": "bCrt", "args": ({ 10 }) ]),
+        // 不可破壞參數無意義：寫 0 亦立旗標
+        ([ "kind": "bonus", "name": "bUnbreakableWeapon",
+           "args": ({ 0 }) ]),
+        ([ "kind": "bonus", "name": "bUnbreakableHelm",
+           "args": ({ 1 }) ]),
+        ([ "kind": "bonus2", "name": "bSkillCooldown",
+           "args": ({ "SM_BASH", -1000 }) ]),
+        ([ "kind": "bonus2", "name": "bVariableCastrate",
+           "args": ({ "SM_BASH", -10 }) ]),
+        // Size_Large=3 / Class_Boss=2 / Eff_Stun=1 選擇器 id
+        ([ "kind": "bonus2", "name": "bMagicAddSize",
+           "args": ({ 3, 15 }) ]),
+        ([ "kind": "bonus2", "name": "bMagicAddClass",
+           "args": ({ 2, 20 }) ]),
+        ([ "kind": "bonus2", "name": "bResEff",
+           "args": ({ 1, 25 }) ]),
+    }));
+    mapping bonus = item_d->query_equip_bonus(player);
+    // 特性池：直加 + 裝備特性增量（POW10->p_atk2 等）
+    ASSERT_EQ(10, bonus["pow"]);
+    ASSERT_EQ(10, bonus["traits"]["spl"]);
+    ASSERT_EQ(5, bonus["p_atk"]);        // 3 + 2
+    ASSERT_EQ(6, bonus["s_matk"]);       // 4 + 2
+    ASSERT_EQ(12, bonus["res"]);         // 10 + 2
+    ASSERT_EQ(12, bonus["mres"]);
+    ASSERT_EQ(10, bonus["c_rate"]);      // 7 + 3
+    ASSERT_EQ(10, bonus["trait_bonus_effects"]["pow_atk"]);
+    // 增量折入既有池
+    ASSERT_EQ(5, bonus["attack_rate"]);  // POW attack_pct
+    ASSERT_EQ(5, bonus["magic_attack_rate"]);
+    ASSERT_EQ(5, bonus["hit"]);          // CON hit
+    ASSERT_EQ(2, bonus["flee"]);
+    ASSERT_EQ(3, bonus["critical"]);     // CRT crit
+    ASSERT_EQ(2, bonus["defense"]);      // STA defense
+    ASSERT_EQ(2, bonus["magic_defense"]);
+    ASSERT_EQ(5, bonus["max_hp_rate"]);
+    ASSERT_EQ(5, bonus["max_sp_rate"]);
+    ASSERT_EQ(1, bonus["aspd_rate"]);
+    ASSERT_EQ(2, bonus["status_resist_rate"]);
+    // 詠唱/冷卻/回復/必中/遠程減傷池（帶號原值）
+    ASSERT_EQ(-32, bonus["variable_cast_rate"]);  // -30 - CON2
+    ASSERT_EQ(-50, bonus["fixed_cast_rate"]);
+    ASSERT_EQ(-200, bonus["fixed_cast"]);
+    ASSERT_EQ(-10, bonus["delay_rate"]);
+    ASSERT_EQ(20, bonus["hp_regen_rate"]);
+    ASSERT_EQ(30, bonus["sp_regen_rate"]);
+    ASSERT_EQ(5, bonus["perfect_hit_add_rate"]);
+    ASSERT_EQ(10, bonus["long_atk_def"]);
+    ASSERT_EQ(-1000, bonus["skill_cooldown"]["SM_BASH"]);
+    ASSERT_EQ(-10, bonus["skill_variable_cast_rate"]["SM_BASH"]);
+    // 不可破壞旗標
+    ASSERT_EQ(1, bonus["unbreakable_weapon"]);
+    ASSERT_EQ(1, bonus["unbreakable"]["helm"]);
+    ASSERT_EQ(0, bonus["unbreakable_armor"]);
+    ASSERT_EQ(1, item_d->query_unbreakable(player, "weapon"));
+    ASSERT_EQ(0, item_d->query_unbreakable(player, "shoes"));
+    // 狀態抗性：bResEff 25 + STA 增量 2
+    ASSERT_EQ(27, item_d->query_res_eff_pct(player, 1));
+    // 魔法傷害百分比：體型15 + 階級20 + S.MATK6
+    mapping def = ([ "race": "Brute", "element": "Earth",
+                     "size": "Large", "class": "Boss" ]);
+    ASSERT_EQ(41, item_d->query_magic_damage_bonus_pct(
+        player, 0, def));
+    // 物理傷害百分比含 P.ATK 5（其餘條件池皆 0）
+    ASSERT_EQ(5, item_d->query_damage_bonus_pct(player, 0, def));
+
+    // ---- formula_d 校準形狀 ----
+    // 詠唱拆分：變動 1000 套 -42% = 580；固定 500 套 -50%
+    // 再加 -200ms，下限 0 前為 50；總 630
+    mapping cast = formula_d->cast_time_breakdown(
+        1000, 500, bonus, "SM_BASH");
+    ASSERT_EQ(-42, cast["variable_pct"]);
+    ASSERT_EQ(580, cast["variable_ms"]);
+    ASSERT_EQ(50, cast["fixed_ms"]);
+    ASSERT_EQ(630, cast["total_ms"]);
+    ASSERT_EQ(630, formula_d->apply_cast_bonus(
+        1000, 500, bonus, "SM_BASH"));
+    // 無 bonus 時原值；負值夾 0
+    ASSERT_EQ(1500, formula_d->apply_cast_bonus(1000, 500, 0, 0));
+    ASSERT_EQ(0, formula_d->apply_cast_bonus(
+        100, 100, ([ "fixed_cast": -9999,
+                     "variable_cast_rate": -200 ]), 0));
+    // 冷卻：5000 套 delay -10% = 4500，再加逐技能 -1000
+    ASSERT_EQ(3500, formula_d->apply_cooldown_bonus(
+        5000, bonus, "SM_BASH"));
+    ASSERT_EQ(4500, formula_d->apply_cooldown_bonus(
+        5000, bonus, "OTHER_SKILL"));
+    ASSERT_EQ(0, formula_d->apply_cooldown_bonus(0, bonus, 0));
+    // 特性池倍率/減傷里程碑（formula_approx，calibrated 0）
+    ASSERT_EQ(0, formula_d->trait_pool_shape()["calibrated"]);
+    ASSERT_EQ(105, formula_d->p_atk_factor_pct(5));
+    ASSERT_EQ(106, formula_d->s_matk_factor_pct(6));
+    ASSERT_EQ(0, formula_d->res_reduction_pct(0));
+    ASSERT_EQ(20, formula_d->res_reduction_pct(50));
+    ASSERT_EQ(33, formula_d->res_reduction_pct(100));
+    ASSERT_EQ(50, formula_d->res_reduction_pct(200));
+    ASSERT_EQ(670, formula_d->damage_after_res(1000, 100));
+    ASSERT_EQ(1, formula_d->damage_after_res(1, 100000));
+    ASSERT_EQ(100, formula_d->perfect_hit_rate(150));
+    ASSERT_EQ(900, formula_d->ranged_damage_after_def(1000, 10));
+    ASSERT_EQ(120, formula_d->regen_amount(100, 20));
+    ASSERT_EQ(7, sizeof(formula_d->res_table()));
+
+    // ---- auriga txt 全欄對映 ----
+    // 22 欄（含 Upper）：Job 遮罩 130 = Swordman|Knight、
+    // Upper 1 = Normal、Gender 1 = 男、Loc 2 = 右手、
+    // ATK:MATK = 100:50、wLV3/eLV10/View7/Refine1
+    mapping row22 = item_d->translate_txt_row(({
+        "990002", "Bonus2_Auriga_Sword", "段B劍", "4", "1000",
+        "500", "800", "100:50", "0", "1", "2", "130", "1", "1",
+        "2", "3", "10", "7", "1", "{ }",
+        "{ bonus bStr,1; }", "{ }" }));
+    ASSERT_EQ(990002, row22["Id"]);
+    ASSERT_EQ("Bonus2_Auriga_Sword", row22["AegisName"]);
+    ASSERT_EQ("段B劍", row22["Name"]);
+    ASSERT_EQ("Weapon", row22["Type"]);
+    ASSERT_EQ(100, row22["Attack"]);
+    ASSERT_EQ(50, row22["MagicAttack"]);
+    ASSERT_EQ(1, row22["Jobs"]["Swordman"]);
+    ASSERT_EQ(1, row22["Jobs"]["Knight"]);
+    ASSERT_EQ(0, row22["Jobs"]["Mage"]);
+    ASSERT_EQ(1, row22["Classes"]["Normal"]);
+    ASSERT_EQ("Male", row22["Gender"]);
+    ASSERT_EQ(1, row22["Locations"]["Right_Hand"]);
+    ASSERT_EQ(3, row22["WeaponLevel"]);
+    ASSERT_EQ(10, row22["EquipLevelMin"]);
+    ASSERT_EQ(7, row22["View"]);
+    ASSERT_EQ(1, row22["Refineable"]);
+    ASSERT_EQ("", row22["Script"]);
+    ASSERT_EQ("bonus bStr,1;", row22["EquipScript"]);
+    // 載入後 normalize 形狀 + 裝備限制（劍士/男/Lv10 可裝）
+    ASSERT_EQ(1, item_d->load_txt_rows(({ ({
+        "990002", "Bonus2_Auriga_Sword", "段B劍", "4", "1000",
+        "500", "800", "100:50", "0", "1", "2", "130", "1", "1",
+        "2", "3", "10", "7", "1", "{ }",
+        "{ bonus bStr,1; }", "{ }" }) })));
+    mapping auriga = item_d->query_by_aegis("Bonus2_Auriga_Sword");
+    ASSERT_EQ("Right_Hand", item_d->equip_slot(auriga));
+    ASSERT_EQ(50, auriga["magic_attack"]);
+    ASSERT_EQ(1, auriga["refineable"]);
+    ASSERT_EQ(1, item_d->can_equip(player, auriga)["ok"]);
+    // 21 欄（無 Upper）：Job 全開遮罩不限、Gender 0 女、
+    // Loc 768 = 頭上|頭中、script 含逗號欄原樣去括號
+    mapping row21 = item_d->translate_txt_row(({
+        "990003", "Bonus2_Auriga_Hat", "段B帽", "5", "2000",
+        "1000", "300", "0", "5", "0", "1", "4294967295", "0",
+        "768", "0", "1", "9", "0",
+        "{ itemheal rand(45,65),0; }", "{ }", "{ }" }));
+    ASSERT_EQ("Armor", row21["Type"]);
+    ASSERT_EQ(0, row21["Jobs"]);
+    ASSERT_EQ("Female", row21["Gender"]);
+    ASSERT_EQ(1, row21["Locations"]["Head_Top"]);
+    ASSERT_EQ(1, row21["Locations"]["Head_Mid"]);
+    ASSERT_EQ(0, row21["Refineable"]);
+    ASSERT_EQ("itemheal rand(45,65),0;", row21["Script"]);
+    // 11 欄舊樣本相容；欄數不足/壞 Id 跳過
+    mapping row11 = item_d->translate_txt_row(({
+        "990004", "Bonus2_Legacy", "舊樣本", "2", "300", "150",
+        "50", "0", "0", "0", "0" }));
+    ASSERT_EQ("Usable", row11["Type"]);
+    ASSERT_EQ(300, row11["Buy"]);
+    ASSERT_EQ(0, item_d->translate_txt_row(({ "1", "X" })));
+    ASSERT_EQ(0, item_d->translate_txt_row(({
+        "0", "X", "x", "3", "0", "0", "0", "0", "0", "0", "0" })));
+    // 遮罩解碼邊界：Job 0 不限、擴充 bit 保留 JobBitN、
+    // Upper 全開不限、Loc 盾/鞋/彈藥
+    ASSERT_EQ(0, sizeof(item_d->txt_job_mask(0)));
+    ASSERT_EQ(1, item_d->txt_job_mask(1 << 21)["JobBit21"]);
+    ASSERT_EQ(0, sizeof(item_d->txt_upper_mask(7)));
+    ASSERT_EQ(1, item_d->txt_loc_mask(32)["Left_Hand"]);
+    ASSERT_EQ(1, item_d->txt_loc_mask(64)["Shoes"]);
+    ASSERT_EQ(1, item_d->txt_loc_mask(32768)["Ammo"]);
+}

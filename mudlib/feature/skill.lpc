@@ -1,0 +1,79 @@
+// 技能 mixin（ES2 feature/ 式）：已學技能等級以
+// rAthena aegis 名稱為 key（NV_BASIC、SM_SWORD、...），加上施放
+// 消耗的 SP pool。定義與效果種類來自 skill_d
+// （匯入的 skill_db）；施放驗證／結算在 map_d。
+mapping skills;   // aegis 名稱 -> 等級
+int sp;
+int max_sp;          // 基礎 pool；裝備 bonus 疊加其上
+int bonus_max_sp;
+
+void init_skills(mapping saved, int saved_sp, int saved_max_sp) {
+    skills = saved ? saved : ([]);
+    max_sp = saved_max_sp > 0 ? saved_max_sp : 30;
+    sp = saved_sp;
+    if (sp < 0) sp = 0;
+    if (sp > max_sp) sp = max_sp;
+}
+
+int learn_skill(string name, int level) {
+    mapping def = load_object("/adm/daemons/skill_d")
+        ->query_by_name(name);
+    if (!def) return 0;
+    if (level > def["max_level"]) level = def["max_level"];
+    if (!skills) skills = ([]);
+    skills[name] = level;
+    return level;
+}
+
+// 經職業技能樹花點學習：經
+// skill_d validate_learn 驗證（樹成員資格／Requires／等級門檻／
+// 樹 MaxLevel／點數），成功時記錄多一級。
+// 成功回 0，否則回 validate_learn 錯誤碼（1..6）；
+// 花點本身是呼叫者的事（map_d 擁有點數）。
+int learn_skill_point(string job, string name, int points,
+                      int base_level, int job_level) {
+    object skill_d = load_object("/adm/daemons/skill_d");
+    int code = skill_d->validate_learn(job, name, query_skills(),
+                                       points, base_level, job_level);
+    if (code) return code;
+    learn_skill(name, query_skill_level(name) + 1);
+    return 0;
+}
+
+int query_skill_level(string name) {
+    return (skills && skills[name]) ? skills[name] : 0;
+}
+
+mapping query_skills() { return skills ? skills : ([]); }
+
+int query_sp() { return sp; }
+int query_max_sp() { return max_sp + bonus_max_sp; }
+int query_base_max_sp() { return max_sp; }
+void set_bonus_max_sp(int n) {
+    bonus_max_sp = n;
+    if (sp > query_max_sp()) sp = query_max_sp();
+}
+void set_sp(int n) {
+    sp = n;
+    if (sp < 0) sp = 0;
+    if (sp > query_max_sp()) sp = query_max_sp();
+}
+void set_max_sp(int n) {
+    max_sp = n;
+    if (sp > query_max_sp()) sp = query_max_sp();
+}
+
+// 為施放花 SP；不足時失敗（0，不扣）。
+int spend_sp(int amount) {
+    if (amount < 0 || sp < amount) return 0;
+    sp -= amount;
+    return 1;
+}
+
+// 回復 SP（heal 技能／物品），clamp 到 max_sp。
+int restore_sp(int amount) {
+    sp += amount;
+    if (sp > query_max_sp()) sp = query_max_sp();
+    if (sp < 0) sp = 0;
+    return sp;
+}

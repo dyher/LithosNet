@@ -1,0 +1,257 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 二進位 transport（MMORPG.md）：LPC 啟動綁定協定
+// 定義的 listener；driver 接受、餵原生協定引擎、分發
+// 解碼封包到 handler 函式、原生編碼回覆。
+// 此測試為自身 handler 物件與自身 loopback client
+// （sockets package），以 mmorpg_transport_poll() 驅動兩側。
+
+int got_connect;
+int client_conn;
+string client_text;
+int got_packet_cmd;
+string got_text;
+int got_disconnect;
+buffer client_got;
+int client_closed;
+
+void on_connect(int conn, mapping info) {
+    got_connect = conn;
+    ASSERT_EQ("echo", info["proto"]);
+}
+
+void on_echo(int conn, mapping packet) {
+    got_packet_cmd = packet["cmd"];
+    got_text = packet["fields"]["text"];
+    mmorpg_conn_send(conn, 0x0002, ([ "text": "re:" + got_text ]));
+}
+
+void on_client_connect(int conn, mapping info) {
+    client_conn = conn;
+    ASSERT_EQ(1, info["outbound"]);
+}
+void on_client_packet(int conn, mapping packet) {
+    client_text = packet["fields"]["text"];
+}
+void on_disconnect(int conn, string reason) {
+    got_disconnect = conn;
+}
+
+void on_error(int conn, string message) {
+    assert(0, "transport error: " + message);
+}
+
+void client_read(int fd, buffer data) { client_got += data; }
+void client_close(int fd) { client_closed = 1; }
+
+// Poll 兩側直到 cond 式狀態到達或約 2s 經過。
+void pump() {
+    int i;
+    for (i = 0; i < 200; i++) mmorpg_transport_poll();
+}
+
+int buffer_contains(buffer b, string needle) {
+    for (int i = 0; i + sizeof(needle) <= sizeof(b); i++) {
+        int ok = 1;
+        for (int k = 0; k < sizeof(needle); k++)
+            if (b[i + k] != needle[k]) { ok = 0; break; }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+void do_tests() {
+    mmorpg_reset();
+    got_connect = 0; got_packet_cmd = 0; got_text = 0;
+    got_disconnect = 0; client_got = allocate_buffer(0); client_closed = 0;
+
+    mmorpg_proto_define("echo", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            0x0001: ([ "len": -1, "handler": "on_echo", "fields": ({
+                ({ "text", "p2" }),
+            }) ]),
+            0x0002: ([ "len": -1, "fields": ({ ({ "text", "p2" }) }) ]),
+        ]),
+    ]));
+
+    // ephemeral port、handler = 此物件
+    int listener = mmorpg_listen(0, "echo", this_object(),
+        ([ "address": "127.0.0.1", "idle_timeout_ms": 60000 ]));
+    ASSERT(listener > 0);
+    mapping info = mmorpg_listener_info(listener);
+    int port = info["port"];
+    ASSERT(port > 0);
+    ASSERT_EQ(({ listener }), mmorpg_listeners());
+    ASSERT_EQ(0, info["connections"]);
+
+    // 經 sockets package 的 loopback client（binary mode 3）
+    int fd = socket_create(3, "client_read", "client_close");
+    ASSERT(fd >= 0);
+    ASSERT_EQ(1, socket_connect(fd, "127.0.0.1 " + port,
+        "client_read", "client_close"));
+    pump();
+    ASSERT(got_connect > 0);
+    ASSERT_EQ(1, mmorpg_listener_info(listener)["connections"]);
+    ASSERT_EQ(({ got_connect }), mmorpg_connections(listener));
+    ASSERT_EQ("127.0.0.1", mmorpg_conn_info(got_connect)["remote"][0..8]);
+
+    // client 以兩 chunk 送一封包；server handler 回覆
+    buffer wire = mmorpg_proto_encode("echo", 0x0001, ([ "text": "ping" ]));
+    socket_write(fd, wire[0..2]);
+    pump();
+    ASSERT_EQ(0, got_packet_cmd);
+    socket_write(fd, wire[3..]);
+    pump();
+    ASSERT_EQ(0x0001, got_packet_cmd);
+    ASSERT_EQ("ping", got_text);
+    ASSERT_EQ(1, mmorpg_conn_info(got_connect)["packets_in"]);
+    ASSERT_EQ(1, mmorpg_conn_info(got_connect)["packets_out"]);
+
+    // 回覆到達 client 並以相同定義解碼
+    ASSERT(sizeof(client_got) > 0);
+    mixed *decoded = mmorpg_proto_decode("echo", client_got);
+    ASSERT_EQ(0x0002, decoded[0]["cmd"]);
+    ASSERT_EQ("re:ping", decoded[0]["fields"]["text"]);
+
+    // encode-once broadcast 到兩連線（+ 重複與
+    // 未知 id，不得中止送達）：一次 encode 共用、
+    // 兩 client 收到相同 wire bytes
+    int first_conn = got_connect;
+    int fd2 = socket_create(3, "client_read", "client_close");
+    ASSERT(fd2 >= 0);
+    ASSERT_EQ(1, socket_connect(fd2, "127.0.0.1 " + port,
+        "client_read", "client_close"));
+    pump();
+    int second_conn = got_connect;
+    ASSERT(second_conn != first_conn);
+    ASSERT_EQ(2, sizeof(mmorpg_connections(listener)));
+    client_got = allocate_buffer(0);
+    mapping bc = mmorpg_broadcast(
+        ({ first_conn, second_conn, first_conn, 9999 }),
+        0x0002, ([ "text": "all" ]));
+    ASSERT_EQ(2, bc["sent"]);
+    ASSERT_EQ(1, bc["failed"]); // 未知 conn 9999
+    ASSERT_EQ(1, bc["encodes"]);
+    ASSERT_EQ(1, bc["groups"]);
+    pump();
+    mixed *one = mmorpg_proto_decode("echo", client_got);
+    ASSERT_EQ("all", one[0]["fields"]["text"]);
+    mixed *two = mmorpg_proto_decode("echo", one[1]);
+    ASSERT_EQ("all", two[0]["fields"]["text"]);
+    ASSERT_EQ(0, sizeof(two[1]));
+    // broadcast 給無人為 no-op、非錯誤
+    bc = mmorpg_broadcast(({}), 0x0002, ([ "text": "none" ]));
+    ASSERT_EQ(0, bc["sent"]);
+    ASSERT_EQ(0, bc["encodes"]);
+    socket_close(fd2);
+    pump();
+    got_connect = first_conn;
+
+    // server 發起 close 通知 LPC 並丟棄連線
+    ASSERT_EQ(1, mmorpg_conn_close(got_connect, "done"));
+    pump();
+    ASSERT_EQ(got_connect, got_disconnect);
+    ASSERT_EQ(0, sizeof(mmorpg_connections(listener)));
+    ASSERT_EQ(0, mmorpg_conn_close(got_connect));
+
+    socket_close(fd);
+
+    // outbound 雙生：mmorpg_connect 到相同 listener、packet-table
+    // handler 雙端分發（伺服器間頻道形狀）
+    client_conn = 0; client_text = 0; got_packet_cmd = 0;
+    int out_conn = mmorpg_connect("127.0.0.1", port, "echo", this_object(),
+        ([ "on_connect": "on_client_connect",
+           "on_packet": "on_client_packet" ]));
+    ASSERT(out_conn > 0);
+    ASSERT_EQ(out_conn, client_conn);
+    pump();
+    ASSERT(got_connect > 0 && got_connect != out_conn);
+    mmorpg_conn_send(out_conn, 0x0001, ([ "text": "node" ]));
+    pump();
+    ASSERT_EQ(0x0001, got_packet_cmd);
+    ASSERT_EQ("node", got_text);
+    ASSERT_EQ("re:node", client_text);
+    ASSERT_EQ(1, mmorpg_conn_close(out_conn, "done"));
+    pump();
+    // 被拒 peer 拋出（LPC reconnect 邏輯捕捉）
+    ASSERT(catch(mmorpg_connect("127.0.0.1", 1, "echo", this_object())));
+
+    // WebSocket transport：相同協定 byte stream 在 binary
+    // frame 內；on_connect 於 upgrade handshake 後觸發。
+    int ws_listener = mmorpg_listen(0, "echo", this_object(),
+        ([ "address": "127.0.0.1", "transport": "ws" ]));
+    ASSERT_EQ("ws", mmorpg_listener_info(ws_listener)["transport"]);
+    int ws_port = mmorpg_listener_info(ws_listener)["port"];
+    got_connect = 0; got_packet_cmd = 0; client_got = allocate_buffer(0);
+    int wfd = socket_create(3, "client_read", "client_close");
+    ASSERT_EQ(1, socket_connect(wfd, "127.0.0.1 " + ws_port,
+        "client_read", "client_close"));
+    pump();
+    ASSERT_EQ(0, got_connect); // 尚未：先 handshake
+    socket_write(wfd, "GET / HTTP/1.1\r\nHost: x\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n");
+    pump();
+    ASSERT(got_connect > 0);
+    ASSERT(buffer_contains(client_got, "101"));
+    ASSERT_EQ("ws", mmorpg_conn_info(got_connect)["transport"]);
+    // masked client binary frame 承載一 echo 封包
+    buffer payload = mmorpg_proto_encode("echo", 0x0001,
+        ([ "text": "ws-ping" ]));
+    buffer wframe = allocate_buffer(6 + sizeof(payload));
+    wframe[0] = 0x82;
+    wframe[1] = 0x80 + sizeof(payload);
+    wframe[2] = 1; wframe[3] = 2; wframe[4] = 3; wframe[5] = 4;
+    for (int k = 0; k < sizeof(payload); k++)
+        wframe[6 + k] = payload[k] ^ ((k % 4) + 1);
+    client_got = allocate_buffer(0);
+    socket_write(wfd, wframe);
+    pump();
+    ASSERT_EQ(0x0001, got_packet_cmd);
+    ASSERT_EQ("ws-ping", got_text);
+    ASSERT(sizeof(client_got) > 2);
+    ASSERT_EQ(0x82, client_got[0]); // server binary frame、unmasked
+    socket_close(wfd);
+    ASSERT_EQ(1, mmorpg_listener_close(ws_listener));
+    ASSERT(catch(mmorpg_listen(0, "echo", this_object(),
+        ([ "transport": "bogus" ]))));
+
+    // wsproxy（roBrowser 形狀）：僅白名單目標路由
+    int proxy = mmorpg_wsproxy_listen(0,
+        ([ "127.0.0.1:16900": ({ "echo", this_object() }) ]),
+        ([ "address": "127.0.0.1" ]));
+    ASSERT_EQ("wsproxy", mmorpg_listener_info(proxy)["transport"]);
+    ASSERT_EQ(1, mmorpg_listener_close(proxy));
+    ASSERT(catch(mmorpg_wsproxy_listen(0, ([]))));
+    ASSERT(catch(mmorpg_wsproxy_listen(0,
+        ([ "127.0.0.1:1": ({ "nope", this_object() }) ]))));
+
+    // mudlib/www 上的 HTTP 靜態服務
+    int http = mmorpg_http_listen(0, "/www",
+        ([ "address": "127.0.0.1" ]));
+    ASSERT_EQ("http", mmorpg_listener_info(http)["transport"]);
+    int http_port = mmorpg_listener_info(http)["port"];
+    client_got = allocate_buffer(0);
+    int hfd = socket_create(3, "client_read", "client_close");
+    ASSERT_EQ(1, socket_connect(hfd, "127.0.0.1 " + http_port,
+        "client_read", "client_close"));
+    pump();
+    socket_write(hfd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    pump();
+    ASSERT(buffer_contains(client_got, "200 OK"));
+    ASSERT(buffer_contains(client_got, "NeolithSharp"));
+    socket_close(hfd);
+    ASSERT_EQ(1, mmorpg_listener_close(http));
+    ASSERT(catch(mmorpg_http_listen(0, "/no-such-dir")));
+
+    ASSERT_EQ(1, mmorpg_listener_close(listener));
+    ASSERT_EQ(0, mmorpg_listener_close(listener));
+    ASSERT_EQ(({}), mmorpg_listeners());
+    mmorpg_reset();
+}

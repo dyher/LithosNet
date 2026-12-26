@@ -1,0 +1,828 @@
+// MMORPG 骨架協定定義——所有遊戲專屬的 wire 選擇都
+// 放在這裡的 LPC。driver 只提供通用協定引擎
+// （framing、packet table、schema codec、crypto pipeline）與 transport；
+// 換遊戲就是重寫本檔，不是改 driver。
+//
+// 形狀是 rAthena 風格：u16le cmd + u16le 總長度，固定與
+// 變長封包，以及 map 連線上的 rotating-key cmd 混淆
+// （下方三個 LCG 常數是本遊戲的 packet_keys；換一個
+// packetver 只是在這裡換三個數字）。
+
+void define_protocols() {
+    mmorpg_proto_define("login", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            // client -> login：version、帳號名稱、密碼
+            0x0064: ([ "len": 56, "handler": "on_login", "fields": ({
+                ({ "version", "I" }), ({ "name", "s24" }), ({ "pass", "s24" }),
+            }) ]),
+            // login -> client：auth codes + char server 在哪
+            0x0069: ([ "len": 19, "fields": ({
+                ({ "auth", "I" }), ({ "account_id", "I" }),
+                ({ "login2", "I" }), ({ "char_port", "H" }), ({ "sex", "B" }),
+            }) ]),
+            // login -> client：拒絕碼
+            0x006a: ([ "len": 5, "fields": ({ ({ "code", "B" }) }) ]),
+        ]),
+    ]));
+
+    mmorpg_proto_define("char", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            // client -> char：出示 login auth codes
+            0x0065: ([ "len": 17, "handler": "on_char_enter", "fields": ({
+                ({ "account_id", "I" }), ({ "auth", "I" }),
+                ({ "login2", "I" }), ({ "sex", "B" }),
+            }) ]),
+            // char -> client：角色清單，重複記錄經由
+            // generic array 欄位型別（count 來自 count 欄位）
+            0x006b: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "chars", "type": "array", "count": "count",
+                   "fields": ({
+                       ({ "char_id", "I" }), ({ "slot", "B" }),
+                       ({ "name", "s24" }), ({ "job", "H" }),
+                       ({ "level", "H" }), ({ "map", "s16" }),
+                       ({ "x", "H" }), ({ "y", "H" }),
+                   }) ]),
+            }) ]),
+            // client -> char：建立角色（name、job、slot 提示）
+            0x0067: ([ "len": 31, "handler": "on_char_create", "fields": ({
+                ({ "name", "s24" }), ({ "job", "H" }), ({ "slot", "B" }),
+            }) ]),
+            // client -> char：刪除 slot 中的角色
+            0x0068: ([ "len": 5, "handler": "on_char_delete", "fields": ({
+                ({ "slot", "B" }),
+            }) ]),
+            // client -> char：選一個 slot
+            0x0066: ([ "len": 5, "handler": "on_char_select", "fields": ({
+                ({ "slot", "B" }),
+            }) ]),
+            // char -> client：map server 在哪 + spawn 點
+            // token：當角色的地圖由另一個 process
+            // 服務時的一次性交接 token（單 process 模式為 ""）；
+            // client 在該 map port 的 0x0072 中出示它。
+            0x0071: ([ "len": 62, "fields": ({
+                ({ "char_id", "I" }), ({ "map", "s16" }),
+                ({ "map_port", "H" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "token", "s32" }),
+            }) ]),
+            0x006c: ([ "len": 5, "fields": ({ ({ "code", "B" }) }) ]),
+        ]),
+    ]));
+
+    mmorpg_proto_define("map", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            // client -> map：進入世界
+            0x0072: ([ "len": 53, "handler": "on_map_enter", "fields": ({
+                ({ "account_id", "I" }), ({ "char_id", "I" }),
+                ({ "auth", "I" }), ({ "tick", "I" }), ({ "sex", "B" }),
+                ({ "token", "s32" }),
+            }) ]),
+            // map -> client：進入確認 + 位置
+            0x0073: ([ "len": 13, "fields": ({
+                ({ "tick", "I" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "dir", "B" }),
+            }) ]),
+            // entity 出現在視野中
+            0x0078: ([ "len": 36, "fields": ({
+                ({ "entity_id", "I" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "name", "s24" }),
+            }) ]),
+            // entity 離開視野 / 斷線
+            0x0080: ([ "len": 9, "fields": ({
+                ({ "entity_id", "I" }), ({ "reason", "B" }),
+            }) ]),
+            // client -> map：移動請求
+            0x0085: ([ "len": 8, "handler": "on_move", "fields": ({
+                ({ "x", "H" }), ({ "y", "H" }),
+            }) ]),
+            // map -> client：entity 已移動（也是移動者自己的 ack）
+            0x0086: ([ "len": 12, "fields": ({
+                ({ "entity_id", "I" }), ({ "x", "H" }), ({ "y", "H" }),
+            }) ]),
+            // client -> map：攻擊 entity
+            0x0089: ([ "len": 8, "handler": "on_attack", "fields": ({
+                ({ "target_id", "I" }),
+            }) ]),
+            // map -> client：戰鬥結果
+            0x008a: ([ "len": 17, "fields": ({
+                ({ "attacker_id", "I" }), ({ "target_id", "I" }),
+                ({ "damage", "H" }), ({ "target_hp", "H" }),
+                ({ "dead", "B" }),
+            }) ]),
+            // 雙向聊天，變長
+            0x008c: ([ "len": -1, "handler": "on_chat", "fields": ({
+                ({ "text", "p2" }),
+            }) ]),
+            0x008d: ([ "len": -1, "fields": ({
+                ({ "entity_id", "I" }), ({ "text", "p2" }),
+            }) ]),
+            // map -> client：擊殺獎勵（exp 來自 mob_db；item 欄位
+            // 僅在 bag 掉落模式，ground 模式改 spawn 0x00a1）
+            // 尾端 uid（optional）：裝備掉落實例 uid，堆疊為 0；
+            // 舊 client 送/讀舊長度相容（len -1 變長 + optional）
+            0x008b: ([ "len": -1, "fields": ({
+                ({ "base_exp", "I" }), ({ "job_exp", "I" }),
+                ({ "total_exp", "I" }), ({ "item_id", "I" }),
+                ({ "item_count", "H" }), ({ "item_name", "s24" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // client -> map：詢問商店庫存（npc script shop 資料）
+            0x0090: ([ "len": 28, "handler": "on_shop_query", "fields": ({
+                ({ "name", "s24" }),
+            }) ]),
+            // map -> client：商店庫存，價格經 item_db 解析
+            0x0091: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "items", "type": "array", "count": "count",
+                   "fields": ({
+                       ({ "item_id", "I" }), ({ "price", "I" }),
+                       ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // client -> map：詢問本地圖的 warp 點（npc warp 資料）
+            0x0092: ([ "len": 4, "handler": "on_warp_query" ]),
+            // map -> client：warp 點表
+            0x0093: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "warps", "type": "array", "count": "count",
+                   "fields": ({
+                       ({ "name", "s24" }), ({ "x", "H" }), ({ "y", "H" }),
+                       ({ "dest", "s16" }), ({ "dx", "H" }), ({ "dy", "H" }),
+                   }) ]),
+            }) ]),
+            // client -> map：使用具名 warp（必須站在其區域內；
+            // 走上 warp 格也會在 server 端觸發）
+            0x0094: ([ "len": 28, "handler": "on_warp_use", "fields": ({
+                ({ "name", "s24" }),
+            }) ]),
+            // map -> client：warp 結果（新地圖 + 位置、ok flag；
+            // ok=0 表示拒絕，位置為未變更者）
+            // map_port/token：當目的地地圖位於
+            // 另一個 process 時，ok=1 帶不同的 map_port 與
+            // 一次性 token，告訴 client 重連到那裡並
+            // 在 0x0072 出示 token。同 port + "" = 本地。
+            0x0095: ([ "len": 59, "fields": ({
+                ({ "map", "s16" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "ok", "B" }), ({ "map_port", "H" }),
+                ({ "token", "s32" }),
+            }) ]),
+            // client -> map：向商店購買（npc shop 庫存；npc 行中
+            // 價格 -1 表示 item_db Buy）
+            0x0096: ([ "len": 34, "handler": "on_shop_buy", "fields": ({
+                ({ "name", "s24" }), ({ "item_id", "I" }),
+                ({ "count", "H" }),
+            }) ]),
+            // client -> map：賣給商店（價格為 item_db Sell）
+            0x0097: ([ "len": 34, "handler": "on_shop_sell", "fields": ({
+                ({ "name", "s24" }), ({ "item_id", "I" }),
+                ({ "count", "H" }),
+            }) ]),
+            // map -> client：交易結果。code：0 ok、1 此處未販售、
+            // 2 zeny 不足、3 背包已滿、4 物品不足、
+            // 5 未知 shop/item。count = 交易後背包數量。
+            0x0098: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "item_id", "I" }), ({ "count", "H" }),
+                ({ "zeny", "I" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // NPC 對話（script_d）：client 與具名 script
+            // NPC 交談；server 串流 mes 行與提示；client
+            // 回答 next/close（choice 0）、menu/select（1..n）或
+            // 送出 input 文字。對話結束帶一個 code
+            // （0 已結束、1 錯誤 / 無此 NPC）。
+            0x0099: ([ "len": 28, "handler": "on_npc_talk", "fields": ({
+                ({ "name", "s24" }),
+            }) ]),
+            0x009a: ([ "len": -1, "fields": ({
+                ({ "npc", "s24" }), ({ "text", "p2" }),
+            }) ]),
+            // prompt kind：1 next、2 close、3 menu/select、4 input
+            0x009b: ([ "len": -1, "fields": ({
+                ({ "kind", "B" }), ({ "count", "B" }),
+                ([ "name": "options", "type": "array", "count": "count",
+                   "fields": ({ ({ "text", "s48" }) }) ]),
+            }) ]),
+            0x009c: ([ "len": 5, "handler": "on_dialogue_response",
+                       "fields": ({ ({ "choice", "B" }) }) ]),
+            0x009d: ([ "len": 5, "fields": ({ ({ "code", "B" }) }) ]),
+            // script getitem/delitem/heal/jobchange 後的狀態更新
+            0x009e: ([ "len": 20, "fields": ({
+                ({ "item_id", "I" }), ({ "count", "H" }),
+                ({ "zeny", "I" }), ({ "hp", "H" }),
+                ({ "max_hp", "H" }), ({ "job", "H" }),
+            }) ]),
+            0x009f: ([ "len": -1, "handler": "on_dialogue_input",
+                       "fields": ({ ({ "text", "p2" }) }) ]),
+            // 地面掉落（map_d）：被殺 mob 的掉落物成為地面
+            // item entity（AOI spawn/despawn），以封包拾取。
+            // client -> map：拾取地面物品
+            0x00a0: ([ "len": 8, "handler": "on_pickup", "fields": ({
+                ({ "ground_id", "I" }),
+            }) ]),
+            // map -> client：地面物品出現在視野中
+            // 尾端 uid/refine/bound（bound 0 無 1 帳號 2 角色）
+            0x00a1: ([ "len": -1, "fields": ({
+                ({ "ground_id", "I" }), ({ "item_id", "I" }),
+                ({ "count", "H" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "name", "s24" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+                ([ "name": "refine", "type": "B", "optional": 1 ]),
+                ([ "name": "bound", "type": "B", "optional": 1 ]),
+            }) ]),
+            // map -> client：地面物品離開視野。
+            // reason：0 已拾取、1 已過期
+            0x00a2: ([ "len": 9, "fields": ({
+                ({ "ground_id", "I" }), ({ "reason", "B" }),
+            }) ]),
+            // map -> client：拾取結果。code：0 ok、1 已消失（已被
+            // 拾取 / 已過期 / 不在本地圖）、2 太遠、
+            // 3 背包已滿、4 擊殺者保護中（loot window）。
+            // count = 成功拾取後該物品的背包數量。
+            0x00a3: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "ground_id", "I" }), ({ "item_id", "I" }),
+                ({ "count", "H" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // 技能（skill_d 定義、map_d 施放）：
+            // client -> map：詢問已學技能清單
+            0x00a4: ([ "len": 4, "handler": "on_skill_list" ]),
+            // map -> client：已學技能與 skill_db 數字。
+            // target_type：0 Passive、1 Attack、2 Support、3 Ground、
+            // 4 Self、5 Trap。cooldown_ms 是有效的再用
+            // 延遲（Cooldown / AfterCastActDelay 的最大值）。
+            0x00a5: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "skills", "type": "array", "count": "count",
+                   "fields": ({
+                       ({ "skill_id", "I" }), ({ "level", "H" }),
+                       ({ "sp_cost", "H" }), ({ "range", "H" }),
+                       ({ "cast_ms", "I" }), ({ "cooldown_ms", "I" }),
+                       ({ "target_type", "B" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // client -> map：施放技能。target_id 0 = 自己/無；
+            // x/y 供 Ground 目標技能（尚未解析）。
+            0x00a6: ([ "len": 18, "handler": "on_skill_cast", "fields": ({
+                ({ "skill_id", "I" }), ({ "level", "H" }),
+                ({ "target_id", "I" }), ({ "x", "H" }), ({ "y", "H" }),
+            }) ]),
+            // map -> client：施放結果，在施放結算時送出
+            // （詠唱時間後）或拒絕時立即送出。code：0 ok、
+            // 1 未知/未學/等級、2 SP 不足、
+            // 3 冷卻中（cooldown_ms = 剩餘）、4 目標無效、
+            // 5 超出距離、6 已在詠唱、7 不支援的
+            // 效果/目標型別。amount = 造成的傷害或回復的 hp；
+            // hp/sp 為施放後施放者的值。
+            0x00a7: ([ "len": 32, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "skill_id", "I" }), ({ "target_id", "I" }),
+                ({ "amount", "I" }), ({ "target_hp", "H" }),
+                ({ "hp", "H" }), ({ "max_hp", "H" }),
+                ({ "sp", "H" }), ({ "max_sp", "H" }),
+                ({ "cooldown_ms", "I" }),
+            }) ]),
+            // map -> client：HP/SP 狀態（進入地圖時與成功
+            // 施放後）
+            0x00a8: ([ "len": 12, "fields": ({
+                ({ "hp", "H" }), ({ "max_hp", "H" }),
+                ({ "sp", "H" }), ({ "max_sp", "H" }),
+            }) ]),
+            // 任務（quest_d 定義來自 quest_db，逐角色
+            // 狀態在 feature/quest）：client 詢問任務清單，
+            // server 以每個已接任務一筆記錄回答，也在
+            // 任務被接取、推進（kill hook）、完成或被刪除時
+            // 推送單筆記錄更新。
+            // state：0 進行中、1 目標完成、2 已完成、
+            // 3 已刪除（僅更新封包）。progress/goal 為
+            // Targets 的總和；獎勵欄位來自 quest_db
+            // Rewards 擴充（由 script 發放，rAthena 風格）。
+            // client -> map：詢問任務清單
+            0x00a9: ([ "len": 4, "handler": "on_quest_list" ]),
+            // map -> client：任務清單
+            0x00aa: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "quests", "type": "array", "count": "count",
+                   "fields": ({
+                       ({ "quest_id", "I" }), ({ "state", "B" }),
+                       ({ "progress", "H" }), ({ "goal", "H" }),
+                       ({ "title", "s32" }), ({ "target_mob", "s24" }),
+                       ({ "reward_exp", "I" }), ({ "reward_zeny", "I" }),
+                   }) ]),
+            }) ]),
+            // map -> client：一個任務已變更（相同記錄形狀）
+            0x00ab: ([ "len": 77, "fields": ({
+                ({ "quest_id", "I" }), ({ "state", "B" }),
+                ({ "progress", "H" }), ({ "goal", "H" }),
+                ({ "title", "s32" }), ({ "target_mob", "s24" }),
+                ({ "reward_exp", "I" }), ({ "reward_zeny", "I" }),
+            }) ]),
+            // 物品（item_d 定義、script_d item Script）：
+            // client -> map：以 item id 使用消耗品（執行其
+            // item_db Script；僅成功時消耗）
+            0x00ac: ([ "len": 8, "handler": "on_item_use", "fields": ({
+                ({ "item_id", "I" }),
+            }) ]),
+            // map -> client：使用結果。code：0 ok、1 未知物品、
+            // 2 不在背包、3 無 Script / script 錯誤。count = 之後
+            // 背包數量；hp/sp/zeny 為 script 執行後的值。
+            0x00ad: ([ "len": 24, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "item_id", "I" }), ({ "count", "H" }),
+                ({ "hp", "H" }), ({ "max_hp", "H" }),
+                ({ "sp", "H" }), ({ "max_sp", "H" }),
+                ({ "zeny", "I" }),
+            }) ]),
+            // client -> map：裝備（equip=1）或卸下（equip=0）
+            // 該物品；卸下時指名穿在該 slot 的物品。
+            // 尾端 uid optional：指定實例穿脫；缺/0 以 item_id
+            // 選代表實例（舊 client 相容）
+            0x00ae: ([ "len": -1, "handler": "on_equip", "fields": ({
+                ({ "item_id", "I" }), ({ "equip", "B" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // map -> client：裝備結果，帶結果的總
+            // 裝備+狀態 bonus（EquipScript bonus 宣告由
+            // item_d 彙總）與有效基礎素質。
+            // code：0 ok、1 未知物品、2 規則拒絕（不可
+            // 裝備 / 不在背包 / 未穿著 / equip script 錯誤）。
+            0x00af: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "item_id", "I" }), ({ "attack", "h" }),
+                ({ "defense", "h" }), ({ "max_hp", "h" }),
+                ({ "max_sp", "h" }), ({ "magic_attack", "h" }),
+                ({ "magic_defense", "h" }), ({ "hit", "h" }),
+                ({ "flee", "h" }), ({ "critical", "h" }),
+                ({ "str", "h" }), ({ "agi", "h" }), ({ "vit", "h" }),
+                ({ "int", "h" }), ({ "dex", "h" }), ({ "luk", "h" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+                ([ "name": "refine", "type": "B", "optional": 1 ]),
+                ([ "name": "broken", "type": "B", "optional": 1 ]),
+            }) ]),
+            // 技能樹（skill_d tree 匯入）：client -> map 學習
+            // 一級技能，花費一點技能點。
+            0x00b0: ([ "len": 8, "handler": "on_skill_learn",
+                "fields": ({ ({ "skill_id", "I" }) }) ]),
+            // map -> client：學習結果。code：0 ok，否則為
+            // skill_d validate_learn code（1 不在樹中、2 Requires、
+            // 3 base level、4 job level、5 tree max、6 無點數）；
+            // 7 未知 skill id。level/points 為之後的值。
+            0x00b1: ([ "len": 14, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "skill_id", "I" }), ({ "level", "H" }),
+                ({ "points", "H" }),
+            }) ]),
+            // 死亡 / 重生（map_d）：hp 歸 0 的玩家
+            // 死亡（exp 懲罰、entity 離開空間索引）；
+            // 0x00b3 同時是死亡通知與 AOI 觀看者的
+            // despawn 訊號（無另外的 0x0080）。client 接著
+            // 要求重生；choice 0 = 已儲存的重生點
+            // （char save_map/save_x/save_y，預設 prontera 50,50）。
+            // client -> map：重生請求
+            0x00b2: ([ "len": 5, "handler": "on_respawn",
+                "fields": ({ ({ "choice", "B" }) }) ]),
+            // map -> client：entity 已死亡（廣播給 AOI，含
+            // 死者），帶損失的 exp 與 choice-0
+            // 重生會落在哪裡。
+            0x00b3: ([ "len": 36, "fields": ({
+                ({ "entity_id", "I" }), ({ "killer_id", "I" }),
+                ({ "exp_loss", "I" }), ({ "respawn_map", "s16" }),
+                ({ "x", "H" }), ({ "y", "H" }),
+            }) ]),
+            // map -> client：重生結果。code：0 ok、
+            // 1 未死亡、2 choice 不良。map/x/y/hp 為請求後
+            // 的狀態（拒絕時未變更）。
+            0x00b4: ([ "len": 30, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "map", "s16" }), ({ "x", "H" }), ({ "y", "H" }),
+                ({ "hp", "H" }), ({ "max_hp", "H" }),
+            }) ]),
+            // 精煉 / 卡片（item_d 規則，social 封包段 0x00b5 起）：
+            // client -> map 精煉：ore_kind 0 一般 1 濃縮 2 HD
+            0x00b5: ([ "len": -1, "handler": "on_refine", "fields": ({
+                ({ "item_id", "I" }), ({ "ore_kind", "B" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // map -> client 精煉結果：code 同 item_d refine
+            // （0 成功嘗試；success/broken/downgraded 分列）
+            0x00b6: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "success", "B" }), ({ "broken", "B" }),
+                ({ "downgraded", "B" }), ({ "item_id", "I" }),
+                ({ "refine", "B" }), ({ "rate", "H" }),
+                ({ "zeny", "I" }), ({ "ore_count", "H" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+                ([ "name": "destroyed", "type": "B", "optional": 1 ]),
+            }) ]),
+            // client -> map 鑲卡 / 卸卡（idx 為卡片序）
+            0x00b7: ([ "len": -1, "handler": "on_card_insert",
+                "fields": ({ ({ "item_id", "I" }),
+                             ({ "card_id", "I" }),
+                             ([ "name": "uid", "type": "I", "optional": 1 ]) }) ]),
+            0x00b8: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "item_id", "I" }), ({ "card_id", "I" }),
+                ({ "slots_used", "B" }), ({ "slots", "B" }),
+                ({ "zeny", "I" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            0x00b9: ([ "len": -1, "handler": "on_card_remove",
+                "fields": ({ ({ "item_id", "I" }),
+                             ({ "idx", "B" }),
+                             ([ "name": "uid", "type": "I", "optional": 1 ]) }) ]),
+            // 卸卡結果同 0x00b8 形狀，success 分列（失敗卡消失）
+            0x00ba: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "success", "B" }), ({ "item_id", "I" }),
+                ({ "card_id", "I" }), ({ "slots_used", "B" }),
+                ({ "slots", "B" }), ({ "zeny", "I" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // 組隊（social_d）：op 1 建立(name) 2 邀請(target 角色名)
+            // 3 接受 4 拒絕 5 離開 6 解散 7 列表 8 經驗分享開關
+            // （name="1"/"0"）
+            0x00bb: ([ "len": -1, "handler": "on_party", "fields": ({
+                ({ "op", "B" }), ({ "name", "s24" }),
+                ({ "target", "s24" }),
+            }) ]),
+            0x00bc: ([ "len": 11, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "party_id", "I" }),
+            }) ]),
+            // 隊員列表（建立/接受/列表/異動後推送；online 以
+            // 本 process 線上狀態計，跨 node 為快照形狀）
+            0x00bd: ([ "len": -1, "fields": ({
+                ({ "party_id", "I" }), ({ "name", "s24" }),
+                ({ "leader", "s24" }), ({ "exp_share", "B" }),
+                ({ "count", "B" }),
+                ([ "name": "members", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "char_id", "I" }), ({ "name", "s24" }),
+                       ({ "level", "H" }), ({ "map", "s16" }),
+                       ({ "online", "B" }),
+                   }) ]),
+            }) ]),
+            // 公會（social_d）：op 1 建立(name，消耗 Emperium)
+            // 2 邀請(target) 3 接受 4 拒絕 5 離開 6 解散
+            // 7 列表 8 設定職位(target + name=職位序數字串)
+            // 9 踢除(target 角色名) 10 同盟邀請(target 公會名)
+            // 11 同盟接受 12 同盟解除(target) 13 敵對宣告
+            // (target) 14 敵對解除(target) 15 同盟拒絕
+            // 16 公告(name+target 串接，長公告走 @guild notice)
+            // 17 職位權限(name="職位:權限:0/1")
+            // 18 公會聊天(name+target 串接，廣播 0x008d)
+            0x00be: ([ "len": -1, "handler": "on_guild", "fields": ({
+                ({ "op", "B" }), ({ "name", "s24" }),
+                ({ "target", "s24" }),
+            }) ]),
+            0x00bf: ([ "len": 11, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "guild_id", "I" }),
+            }) ]),
+            0x00c0: ([ "len": -1, "fields": ({
+                ({ "guild_id", "I" }), ({ "name", "s24" }),
+                ({ "master", "s24" }), ({ "level", "H" }),
+                ({ "count", "B" }),
+                ([ "name": "members", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "char_id", "I" }), ({ "name", "s24" }),
+                       ({ "position", "B" }),
+                       ({ "position_name", "s16" }),
+                       ({ "online", "B" }),
+                   }) ]),
+                // 公告 + 同盟/敵對公會名（城戰深化段尾端擴充）
+                ({ "notice", "s64" }),
+                ({ "ally_count", "B" }),
+                ([ "name": "allies", "type": "array",
+                   "count": "ally_count", "fields": ({
+                       ({ "name", "s24" }),
+                   }) ]),
+                ({ "enemy_count", "B" }),
+                ([ "name": "enemies", "type": "array",
+                   "count": "enemy_count", "fields": ({
+                       ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // 倉庫（social_d + account_d 帳號共享）：op 1 開倉+列表
+            // 2 存入 3 領出 4 關倉；公會倉庫 op 5 開倉+列表
+            // 6 存入 7 領出 8 關倉（清單同 0x00c2/0x00c4）
+            // 尾端 uid optional：存入/領出指定實例（count 忽略）
+            0x00c1: ([ "len": -1, "handler": "on_storage", "fields": ({
+                ({ "op", "B" }), ({ "item_id", "I" }),
+                ({ "count", "H" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            0x00c2: ([ "len": -1, "fields": ({
+                ({ "capacity", "H" }), ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "item_id", "I" }), ({ "count", "H" }),
+                       ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            0x00c3: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "item_id", "I" }), ({ "bag_count", "H" }),
+                ({ "storage_count", "H" }), ({ "zeny", "I" }),
+                ([ "name": "uid", "type": "I", "optional": 1 ]),
+            }) ]),
+            // 裝備實例清單（倉庫 0x00c4 / 背包 0x00c6 共用形狀）：
+            // bound 0 無 1 帳號 2 角色；equipped 1 穿著中；
+            // cards/options 為件數（明細走存檔/API，封包摘要）
+            0x00c4: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count",
+                   "fields": ({
+                       ({ "uid", "I" }), ({ "item_id", "I" }),
+                       ({ "refine", "B" }), ({ "cards", "B" }),
+                       ({ "bound", "B" }), ({ "broken", "B" }),
+                       ({ "options", "B" }), ({ "expire", "I" }),
+                       ({ "equipped", "B" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // client -> map: 請求背包裝備實例清單
+            0x00c5: ([ "len": 4, "handler": "on_item_instances" ]),
+            0x00c6: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count",
+                   "fields": ({
+                       ({ "uid", "I" }), ({ "item_id", "I" }),
+                       ({ "refine", "B" }), ({ "cards", "B" }),
+                       ({ "bound", "B" }), ({ "broken", "B" }),
+                       ({ "options", "B" }), ({ "expire", "I" }),
+                       ({ "equipped", "B" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+
+            // 交易/露天/郵件（trade_d，段2；0x00c7 起新段）：
+            // 玩家交易 op 1 邀請(target 角色名) 2 接受 3 拒絕
+            // 4 放物品(item_id/count/uid) 5 設定 zeny 6 取回
+            // 物品 7 確認鎖定 8 取消 9 查詢狀態。改動重置
+            // 雙方確認（防詐，trade_d）。
+            0x00c7: ([ "len": -1, "handler": "on_trade", "fields": ({
+                ({ "op", "B" }), ({ "target", "s24" }),
+                ({ "item_id", "I" }), ({ "count", "H" }),
+                ({ "uid", "I" }), ({ "zeny", "I" }),
+            }) ]),
+            0x00c8: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "zeny", "I" }), ({ "partner", "s24" }),
+            }) ]),
+            // 交易狀態（雙方託管清單；side 0 自己 1 對方）
+            0x00c9: ([ "len": -1, "fields": ({
+                ({ "partner", "s24" }), ({ "my_zeny", "I" }),
+                ({ "other_zeny", "I" }), ({ "my_lock", "B" }),
+                ({ "other_lock", "B" }), ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "side", "B" }), ({ "item_id", "I" }),
+                       ({ "count", "H" }), ({ "uid", "I" }),
+                       ({ "refine", "B" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // 露天商店 op 1 開攤(name=標題) 2 上架(item_id/
+            // count/uid/price) 3 下架 4 收攤 5 攤位列表
+            // 6 瀏覽(seller_id) 7 購買(seller_id/item_id/
+            // count/uid) 8 離線擺攤切換（autotrade：斷線
+            // 保留攤位、得款進待退回佇列，trade_d 持久化）。
+            0x00ca: ([ "len": -1, "handler": "on_vending",
+                "fields": ({
+                ({ "op", "B" }), ({ "name", "s32" }),
+                ({ "item_id", "I" }), ({ "count", "H" }),
+                ({ "uid", "I" }), ({ "price", "I" }),
+                ({ "seller_id", "I" }),
+            }) ]),
+            0x00cb: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "zeny", "I" }), ({ "total", "I" }),
+            }) ]),
+            0x00cc: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "shops", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "seller_id", "I" }),
+                       ({ "name", "s24" }), ({ "title", "s32" }),
+                       ({ "map", "s16" }), ({ "x", "H" }),
+                       ({ "y", "H" }), ({ "item_count", "B" }),
+                   }) ]),
+            }) ]),
+            0x00cd: ([ "len": -1, "fields": ({
+                ({ "seller_id", "I" }), ({ "name", "s24" }),
+                ({ "title", "s32" }), ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "item_id", "I" }), ({ "count", "H" }),
+                       ({ "uid", "I" }), ({ "refine", "B" }),
+                       ({ "price", "I" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // 郵件 op 1 寄送(target 角色名/title/body/單一
+            // 附件 item_id+count 或 uid/zeny；多附件走
+            // trade_d LPC API) 2 收件匣 3 讀信 4 領附件
+            // 5 退信。
+            0x00ce: ([ "len": -1, "handler": "on_mail", "fields": ({
+                ({ "op", "B" }), ({ "mail_id", "I" }),
+                ({ "target", "s24" }), ({ "title", "s32" }),
+                ({ "body", "s64" }), ({ "item_id", "I" }),
+                ({ "count", "H" }), ({ "uid", "I" }),
+                ({ "zeny", "I" }),
+            }) ]),
+            0x00cf: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "mail_id", "I" }), ({ "zeny", "I" }),
+            }) ]),
+            0x00d0: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "mails", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "mail_id", "I" }), ({ "from", "s24" }),
+                       ({ "title", "s32" }), ({ "zeny", "I" }),
+                       ({ "item_count", "B" }), ({ "read", "B" }),
+                       ({ "created", "I" }), ({ "expires", "I" }),
+                   }) ]),
+            }) ]),
+            0x00d1: ([ "len": -1, "fields": ({
+                ({ "mail_id", "I" }), ({ "from", "s24" }),
+                ({ "title", "s32" }), ({ "body", "s64" }),
+                ({ "zeny", "I" }), ({ "count", "B" }),
+                ([ "name": "items", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "item_id", "I" }), ({ "count", "H" }),
+                       ({ "uid", "I" }), ({ "refine", "B" }),
+                       ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // 特性/家庭/寵物/坐騎（social_d + pet_d，本批 B 段）：
+            // op 1 特性配點(arg 0..5 = pow/sta/wis/spl/con/crt)
+            // 2 狀態查詢 3 求婚(target 角色名) 4 接受求婚
+            // 5 離婚 6 領養(target 角色名) 7 寵物捕捉(target
+            // 魔物 aegis 或繁中名) 8 孵化(target 蛋 aegis，
+            // 空 = 自動挑) 9 餵食 10 收回寵物 11 坐騎切換
+            // (target 種類名，空 = 預設) 12 狀態查詢
+            // 13 放生寵物 14 寵物實體/跟隨狀態查詢
+            0x00d2: ([ "len": 37, "handler": "on_family_pet",
+                "fields": ({
+                    ({ "op", "B" }), ({ "target", "s24" }),
+                    ({ "arg", "I" }), ({ "arg2", "I" }),
+                }) ]),
+            // 結果：value 依 op（配點後該特性值/伴侶 char_id/
+            // 養子職業 id/蛋 item_id/親密度/坐騎速度% 等，
+            // 見 map_d on_family_pet）；code 為 social_d/
+            // pet_d 錯誤碼（0 = 成功）
+            0x00d3: ([ "len": 15, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "value", "I" }), ({ "zeny", "I" }),
+            }) ]),
+            // 狀態清單（op 2/12 與家庭/寵物異動後推送、進圖
+            // 同步）：kind 1..6 六特性 7 特性點 8 伴侶
+            // 9 父母（逐筆） 10 子女（逐筆） 11 寵物
+            // 12 坐騎 13 寵物飢餓 14 寵物實體 id
+            // 15 坐騎每格毫秒（移動節奏）；value/name/text 依 kind
+            // （見 map_d send_family_pet_state）
+            0x00d4: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "records", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "kind", "B" }), ({ "value", "I" }),
+                       ({ "name", "s24" }), ({ "text", "s32" }),
+                   }) ]),
+            }) ]),
+            // 新系統服務（service_d，低頻深結算批；0x00d5 起）：
+            // op 1 銀行查詢 2 存款(arg 金額) 3 提款(arg 金額)
+            // 4 點數查詢 5 cashshop 目錄 6 cashshop 購買
+            // (arg item_id,arg2 數量) 7 clan 資訊 8 clan 加入
+            // (name clan 名) 9 clan 離開 10 bg 資訊(name 場次)
+            // 11 bg 領獎勵 12 searchstore(name 關鍵字)
+            0x00d5: ([ "len": 37, "handler": "on_service",
+                "fields": ({
+                    ({ "op", "B" }), ({ "name", "s24" }),
+                    ({ "arg", "I" }), ({ "arg2", "I" }),
+                }) ]),
+            // 結果：value/value2 依 op（銀行餘額/點數/勝隊/
+            // 命中數等，見 map_d on_service）；code 為
+            // service_d 錯誤碼（0 = 成功）
+            0x00d6: ([ "len": 19, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "value", "I" }), ({ "value2", "I" }),
+                ({ "zeny", "I" }),
+            }) ]),
+            // 清單（op 5 目錄/7 clan/10 bg/12 搜尋推送）：
+            // kind 1 cashshop 品項（value 點數、value2 zeny、
+            // name aegis）2 clan（value id、name 名）
+            // 3 bg 隊伍（value 分數、value2 人數、name 隊伍）
+            // 4 攤位命中（value 價格、name aegis、text 賣家）
+            0x00d7: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "records", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "kind", "B" }), ({ "value", "I" }),
+                       ({ "value2", "I" }), ({ "name", "s24" }),
+                       ({ "text", "s32" }),
+                   }) ]),
+            }) ]),
+            // 拍賣（trade_d 託管真結算，0x00d8 起）：
+            // op 1 上架(item_id/count/uid/arg 起標價/
+            // arg2 一口價，0=無) 2 出價(auction_id/arg 金額)
+            // 3 一口價(auction_id) 4 取消(auction_id，僅賣家
+            // 且無出價) 5 列表 6 結算到期拍賣（維護形狀，
+            // 一般由 tick 自動結算）。
+            0x00d8: ([ "len": -1, "handler": "on_auction",
+                "fields": ({
+                    ({ "op", "B" }), ({ "auction_id", "I" }),
+                    ({ "item_id", "I" }), ({ "count", "H" }),
+                    ({ "uid", "I" }), ({ "arg", "I" }),
+                    ({ "arg2", "I" }),
+                }) ]),
+            0x00d9: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }), ({ "op", "B" }),
+                ({ "auction_id", "I" }), ({ "value", "I" }),
+                ({ "zeny", "I" }),
+            }) ]),
+            // 拍賣清單：current_price 為目前最高出價（無出價
+            // 時為起標價），ends 為到期 epoch。
+            0x00da: ([ "len": -1, "fields": ({
+                ({ "count", "B" }),
+                ([ "name": "auctions", "type": "array",
+                   "count": "count", "fields": ({
+                       ({ "auction_id", "I" }),
+                       ({ "seller_id", "I" }),
+                       ({ "seller", "s24" }),
+                       ({ "item_id", "I" }), ({ "count", "H" }),
+                       ({ "uid", "I" }),
+                       ({ "current_price", "I" }),
+                       ({ "buyout_price", "I" }),
+                       ({ "bidder_id", "I" }),
+                       ({ "ends", "I" }), ({ "name", "s24" }),
+                   }) ]),
+            }) ]),
+            // 副本（instance_d 真流程，段B；0x00db 起）：
+            // client op 1 查詢資訊 2 離開副本 3 銷毀（限
+            // 擁有者）；建立/進入/完成走 npc script 與
+            // instance_d API，結果以 0x00dc 通知成員。
+            0x00db: ([ "len": 13, "handler": "on_instance",
+                "fields": ({
+                    ({ "op", "B" }), ({ "instance_id", "I" }),
+                    ({ "def_id", "I" }),
+                }) ]),
+            // instance info：state 0 open（開放）1 completed（已完成）
+            // 2 destroyed；remaining -1=無時限；
+            // op 1 建立 2 進入 3 完成 4 銷毀 5 查詢 6 離開。
+            0x00dc: ([ "len": -1, "fields": ({
+                ({ "ok", "B" }), ({ "code", "B" }),
+                ({ "op", "B" }), ({ "instance_id", "I" }),
+                ({ "def_id", "I" }), ({ "state", "B" }),
+                ({ "remaining", "i" }), ({ "members", "H" }),
+                ({ "max_members", "H" }),
+                ({ "cooldown", "I" }), ({ "name", "s24" }),
+                ({ "map", "s16" }),
+            }) ]),
+        ]),
+        // 僅 map 連線上的 rotating-key cmd 混淆。
+        "crypto": ({ ({ "cmd_xor_lcg", 305419896, 1103515245, 12345, 16, 0x7fff, 2 }) }),
+    ]));
+
+    // Inter-server node channel（node_d）：driver process 之間的
+    // 註冊、心跳與帶 JSON payload 的 topic 訊息。
+    // 相同 generic framing；無 crypto（受信任 LAN / loopback，
+    // hello 帶 shared secret——見 node_d header）。
+    mmorpg_proto_define("node", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            0x0001: ([ "len": 126, "handler": "on_node_hello",
+                "fields": ({
+                    ({ "name", "s24" }), ({ "maps", "s64" }),
+                    ({ "map_port", "H" }), ({ "secret", "s32" }),
+                }) ]),
+            0x0002: ([ "len": 32, "handler": "on_node_heartbeat",
+                "fields": ({
+                    ({ "name", "s24" }), ({ "tick", "I" }),
+                }) ]),
+            0x0003: ([ "len": -1, "handler": "on_node_message",
+                "fields": ({
+                    ({ "topic", "s24" }), ({ "payload", "p2" }),
+                }) ]),
+            0x0004: ([ "len": 29, "handler": "on_node_hello_ack",
+                "fields": ({
+                    ({ "ok", "B" }), ({ "name", "s24" }),
+                }) ]),
+        ]),
+    ]));
+}

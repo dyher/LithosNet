@@ -1,0 +1,1104 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 協定對齊真 RO client（packetver_d）：真封包形狀、packet_db
+// 匯入、packet_keys 混淆、prefix_bytes、pos3 packed 座標。
+// 形狀對照 rAthena packets.hpp / auriga packet_db.lua 公開佈局。
+void do_tests() {
+    object pv = load_object("/adm/daemons/packetver_d");
+    pv->configure("ro", 20211103, ({ 0x12345678, 1103515245, 12345 }));
+    pv->define_ro_protocols();
+
+    // CA_LOGIN 固定 55（無 length 欄）
+    buffer wire = mmorpg_proto_encode("ro_login", 0x0064, ([
+        "version": 20211103, "name": "hero", "pass": "secret",
+        "clienttype": 0,
+    ]));
+    ASSERT_EQ(55, sizeof(wire));
+    mixed *dec = mmorpg_proto_decode("ro_login", wire);
+    ASSERT_EQ(0x0064, dec[0]["cmd"]);
+    ASSERT_EQ("hero", dec[0]["fields"]["name"]);
+    ASSERT_EQ("on_login", dec[0]["handler"]);
+
+    // AC_ACCEPT_LOGIN 0x0ac4 變長 + server 清單
+    wire = mmorpg_proto_encode("ro_login", 0x0ac4, ([
+        "auth": 11, "account_id": 2000001, "login2": 22,
+        "last_ip": 0, "last_login": "", "sex": 1, "token": "",
+        "servers": ({ ([
+            "ip": 0x0100007f, "port": 6121, "name": "NeolithSharp",
+            "users": 0, "type": 0, "new": 0,
+            "unknown": allocate_buffer(128),
+        ]) }),
+    ]));
+    ASSERT_EQ(224, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_login", wire);
+    ASSERT_EQ(2000001, dec[0]["fields"]["account_id"]);
+    ASSERT_EQ("NeolithSharp", dec[0]["fields"]["servers"][0]["name"]);
+
+    // HC_ACCEPT_ENTER：CHARACTER_INFO 20211103 紀錄 172 bytes
+    mapping rec = ([
+        "char_id": 150001, "exp": 0, "money": 0, "jobexp": 0,
+        "joblevel": 1, "bodystate": 0, "healthstate": 0,
+        "effectstate": 0, "virtue": 0, "honor": 0, "jobpoint": 0,
+        "hp": 100, "maxhp": 100, "sp": 50, "maxsp": 50,
+        "walkspeed": 150, "job": 0, "hair": 1, "weapon": 0,
+        "level": 10, "skillpoint": 0, "head_bottom": 0,
+        "shield": 0, "head_top": 0, "head_mid": 0,
+        "hair_color": 0, "clothes_color": 0, "name": "Hero",
+        "str": 1, "agi": 1, "vit": 1, "int": 1, "dex": 1, "luk": 1,
+        "slot": 0, "rename": 0, "map": "prontera.gat",
+        "delete_date": 0, "robe": 0, "slotchange": 0,
+        "rename_addon": 0, "sex": 1,
+    ]);
+    wire = mmorpg_proto_encode("ro_char", 0x006b, ([
+        "total": 1, "premium_start": 0, "premium_end": 0,
+        "extension": "", "chars": ({ rec }),
+    ]));
+    ASSERT_EQ(4 + 3 + 20 + 172, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_char", wire);
+    ASSERT_EQ("Hero", dec[0]["fields"]["chars"][0]["name"]);
+    ASSERT_EQ("prontera.gat", dec[0]["fields"]["chars"][0]["map"]);
+
+    // prefix_bytes：char 連線開頭 4 bytes account_id 跳過
+    int sess = mmorpg_session_create("ro_char");
+    buffer enter = mmorpg_pack("<I", 2000001) +
+        mmorpg_proto_encode("ro_char", 0x0065, ([
+            "account_id": 2000001, "auth": 11, "login2": 22,
+            "unknown": 0, "sex": 1,
+        ]));
+    ASSERT_EQ(21, sizeof(enter));
+    mixed *packets = mmorpg_session_feed(sess, enter);
+    ASSERT_EQ(1, sizeof(packets));
+    ASSERT_EQ(0x0065, packets[0]["cmd"]);
+    mmorpg_session_close(sess);
+
+    // pos3 packed 座標 + map 混淆：session 對打，wire cmd 已混淆
+    int client = mmorpg_session_create("ro_map");
+    int server = mmorpg_session_create("ro_map");
+    wire = mmorpg_session_encode(client, 0x0085,
+        ([ "pos": ([ "x": 54, "y": 53, "dir": 0 ]) ]));
+    ASSERT_EQ(5, sizeof(wire));
+    ASSERT_NE(0x0085, mmorpg_unpack("<H", wire)[0]);
+    packets = mmorpg_session_feed(server,
+        mmorpg_pack("<I", 2000001) + wire);
+    ASSERT_EQ(1, sizeof(packets));
+    ASSERT_EQ(54, packets[0]["fields"]["pos"]["x"]);
+    ASSERT_EQ(53, packets[0]["fields"]["pos"]["y"]);
+    // 第二封包金鑰已輪替，仍可解
+    wire = mmorpg_session_encode(client, 0x008c,
+        ([ "text": "Hero : hi" ]));
+    packets = mmorpg_session_feed(server, wire);
+    ASSERT_EQ("Hero : hi", packets[0]["fields"]["text"]);
+    mmorpg_session_close(client);
+    mmorpg_session_close(server);
+
+    // packet_db 匯入：auriga lua / rAthena txt / Hercules conf 三形狀
+    string fixture = "/tests/import_fixtures/packet_db_sample.txt";
+    int n = pv->import_packet_db(fixture);
+    ASSERT(n >= 5);
+    ASSERT_EQ(n, pv->query_imported_count());
+    pv->define_ro_protocols();
+    // 匯入的未知 cmd 以 raw 接收（長度表補齊）
+    wire = mmorpg_proto_encode("ro_map", 0x0999, allocate_buffer(8));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(0x0999, dec[0]["cmd"]);
+
+    // 現代 spawn 族（20211103 >= 20150513 門檻）：cmd 選形狀
+    ASSERT_EQ(1, pv->modern_spawn());
+    ASSERT_EQ(0x09ff, pv->spawn_cmd("stand"));
+    ASSERT_EQ(0x09fd, pv->spawn_cmd("new"));
+    ASSERT_EQ(0x09fe, pv->spawn_cmd("move"));
+    ASSERT_EQ(1, pv->wide_item_id());
+    mapping spawn = ([
+        "object_type": 1, "entity_id": 2001, "account_id": 2001,
+        "speed": 150, "opt1": 0, "opt2": 0, "option": 0,
+        "class": 1002, "hair": 1, "weapon": 0, "head_bottom": 0,
+        "shield": 0, "head_top": 0, "head_mid": 0,
+        "hair_color": 0, "clothes_color": 0, "head_dir": 0,
+        "robe": 0, "guild_id": 0, "emblem": 0, "manner": 0,
+        "virtue": 0, "karma": 0, "sex": 1,
+        "pos": ([ "x": 54, "y": 53, "dir": 6 ]),
+        "xsize": 5, "ysize": 5, "level": 1, "font": 0,
+        "max_hp": 60, "hp": 60, "boss": 0, "body": 0,
+    ]);
+    wire = mmorpg_proto_encode("ro_map", 0x09ff, spawn);
+    ASSERT_EQ(79, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(1002, dec[0]["fields"]["class"]);
+    ASSERT_EQ(54, dec[0]["fields"]["pos"]["x"]);
+    ASSERT_EQ(6, dec[0]["fields"]["pos"]["dir"]);
+    ASSERT_EQ(60, dec[0]["fields"]["hp"]);
+    // moveentry 0x09fe：tick + pos6 取代 pos3（86 bytes）
+    map_delete(spawn, "pos");
+    spawn["tick"] = 123456;
+    spawn["move"] = ([ "x": 54, "y": 53, "dx": 55, "dy": 53 ]);
+    wire = mmorpg_proto_encode("ro_map", 0x09fe, spawn);
+    ASSERT_EQ(86, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(55, dec[0]["fields"]["move"]["dx"]);
+    ASSERT_EQ(123456, dec[0]["fields"]["tick"]);
+
+    // 技能封包族：清單/施放/命中/治療/失敗/詠唱/升級
+    wire = mmorpg_proto_encode("ro_map", 0x010f, ([ "skills": ({
+        ([ "skill_id": 5, "type": 1, "level": 1, "sp_cost": 8,
+           "range": 1, "name": "SM_BASH", "upgradable": 1 ]),
+        ([ "skill_id": 28, "type": 2, "level": 1, "sp_cost": 13,
+           "range": 9, "name": "AL_HEAL", "upgradable": 1 ]),
+    }) ]));
+    ASSERT_EQ(4 + 37 * 2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("AL_HEAL", dec[0]["fields"]["skills"][1]["name"]);
+    ASSERT_EQ(13, dec[0]["fields"]["skills"][1]["sp_cost"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0113, ([
+        "level": 1, "skill_id": 5, "target_id": 2001 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_use_skill", dec[0]["handler"]);
+    ASSERT_EQ(2001, dec[0]["fields"]["target_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0116, ([
+        "level": 1, "skill_id": 12, "x": 54, "y": 53 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_use_skill_ground", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x011a, ([
+        "skill_id": 5, "src_id": 150001, "dst_id": 2001,
+        "tick": 1, "src_speed": 500, "dst_speed": 500,
+        "damage": 42, "level": 1, "div": 1, "type": 0 ]));
+    ASSERT_EQ(31, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(42, dec[0]["fields"]["damage"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0114, ([
+        "skill_id": 28, "heal": 30, "src_id": 150001,
+        "dst_id": 150001, "result": 1 ]));
+    ASSERT_EQ(15, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0110, ([
+        "skill_id": 5, "btype": 0, "item_id": 0,
+        "result": 0, "cause": 2 ]));
+    ASSERT_EQ(12, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x013e, ([
+        "src_id": 150001, "dst_id": 2001, "x": 54, "y": 53,
+        "skill_id": 19, "element": 0, "cast_ms": 500 ]));
+    ASSERT_EQ(24, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x010e, ([
+        "skill_id": 5, "level": 2, "sp_cost": 8, "range": 1,
+        "upgradable": 1 ]));
+    ASSERT_EQ(11, sizeof(wire));
+
+    // 商店封包族：接觸/選交易/清單/購買/出售/ack，
+    // item_id 寬形狀（20211103 >= 20180704 用 I）
+    wire = mmorpg_proto_encode("ro_map", 0x0090, ([
+        "npc_id": 900001, "type": 1 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_contact_npc", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00c4,
+        ([ "npc_id": 900001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00c5, ([
+        "npc_id": 900001, "deal_type": 0 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_select_dealtype", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00c6, ([ "items": ({
+        ([ "price": 10, "discount_price": 10, "item_type": 0,
+           "item_id": 501 ]),
+    }) ]));
+    ASSERT_EQ(4 + 4 + 4 + 1 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(501, dec[0]["fields"]["items"][0]["item_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00c7, ([ "items": ({
+        ([ "index": 2, "price": 5, "discount_price": 5 ]),
+    }) ]));
+    ASSERT_EQ(4 + 2 + 4 + 4, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00c8, ([ "items": ({
+        ([ "count": 1, "item_id": 501 ]),
+    }) ]));
+    ASSERT_EQ(4 + 2 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_purchase", dec[0]["handler"]);
+    ASSERT_EQ(501, dec[0]["fields"]["items"][0]["item_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00c9, ([ "items": ({
+        ([ "index": 2, "count": 1 ]),
+    }) ]));
+    ASSERT_EQ(4 + 2 + 2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_sell", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00ca,
+        ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00cb,
+        ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    // 問名 + 狀態參數
+    wire = mmorpg_proto_encode("ro_map", 0x0094,
+        ([ "target_id": 2001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_reqname", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0095, ([
+        "target_id": 2001, "name": "Poring" ]));
+    ASSERT_EQ(30, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00b0, ([
+        "var_id": 20, "value": 990 ]));
+    ASSERT_EQ(8, sizeof(wire));
+
+    // NPC 對話族：say/wait/close/menu/choose/next/輸入/關閉
+    wire = mmorpg_proto_encode("ro_map", 0x00b4, ([
+        "npc_id": 910001, "text": "[嚮導]" ]));
+    ASSERT_EQ(4 + 4 + 8 + 1, sizeof(wire));   // "[嚮導]" UTF-8 8 bytes
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(910001, dec[0]["fields"]["npc_id"]);
+    ASSERT_EQ("[嚮導]", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00b5,
+        ([ "npc_id": 910001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00b6,
+        ([ "npc_id": 910001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00b7, ([
+        "npc_id": 910001, "text": "免費藥水:再見:" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("免費藥水:再見:", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00b8, ([
+        "npc_id": 910001, "select": 2 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_choose_menu", dec[0]["handler"]);
+    ASSERT_EQ(2, dec[0]["fields"]["select"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00b9,
+        ([ "npc_id": 910001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_next_script", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0144,
+        ([ "npc_id": 910001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0145, ([
+        "npc_id": 910001, "text": "頁遊" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_editdlgstr", dec[0]["handler"]);
+    ASSERT_EQ("頁遊", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0143, ([
+        "npc_id": 910001, "value": 42 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(42, dec[0]["fields"]["value"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0146,
+        ([ "npc_id": 910001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_close_dialog", dec[0]["handler"]);
+
+    // 物品族：拾取/ack（寬 item_id 25）/使用/穿脫
+    wire = mmorpg_proto_encode("ro_map", 0x009f,
+        ([ "ground_id": 3001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pickup", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00a0, ([
+        "index": 2, "count": 1, "item_id": 501, "identify": 1,
+        "damaged": 0, "refine": 0, "card1": 0, "card2": 0,
+        "card3": 0, "card4": 0, "location": 0, "item_type": 0,
+        "result": 0 ]));
+    ASSERT_EQ(25, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(501, dec[0]["fields"]["item_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00a7, ([
+        "index": 2, "account_id": 2000001 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_use_item", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01c8, ([
+        "index": 2, "count": 3, "result": 1 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00a9, ([
+        "index": 3, "location": 2 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_wear_equip", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00aa, ([
+        "index": 3, "location": 2, "result": 1 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00ab,
+        ([ "index": 3 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_takeoff_equip", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00ac, ([
+        "index": 3, "location": 2, "result": 1 ]));
+    ASSERT_EQ(7, sizeof(wire));
+
+    // 組隊族：建立/邀請/加入/列表/離開/經驗/聊天/HP
+    wire = mmorpg_proto_encode("ro_map", 0x00f9,
+        ([ "name": "測試隊" ]));
+    ASSERT_EQ(26, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_make_group", dec[0]["handler"]);
+    ASSERT_EQ("測試隊", dec[0]["fields"]["name"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00fa,
+        ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00fc,
+        ([ "target_id": 150002 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_req_join_group", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00fe, ([
+        "party_id": 7, "name": "測試隊" ]));
+    ASSERT_EQ(30, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00ff, ([
+        "party_id": 7, "result": 1 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_join_group", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00fb, ([
+        "name": "測試隊", "members": ({
+            ([ "char_id": 150001, "name": "Hero",
+               "map": "prontera.gat", "leader": 1,
+               "online": 1 ]),
+        }) ]));
+    ASSERT_EQ(4 + 24 + 4 + 24 + 16 + 1 + 1, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("Hero", dec[0]["fields"]["members"][0]["name"]);
+    ASSERT_EQ(1, dec[0]["fields"]["members"][0]["leader"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0100, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_leave_group", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0102,
+        ([ "exp_option": 1 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0101, ([
+        "exp_option": 1, "item_pickup_rule": 0,
+        "item_share_rule": 0 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0108,
+        ([ "text": "Hero : 隊伍好" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_party_chat", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0109, ([
+        "char_id": 150001, "text": "Hero : 隊伍好" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(150001, dec[0]["fields"]["char_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0106, ([
+        "char_id": 150001, "hp": 80, "max_hp": 100 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0105, ([
+        "char_id": 150001, "name": "Hero", "result": 0 ]));
+    ASSERT_EQ(31, sizeof(wire));
+
+    // 密語/重生/表情/離開/經驗通知
+    wire = mmorpg_proto_encode("ro_map", 0x0096, ([
+        "name": "Hero", "text": "密語測試" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_whisper", dec[0]["handler"]);
+    ASSERT_EQ("密語測試", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0097, ([
+        "name": "Hero", "text": "密語測試" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("Hero", dec[0]["fields"]["name"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0098,
+        ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00b2,
+        ([ "type": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_restart", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00b3,
+        ([ "type": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00bf,
+        ([ "type": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_emotion", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00c0, ([
+        "entity_id": 150001, "type": 1 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x018a, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_request_quit", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x018b,
+        ([ "result": 0 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x07f6, ([
+        "char_id": 150001, "amount": 12, "type": 1,
+        "quest": 0 ]));
+    ASSERT_EQ(13, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(12, dec[0]["fields"]["amount"]);
+
+    // 背包/裝備清單族：現代 cmd 門檻（20211103 >= 20180704
+    // 用 0x0b09/0x0b0a、寬 item_id 紀錄 12/28 bytes）
+    ASSERT_EQ(0x0b09, pv->inventory_list_cmd(0));
+    ASSERT_EQ(0x0b0a, pv->inventory_list_cmd(1));
+    wire = mmorpg_proto_encode("ro_map", 0x0b09, ([ "items": ({
+        ([ "index": 2, "item_id": 501, "item_type": 0,
+           "identify": 1, "count": 3, "location": 0 ]),
+    }) ]));
+    ASSERT_EQ(4 + 12, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(501, dec[0]["fields"]["items"][0]["item_id"]);
+    ASSERT_EQ(3, dec[0]["fields"]["items"][0]["count"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0b0a, ([ "items": ({
+        ([ "index": 3, "item_id": 1101, "item_type": 4,
+           "identify": 1, "location": 2, "equipped": 2,
+           "damaged": 0, "refine": 5, "card1": 4001,
+           "card2": 0, "card3": 0, "card4": 0,
+           "expire": 0, "bound": 0 ]),
+    }) ]));
+    ASSERT_EQ(4 + 28, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(1101, dec[0]["fields"]["items"][0]["item_id"]);
+    ASSERT_EQ(5, dec[0]["fields"]["items"][0]["refine"]);
+    ASSERT_EQ(4001, dec[0]["fields"]["items"][0]["card1"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00af, ([
+        "index": 2, "count": 1 ]));
+    ASSERT_EQ(6, sizeof(wire));
+
+    // 倉庫族：清單/容量/存入/取出/關閉
+    wire = mmorpg_proto_encode("ro_map", 0x00a5, ([ "items": ({
+        ([ "index": 1, "item_id": 501, "item_type": 0,
+           "identify": 1, "count": 2, "location": 0 ]),
+    }) ]));
+    ASSERT_EQ(4 + 12, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00a6,
+                               ([ "items": ({}) ]));
+    ASSERT_EQ(4, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00f2, ([
+        "cur_count": 1, "max_count": 600 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00f3, ([
+        "index": 2, "amount": 2 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_storage_deposit", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00f4, ([
+        "index": 1, "amount": 2, "item_id": 501,
+        "identify": 1, "damaged": 0, "refine": 0,
+        "card1": 0, "card2": 0, "card3": 0, "card4": 0 ]));
+    ASSERT_EQ(23, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00f5, ([
+        "index": 1, "amount": 1 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_storage_withdraw", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00f6, ([
+        "index": 1, "amount": 1 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00f7, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_storage_close", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00f8, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+
+    // 交易族：邀請/接受/加物品/zeny/鎖定/確認/取消
+    wire = mmorpg_proto_encode("ro_map", 0x00e4, ([
+        "target_id": 150003 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_request", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00e5,
+                               ([ "name": "Hero" ]));
+    ASSERT_EQ(26, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00e6,
+                               ([ "result": 3 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_ack", dec[0]["handler"]);
+    ASSERT_EQ(3, dec[0]["fields"]["result"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00e7,
+                               ([ "result": 3 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00e8, ([
+        "index": 0, "amount": 100 ]));   // index 0 = zeny
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_add", dec[0]["handler"]);
+    ASSERT_EQ(100, dec[0]["fields"]["amount"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00e9, ([
+        "amount": 1, "item_id": 501, "identify": 1,
+        "damaged": 0, "refine": 0, "card1": 0, "card2": 0,
+        "card3": 0, "card4": 0 ]));
+    ASSERT_EQ(21, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00ea, ([
+        "index": 2, "result": 0 ]));
+    ASSERT_EQ(5, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00eb, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_conclude", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00ec,
+                               ([ "who": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00ed, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_exec", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00ee, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_trade_cancel", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x00ef, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00f0,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+
+    // 露天族：開攤視窗/開攤/看板/清單/購買/結果/自己清單/
+    // 售出通知/收攤（寬 item_id 紀錄 24 bytes）
+    wire = mmorpg_proto_encode("ro_map", 0x012d,
+                               ([ "num": 12 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x012f, ([
+        "title": "便宜賣",
+        "items": ({ ([ "index": 2, "amount": 3,
+                       "price": 100 ]) }) ]));
+    ASSERT_EQ(4 + 80 + 8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_open", dec[0]["handler"]);
+    ASSERT_EQ("便宜賣", dec[0]["fields"]["title"]);
+    ASSERT_EQ(100, dec[0]["fields"]["items"][0]["price"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01b2, ([
+        "title": "便宜賣", "result": 1,
+        "items": ({ ([ "index": 2, "amount": 3,
+                       "price": 100 ]) }) ]));
+    ASSERT_EQ(4 + 80 + 1 + 8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_open2", dec[0]["handler"]);
+    ASSERT_EQ(1, dec[0]["fields"]["result"]);
+    wire = mmorpg_proto_encode("ro_map", 0x012e, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_close", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0131, ([
+        "owner_id": 150001, "title": "便宜賣" ]));
+    ASSERT_EQ(86, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("便宜賣", dec[0]["fields"]["title"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0132,
+                               ([ "owner_id": 150001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0130,
+                               ([ "owner_id": 150001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_list", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0133, ([
+        "owner_id": 150001, "vender_id": 150001,
+        "items": ({ ([ "price": 100, "amount": 3, "index": 2,
+                       "item_type": 0, "item_id": 501,
+                       "identify": 1, "damaged": 0, "refine": 0,
+                       "card1": 0, "card2": 0, "card3": 0,
+                       "card4": 0 ]) }) ]));
+    ASSERT_EQ(4 + 4 + 4 + 24, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(501, dec[0]["fields"]["items"][0]["item_id"]);
+    ASSERT_EQ(3, dec[0]["fields"]["items"][0]["amount"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0134, ([
+        "owner_id": 150001,
+        "items": ({ ([ "amount": 2, "index": 2 ]) }) ]));
+    ASSERT_EQ(4 + 4 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_buy", dec[0]["handler"]);
+    ASSERT_EQ(2, dec[0]["fields"]["items"][0]["amount"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0801, ([
+        "owner_id": 150001, "unique_id": 150001,
+        "items": ({ ([ "amount": 2, "index": 2 ]) }) ]));
+    ASSERT_EQ(4 + 4 + 4 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_vending_buy2", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0135, ([
+        "index": 2, "amount": 2, "result": 0 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0136, ([
+        "owner_id": 150001,
+        "items": ({ ([ "price": 100, "index": 2, "amount": 3,
+                       "item_type": 0, "item_id": 501,
+                       "identify": 1, "damaged": 0, "refine": 0,
+                       "card1": 0, "card2": 0, "card3": 0,
+                       "card4": 0 ]) }) ]));
+    ASSERT_EQ(4 + 4 + 24, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(2, dec[0]["fields"]["items"][0]["index"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a28,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0137, ([
+        "index": 2, "amount": 2, "buyer_id": 150003,
+        "date": 1700000000, "zeny": 200 ]));
+    ASSERT_EQ(18, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(200, dec[0]["fields"]["zeny"]);
+
+    // 郵件 Rodex 族（20211103 形狀）：未讀/開信箱/清單/
+    // 讀信/寫信/附件/寄送/領取/刪除/退信/收件者確認
+    ASSERT_EQ(0x0ac2, pv->mail_list_cmd());
+    ASSERT_EQ(0x0b63, pv->mail_read_ack_cmd());
+    ASSERT_EQ(0x0b3f, pv->mail_add_ack_cmd());
+    wire = mmorpg_proto_encode("ro_map", 0x09e7,
+                               ([ "result": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0ac0, ([
+        "upper_char_id": 9, "upper_return_id": 0,
+        "upper_account_id": 0 ]));
+    ASSERT_EQ(26, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_list", dec[0]["handler"]);
+    ASSERT_EQ(9, dec[0]["fields"]["upper_char_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0ac2, ([
+        "is_end": 1, "mails": ({ ([
+            "opentype": 0, "mail_id": 7, "is_read": 0,
+            "mail_type": 6, "sender": "Hero", "expire": 86400,
+            "title_len": 10, "title": "測試信" ]) }) ]));
+    // 表頭 5 + 紀錄 1+8+1+1+24+4+2+標題 byte 9+1
+    ASSERT_EQ(5 + 41 + 10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("測試信", dec[0]["fields"]["mails"][0]["title"]);
+    ASSERT_EQ(6, dec[0]["fields"]["mails"][0]["mail_type"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09ea, ([
+        "opentype": 0, "mail_id": 7 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_read", dec[0]["handler"]);
+    mapping mail_item = ([
+        "count": 2, "item_id": 501, "identify": 1,
+        "damaged": 0, "refine": 0, "card1": 0, "card2": 0,
+        "card3": 0, "card4": 0, "location": 0,
+        "item_type": 0, "view_sprite": 0, "bind": 0,
+        "grade": 0 ]);
+    for (int i = 1; i <= 5; i++) {
+        mail_item["opt" + i + "_index"] = 0;
+        mail_item["opt" + i + "_value"] = 0;
+        mail_item["opt" + i + "_param"] = 0;
+    }
+    wire = mmorpg_proto_encode("ro_map", 0x0b63, ([
+        "opentype": 0, "mail_id": 7, "text_len": 3,
+        "zeny": 500, "item_cnt": 1, "text": "hi",
+        "items": ({ mail_item }) ]));
+    // 表頭 4+1+8+2+8+1 + 內文 3 + 附件紀錄 60
+    ASSERT_EQ(24 + 3 + 60, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("hi", dec[0]["fields"]["text"]);
+    ASSERT_EQ(501, dec[0]["fields"]["items"][0]["item_id"]);
+    ASSERT_EQ(500, dec[0]["fields"]["zeny"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a08,
+                               ([ "receiver": "Mage" ]));
+    ASSERT_EQ(26, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_open_write", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a12, ([
+        "receiver": "Mage", "result": 1 ]));
+    ASSERT_EQ(27, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0b97, ([
+        "name": "Mage", "own_char": 0 ]));
+    ASSERT_EQ(27, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_check_name", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a51, ([
+        "char_id": 150003, "class": 0, "level": 10,
+        "name": "Mage" ]));
+    ASSERT_EQ(34, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0a04, ([
+        "index": 2, "count": 1 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_add_item", dec[0]["handler"]);
+    mapping add_ack = copy(mail_item);
+    add_ack["result"] = 0;
+    add_ack["index"] = 2;
+    add_ack["weight"] = 1;
+    add_ack["favorite"] = 0;
+    wire = mmorpg_proto_encode("ro_map", 0x0b3f, add_ack);
+    ASSERT_EQ(64, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(501, dec[0]["fields"]["item_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a06, ([
+        "index": 2, "count": 1 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_remove_item", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a07, ([
+        "result": 1, "index": 2, "count": 1, "weight": 0 ]));
+    ASSERT_EQ(9, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0a6e, ([
+        "receiver": "Mage", "sender": "Hero", "zeny": 500,
+        "title_len": 10, "text_len": 3,
+        "receiver_char_id": 150003,
+        "title": "測試信", "text": "hi" ]));
+    ASSERT_EQ(68 + 10 + 3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_send", dec[0]["handler"]);
+    ASSERT_EQ("測試信", dec[0]["fields"]["title"]);
+    ASSERT_EQ(500, dec[0]["fields"]["zeny"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09ed,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x09f1, ([
+        "mail_id": 7, "opentype": 0 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_get_zeny", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09f2, ([
+        "mail_id": 7, "opentype": 0, "result": 0 ]));
+    ASSERT_EQ(12, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x09f3, ([
+        "mail_id": 7, "opentype": 0 ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_get_item", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09f4, ([
+        "mail_id": 7, "opentype": 0, "result": 2 ]));
+    ASSERT_EQ(12, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x09f5, ([
+        "opentype": 0, "mail_id": 7 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_delete", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09f6, ([
+        "opentype": 0, "mail_id": 7 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0b98,
+                               ([ "mail_id": 7 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_return", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09e9, ([]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_close", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0a03, ([]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_mail_cancel_write", dec[0]["handler"]);
+
+
+    // 拍賣經典族：開窗/上架暫存/刊登/取消/出價/結果/
+    // 搜尋/清單 83 bytes 紀錄/我的清單/結標 ack 形狀
+    wire = mmorpg_proto_encode("ro_map", 0x025f,
+                               ([ "type": 0 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x024b,
+                               ([ "type": 0 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_create", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x024c, ([
+        "index": 2, "count": 1 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_set_item", dec[0]["handler"]);
+    ASSERT_EQ(2, dec[0]["fields"]["index"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0256, ([
+        "index": 2, "result": 0 ]));
+    ASSERT_EQ(5, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x024d, ([
+        "now_money": 100, "max_money": 1000, "hours": 1 ]));
+    ASSERT_EQ(12, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_register", dec[0]["handler"]);
+    ASSERT_EQ(1000, dec[0]["fields"]["max_money"]);
+    wire = mmorpg_proto_encode("ro_map", 0x024e,
+                               ([ "auction_id": 7 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_cancel", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x024f, ([
+        "auction_id": 7, "money": 500 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_bid", dec[0]["handler"]);
+    ASSERT_EQ(500, dec[0]["fields"]["money"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0250,
+                               ([ "result": 6 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0251, ([
+        "type": 4, "auction_id": 0, "text": "Jellopy",
+        "page": 1 ]));
+    ASSERT_EQ(34, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_search", dec[0]["handler"]);
+    ASSERT_EQ("Jellopy", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0252, ([
+        "pages": 1, "count": 1, "auctions": ({ ([
+            "auction_id": 7, "seller_name": "Hero",
+            "item_id": 909, "item_type": 3, "amount": 1,
+            "identify": 1, "damaged": 0, "refine": 0,
+            "card1": 0, "card2": 0, "card3": 0, "card4": 0,
+            "now_price": 500, "max_price": 1000,
+            "buyer_name": "Mage",
+            "delete_time": 1700000000 ]) }) ]));
+    // 表頭 4+4+4 + 紀錄 83
+    ASSERT_EQ(12 + 83, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(7, dec[0]["fields"]["auctions"][0]["auction_id"]);
+    ASSERT_EQ("Mage",
+              dec[0]["fields"]["auctions"][0]["buyer_name"]);
+    ASSERT_EQ(500, dec[0]["fields"]["auctions"][0]["now_price"]);
+    wire = mmorpg_proto_encode("ro_map", 0x025c,
+                               ([ "type": 1 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_my_info", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x025d,
+                               ([ "auction_id": 7 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_auction_close", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x025e,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(4, sizeof(wire));
+
+    // 寵物族：捕捉/選單/資訊/餵食/狀態/改名/蛋清單/選蛋/
+    // 表情/設定/進化形狀（packetver 20211103 寬 item_id）
+    wire = mmorpg_proto_encode("ro_map", 0x019e, ([]));
+    ASSERT_EQ(2, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x019f,
+                               ([ "target_id": 2001 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_capture", dec[0]["handler"]);
+    ASSERT_EQ(2001, dec[0]["fields"]["target_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a0,
+                               ([ "result": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x01a1,
+                               ([ "type": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_menu", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a2, ([
+        "name": "小波", "renamed": 1, "level": 1,
+        "fullness": 100, "relationship": 270,
+        "accessory": 0, "job": 1002 ]));
+    ASSERT_EQ(37, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("小波", dec[0]["fields"]["name"]);
+    ASSERT_EQ(270, dec[0]["fields"]["relationship"]);
+    ASSERT_EQ(1002, dec[0]["fields"]["job"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a3, ([
+        "result": 1, "item_id": 531 ]));
+    ASSERT_EQ(7, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x01a4, ([
+        "type": 1, "entity_id": 800001, "data": 270 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(270, dec[0]["fields"]["data"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a5,
+                               ([ "name": "小波" ]));
+    ASSERT_EQ(26, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_rename", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a6, ([
+        "eggs": ({ ([ "index": 2 ]), ([ "index": 5 ]) }) ]));
+    ASSERT_EQ(4 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(5, dec[0]["fields"]["eggs"][1]["index"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a7,
+                               ([ "index": 2 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_select_egg", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01a9,
+                               ([ "data": 42 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_act", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01aa, ([
+        "entity_id": 800001, "data": 42 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x02d8, ([
+        "type": 2, "flag": 1 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_config", dec[0]["handler"]);
+    ASSERT_EQ(2, dec[0]["fields"]["type"]);
+    wire = mmorpg_proto_encode("ro_map", 0x02d9, ([
+        "type": 2, "flag": 1 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x09fb, ([
+        "egg_id": 9001,
+        "items": ({ ([ "index": 2, "amount": 1 ]) }) ]));
+    ASSERT_EQ(4 + 4 + 4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_pet_evolution", dec[0]["handler"]);
+    ASSERT_EQ(9001, dec[0]["fields"]["egg_id"]);
+    ASSERT_EQ(1, dec[0]["fields"]["items"][0]["amount"]);
+    wire = mmorpg_proto_encode("ro_map", 0x09fc,
+                               ([ "result": 3 ]));
+    ASSERT_EQ(6, sizeof(wire));
+
+    // 城戰族：城堡清單/傳送/投資資訊/WoE 公告/地圖屬性
+    wire = mmorpg_proto_encode("ro_map", 0x0b27, ([
+        "castles": ({ ([ "castle_id": 1 ]),
+                      ([ "castle_id": 11 ]) }) ]));
+    ASSERT_EQ(4 + 2, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(11, dec[0]["fields"]["castles"][1]["castle_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0b28,
+                               ([ "castle_id": 1 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_castle_teleport", dec[0]["handler"]);
+    ASSERT_EQ(1, dec[0]["fields"]["castle_id"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0b2e,
+                               ([ "result": 1 ]));
+    ASSERT_EQ(4, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(1, dec[0]["fields"]["result"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0b2c,
+                               ([ "castle_id": 11 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_castle_investment", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0b2d, ([
+        "castle_id": 1, "economy": 10, "defense": 5 ]));
+    ASSERT_EQ(11, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(10, dec[0]["fields"]["economy"]);
+    ASSERT_EQ(5, dec[0]["fields"]["defense"]);
+    wire = mmorpg_proto_encode("ro_map", 0x009a,
+        ([ "text": "ssss[城戰] 開始" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("ssss[城戰] 開始", dec[0]["fields"]["text"]);
+    wire = mmorpg_proto_encode("ro_map", 0x099b, ([
+        "type": 0, "flags": 6 ]));
+    ASSERT_EQ(8, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ(6, dec[0]["fields"]["flags"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0199,
+                               ([ "type": 0 ]));
+    ASSERT_EQ(4, sizeof(wire));
+
+    // 公會族：建立/邀請/加入/所屬/成員/資訊/公告/離開/聊天
+    wire = mmorpg_proto_encode("ro_map", 0x0165, ([
+        "char_id": 150001, "name": "測試公會" ]));
+    ASSERT_EQ(30, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_create", dec[0]["handler"]);
+    ASSERT_EQ("測試公會", dec[0]["fields"]["name"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0167,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0168, ([
+        "account_id": 2000002, "char_id": 150003,
+        "guild_id": 1 ]));
+    ASSERT_EQ(14, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_invite", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0169,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x016a, ([
+        "guild_id": 1, "name": "測試公會" ]));
+    ASSERT_EQ(30, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x016b, ([
+        "guild_id": 1, "result": 1 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_join", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x016c, ([
+        "guild_id": 1, "emblem_id": 0, "mode": 0,
+        "is_master": 1, "inter_sid": 0, "name": "測試公會" ]));
+    ASSERT_EQ(43, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("測試公會", dec[0]["fields"]["name"]);
+    ASSERT_EQ(1, dec[0]["fields"]["is_master"]);
+    wire = mmorpg_proto_encode("ro_map", 0x016d, ([
+        "account_id": 2000002, "char_id": 150003,
+        "online": 1 ]));
+    ASSERT_EQ(14, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x014d,
+                               ([ "type": 1 ]));
+    ASSERT_EQ(6, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_menu", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x01b6, ([
+        "guild_id": 1, "level": 1, "members": 2,
+        "max_members": 56, "avg_level": 10, "exp": 0,
+        "max_exp": 1000, "points": 0, "honor": 0,
+        "virtue": 0, "emblem_id": 0, "name": "測試公會",
+        "master": "Hero", "territory": "" ]));
+    ASSERT_EQ(110, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("Hero", dec[0]["fields"]["master"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0154, ([
+        "members": ({
+            ([ "account_id": 2000001, "char_id": 150001,
+               "hair": 1, "hair_color": 0, "sex": 1,
+               "class": 1, "level": 10, "contribution": 0,
+               "online": 1, "position": 0, "name": "Hero" ]),
+        }) ]));
+    ASSERT_EQ(4 + 54, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("Hero", dec[0]["fields"]["members"][0]["name"]);
+    wire = mmorpg_proto_encode("ro_map", 0x016e, ([
+        "guild_id": 1, "subject": "公告",
+        "notice": "歡迎加入" ]));
+    ASSERT_EQ(186, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_notice", dec[0]["handler"]);
+    ASSERT_EQ("歡迎加入", dec[0]["fields"]["notice"]);
+    wire = mmorpg_proto_encode("ro_map", 0x016f, ([
+        "subject": "公告", "notice": "歡迎加入" ]));
+    ASSERT_EQ(182, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x0172, ([
+        "guild_id": 1, "char_id": 150003 ]));
+    ASSERT_EQ(10, sizeof(wire));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_leave", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x0173,
+                               ([ "result": 0 ]));
+    ASSERT_EQ(3, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x017e,
+                               ([ "text": "Hero : 公會好" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("on_ro_guild_chat", dec[0]["handler"]);
+    wire = mmorpg_proto_encode("ro_map", 0x017f,
+                               ([ "text": "Hero : 公會好" ]));
+    dec = mmorpg_proto_decode("ro_map", wire);
+    ASSERT_EQ("Hero : 公會好", dec[0]["fields"]["text"]);
+
+    // 經典 packetver 形狀：0x0069 accept（無 token）
+    pv->configure("ro", 20111102, 0);
+    pv->define_ro_protocols();
+    // 經典門檻：spawn 退 0x0078、item_id 窄形狀 H
+    ASSERT_EQ(0, pv->modern_spawn());
+    ASSERT_EQ(0x0078, pv->spawn_cmd("stand"));
+    ASSERT_EQ(0x0078, pv->spawn_cmd("move"));
+    ASSERT_EQ(0, pv->wide_item_id());
+    // 經典背包清單 cmd + 窄 item_id 紀錄（10/26 bytes）
+    ASSERT_EQ(0x00a3, pv->inventory_list_cmd(0));
+    ASSERT_EQ(0x00a4, pv->inventory_list_cmd(1));
+    wire = mmorpg_proto_encode("ro_map", 0x00a3, ([ "items": ({
+        ([ "index": 2, "item_id": 501, "item_type": 0,
+           "identify": 1, "count": 3, "location": 0 ]),
+    }) ]));
+    ASSERT_EQ(4 + 10, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00a4, ([ "items": ({
+        ([ "index": 3, "item_id": 1101, "item_type": 4,
+           "identify": 1, "location": 2, "equipped": 0,
+           "damaged": 0, "refine": 0, "card1": 0,
+           "card2": 0, "card3": 0, "card4": 0,
+           "expire": 0, "bound": 0 ]),
+    }) ]));
+    ASSERT_EQ(4 + 26, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_map", 0x00c6, ([ "items": ({
+        ([ "price": 10, "discount_price": 10, "item_type": 0,
+           "item_id": 501 ]),
+    }) ]));
+    ASSERT_EQ(4 + 4 + 4 + 1 + 2, sizeof(wire));
+    wire = mmorpg_proto_encode("ro_login", 0x0069, ([
+        "auth": 11, "account_id": 2000001, "login2": 22,
+        "last_ip": 0, "last_login": "", "sex": 1,
+        "servers": ({ ([
+            "ip": 0x0100007f, "port": 6121, "name": "NeolithSharp",
+            "users": 0, "type": 0, "new": 0,
+        ]) }),
+    ]));
+    ASSERT_EQ(4 + 12 + 4 + 26 + 1 + 32, sizeof(wire));
+
+    // 還原 demo 模式，避免影響其他測試檔
+    pv->configure("demo", 20211103, 0);
+}

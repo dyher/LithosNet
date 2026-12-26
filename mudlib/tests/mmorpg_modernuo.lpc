@@ -1,0 +1,269 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// ModernUO 借鑒落地批：序列化版本+migration、日曆排程
+// scheduler_d、per-IP rate limit、事件迴圈 profiler。
+
+// ---- store migration 回呼 ----
+mapping migrate_0_to_1(mapping all, int from) {
+    // v0 -> v1：gold 改名 zeny
+    mapping hero = all["hero"];
+    hero["zeny"] = hero["gold"];
+    map_delete(hero, "gold");
+    all["hero"] = hero;
+    return all;
+}
+mapping migrate_1_to_2(mapping all, int from) {
+    // v1 -> v2：補 level 欄位
+    all["hero"]["level"] = 1;
+    return all;
+}
+
+// 字串 -> buffer（逐 byte）
+buffer str_bytes(string s) {
+    buffer b = allocate_buffer(sizeof(s));
+    for (int i = 0; i < sizeof(s); i++) b[i] = s[i];
+    return b;
+}
+
+// 手工組裝舊格式 snapshot（"MSNP" 表頭、無版本欄位）：
+// 一筆 hero 紀錄，模擬本批之前 driver 寫出的存檔。
+void write_legacy_snapshot() {
+    catch(mkdir("/data"));
+    catch(mkdir("/data/modernuo"));
+    catch(rm("/data/modernuo/legacy.journal"));
+    catch(rm("/data/modernuo/legacy.snapshot"));
+    string key = "hero";
+    string val = save_variable(([ "name": "hero", "gold": 100 ]));
+    buffer payload = mmorpg_pack("<qBI", 1, 1, sizeof(key))
+        + str_bytes(key) + str_bytes(val);
+    buffer record = mmorpg_pack("<I", sizeof(payload)) + payload
+        + mmorpg_pack("<I", crc32(payload));
+    buffer snap = str_bytes("MSNP") + mmorpg_pack("<qI", 1, 1) + record;
+    write_buffer("/data/modernuo/legacy.snapshot", 0, snap);
+}
+
+// ---- scheduler 回呼 ----
+mixed *sched_fired;
+void on_sched(string id, int due, int now) {
+    sched_fired += ({ ({ id, due, now }) });
+}
+
+// ---- transport handler ----
+int got_connect;
+int packet_count;
+string disconnect_reason;
+mixed *rate_errors;
+buffer client_got;
+void on_connect(int conn, mapping info) { got_connect = conn; }
+void on_echo(int conn, mapping packet) { packet_count++; }
+void on_disconnect(int conn, string reason) {
+    disconnect_reason = reason;
+}
+void on_error(int conn, string message) { rate_errors += ({ message }); }
+void client_read(int fd, buffer data) { client_got += data; }
+void client_close(int fd) { }
+void pump() { for (int i = 0; i < 200; i++) mmorpg_transport_poll(); }
+
+void do_tests() {
+    // 不用 mmorpg_reset（會清掉 accounts 等共用 store 波及他檔）：
+    // 本檔 store/listener 皆顯式關閉。
+    catch(mmorpg_store_close("legacy"));
+    catch(mmorpg_store_close("fresh"));
+
+    // ===== 1. 序列化版本 + migration 鏈 =====
+    write_legacy_snapshot();
+    mapping info = mmorpg_store_open("legacy", "/data/modernuo", ([
+        "version": 2,
+        "migrations": ([ 0: (: migrate_0_to_1 :),
+                         1: (: migrate_1_to_2 :) ]),
+    ]));
+    ASSERT_EQ(2, info["version"]);
+    ASSERT_EQ(0, info["migrated_from"]);
+    ASSERT_EQ(2, info["migrations_applied"]);
+    ASSERT_EQ(2, mmorpg_store_version("legacy"));
+    mapping hero = mmorpg_store_get("legacy", "hero");
+    ASSERT_EQ(100, hero["zeny"]);
+    ASSERT_EQ(0, hero["gold"]);
+    ASSERT_EQ(1, hero["level"]);
+    mmorpg_store_close("legacy");
+
+    // 遷移已落盤（MSN2 表頭）：重開不需 migration、不重跑
+    info = mmorpg_store_open("legacy", "/data/modernuo",
+        ([ "version": 2 ]));
+    ASSERT_EQ(-1, info["migrated_from"]);
+    ASSERT_EQ(2, info["disk_version"]);
+    ASSERT_EQ(100, mmorpg_store_get("legacy", "hero")["zeny"]);
+    mmorpg_store_close("legacy");
+
+    // 未知新版明確拒絕：磁碟 v2、宣告 v1（或未宣告）
+    ASSERT(catch(mmorpg_store_open("legacy", "/data/modernuo",
+        ([ "version": 1 ]))));
+    ASSERT(catch(mmorpg_store_open("legacy", "/data/modernuo")));
+
+    // 缺 migration 步 -> 拒絕且檔案不動（舊資料仍可原版讀）
+    write_legacy_snapshot();
+    ASSERT(catch(mmorpg_store_open("legacy", "/data/modernuo",
+        ([ "version": 1 ]))));
+    info = mmorpg_store_open("legacy", "/data/modernuo");
+    ASSERT_EQ(0, info["version"]);
+    ASSERT_EQ(100, mmorpg_store_get("legacy", "hero")["gold"]);
+    mmorpg_store_close("legacy");
+
+    // 全新 store 直接蓋章（journal marker），不跑遷移
+    catch(rm("/data/modernuo/fresh.journal"));
+    catch(rm("/data/modernuo/fresh.snapshot"));
+    info = mmorpg_store_open("fresh", "/data/modernuo",
+        ([ "version": 3 ]));
+    ASSERT_EQ(-1, info["migrated_from"]);
+    mmorpg_store_put("fresh", "k", 42);
+    mmorpg_store_close("fresh");
+    info = mmorpg_store_open("fresh", "/data/modernuo",
+        ([ "version": 3 ]));
+    ASSERT_EQ(3, info["disk_version"]);
+    ASSERT_EQ(42, mmorpg_store_get("fresh", "k"));
+    // 手動蓋章只准升版
+    ASSERT_EQ(4, mmorpg_store_set_version("fresh", 4));
+    ASSERT(catch(mmorpg_store_set_version("fresh", 2)));
+    mmorpg_store_close("fresh");
+    info = mmorpg_store_open("fresh", "/data/modernuo",
+        ([ "version": 4 ]));
+    ASSERT_EQ(42, mmorpg_store_get("fresh", "k"));
+    mmorpg_store_close("fresh");
+
+    // ===== 2. 日曆排程 scheduler_d =====
+    object sched = load_object("/adm/daemons/scheduler_d");
+    sched->stop_loop();
+    sched->set_timezone_offset(28800);
+    ASSERT_EQ(4, sched->weekday_of(0)); // 1970-01-01 週四
+    ASSERT_EQ(4 * 3600, sched->parse_hhmm("04:00"));
+    ASSERT_EQ(-1, sched->parse_hhmm("25:00"));
+    sched_fired = ({});
+    int ds = sched->day_start(1700000000);
+    int due = ds + 4 * 3600;
+    ASSERT_EQ(1, sched->register_daily("t_daily", "04:00",
+        this_object(), "on_sched", ([ "last_run": ds ])));
+    ASSERT_EQ(0, sched->tick(due - 1));
+    ASSERT_EQ(1, sched->tick(due + 30)); // grace 60 內照常觸發
+    ASSERT_EQ("t_daily", sched_fired[0][0]);
+    ASSERT_EQ(due, sched_fired[0][1]);
+    ASSERT_EQ(0, sched->tick(due + 40)); // 不重複
+    // 隔日遲到 1 小時 > grace、missed=skip -> 跳過計數
+    ASSERT_EQ(0, sched->tick(due + 86400 + 3600));
+    ASSERT_EQ(1, sched->query_event("t_daily")["skipped"]);
+    ASSERT(sched->next_run("t_daily") > 0);
+
+    // 每週：對齊當日 weekday
+    int wd = sched->weekday_of(ds);
+    ASSERT_EQ(1, sched->register_weekly("t_weekly", wd, "05:00",
+        this_object(), "on_sched", ([ "last_run": ds ])));
+    ASSERT_EQ(1, sched->tick(ds + 5 * 3600 + 10));
+    ASSERT_EQ("t_weekly", sched_fired[1][0]);
+    ASSERT_EQ(0, sched->register_weekly("bad", 7, "05:00",
+        this_object(), "on_sched", 0));
+
+    // 指定時刻：missed=run 補跑、預設 skip 且除名
+    int fixed_now = ds + 12 * 3600;
+    ASSERT_EQ(1, sched->register_at("t_at_run", fixed_now - 7200,
+        this_object(), "on_sched", ([ "missed": "run" ])));
+    ASSERT_EQ(1, sched->tick(fixed_now));
+    ASSERT_EQ(0, sched->query_event("t_at_run"));
+    ASSERT_EQ(1, sched->register_at("t_at_skip", fixed_now - 7200,
+        this_object(), "on_sched", 0));
+    ASSERT_EQ(0, sched->tick(fixed_now));
+    ASSERT_EQ(0, sched->query_event("t_at_skip"));
+
+    // 停機還原形狀：last_run 帶入、錯過每日事件補跑一次
+    ASSERT_EQ(1, sched->register_daily("t_restore", "06:00",
+        this_object(), "on_sched",
+        ([ "last_run": ds, "missed": "run" ])));
+    ASSERT_EQ(1, sched->tick(ds + 2 * 86400 + 7 * 3600));
+    ASSERT_EQ(1, sched->unregister("t_daily"));
+    ASSERT_EQ(0, sched->unregister("t_daily"));
+    sched->unregister("t_weekly");
+    sched->unregister("t_restore");
+
+    // ===== 3. per-IP rate limit + 4. profiler =====
+    mmorpg_profile_reset();
+    ASSERT_EQ(1, mmorpg_profile_set_enabled(1));
+    mmorpg_proto_define("mu_echo", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "unknown": "error",
+        "packets": ([
+            0x0001: ([ "len": -1, "handler": "on_echo",
+                       "fields": ({ ({ "text", "p2" }) }) ]),
+        ]),
+    ]));
+    got_connect = 0; packet_count = 0;
+    disconnect_reason = 0; rate_errors = ({});
+    client_got = allocate_buffer(0);
+    int listener = mmorpg_listen(0, "mu_echo", this_object(), ([
+        "address": "127.0.0.1",
+        "ip_max_connections": 1,
+        "ip_packet_limit": 2,
+        "ip_packet_window_ms": 60000,
+        "ip_rate_action": "drop",
+    ]));
+    mapping linfo = mmorpg_listener_info(listener);
+    ASSERT_EQ(1, linfo["ip_max_connections"]);
+    ASSERT_EQ(2, linfo["ip_packet_limit"]);
+    ASSERT_EQ("drop", linfo["ip_rate_action"]);
+    int port = linfo["port"];
+
+    int fd = socket_create(3, "client_read", "client_close");
+    ASSERT_EQ(1, socket_connect(fd, "127.0.0.1 " + port,
+        "client_read", "client_close"));
+    pump();
+    ASSERT(got_connect > 0);
+    ASSERT_EQ("127.0.0.1",
+        mmorpg_conn_info(got_connect)["remote_ip"]);
+
+    // 同 IP 第二條連線被拒（ip_max_connections=1）
+    int fd2 = socket_create(3, "client_read", "client_close");
+    socket_connect(fd2, "127.0.0.1 " + port,
+        "client_read", "client_close");
+    pump();
+    ASSERT_EQ(1, mmorpg_listener_info(listener)["connections"]);
+    ASSERT(mmorpg_listener_info(listener)
+        ["rate_rejected_connections"] >= 1);
+    socket_close(fd2);
+
+    // 一次送 3 封包：上限 2，第三個丟棄計數
+    buffer wire = mmorpg_proto_encode("mu_echo", 0x0001,
+        ([ "text": "x" ]));
+    socket_write(fd, wire + wire + wire);
+    pump();
+    ASSERT_EQ(2, packet_count);
+    ASSERT_EQ(1, mmorpg_listener_info(listener)
+        ["rate_dropped_packets"]);
+    ASSERT_EQ(1, mmorpg_conn_info(got_connect)["dropped_packets"]);
+
+    // profiler：封包處理已計入、形狀完整
+    mapping prof = mmorpg_profile();
+    ASSERT_EQ(1, prof["enabled"]);
+    ASSERT(prof["packet"]["count"] >= 2);
+    ASSERT_EQ(6, sizeof(prof["packet"]["buckets"]));
+    ASSERT(prof["tick"]["count"] >= 0);
+    ASSERT(prof["poll"]["count"] >= 0);
+    ASSERT_EQ(0, mmorpg_profile_set_enabled(0));
+    ASSERT_EQ(0, mmorpg_profile()["enabled"]);
+    mmorpg_profile_reset();
+    ASSERT_EQ(0, mmorpg_profile()["packet"]["count"]);
+    ASSERT_EQ(1, mmorpg_profile_set_enabled(1));
+
+    // 事後改 action=disconnect：再超限直接斷線
+    mmorpg_listener_set_rate(listener,
+        ([ "ip_rate_action": "disconnect" ]));
+    socket_write(fd, wire);
+    pump();
+    ASSERT_EQ("rate_limit", disconnect_reason);
+    ASSERT_EQ(1, mmorpg_listener_info(listener)["rate_disconnected"]);
+    ASSERT_EQ(0, mmorpg_listener_info(listener)["connections"]);
+    ASSERT(catch(mmorpg_listener_set_rate(listener,
+        ([ "ip_rate_action": "bogus" ]))));
+
+    socket_close(fd);
+    ASSERT_EQ(1, mmorpg_listener_close(listener));
+}

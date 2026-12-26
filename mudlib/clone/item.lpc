@@ -1,0 +1,4 @@
+// 由 map_d 為每個地面掉落 clone（ES2 clone/ 式）：由匯入的
+// item_db 列建成的執行期物品 instance，作為自身
+// entity 躺在地圖上，直到被撿起或過期。
+inherit "/std/item";

@@ -1,0 +1,6 @@
+Body:
+  - Id: 30
+Footer:
+  Imports:
+  - Path: d_left.yml
+  - Path: d_right.yml

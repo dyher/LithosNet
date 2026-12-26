@@ -1,0 +1,791 @@
+# Sample mob database in rAthena YAML format (Header/Body).
+# Field names and values follow rAthena's db/re/mob_db.yml definitions
+# (Id/AegisName/Name/Level/Hp/BaseExp/JobExp/Attack/Defense/Drops...);
+# Drops Rate is per-10000 as in rAthena. Hand-written 24-row sample:
+# Name is the zh-TW display name for added rows, AegisName keeps the
+# rAthena original. Poring/Scorpion keep their English Name and all
+# numbers (demo/e2e spawn + combat assertions read them).
+Header:
+  Type: MOB_DB
+  Version: 3
+
+Body:
+  - Id: 1001
+    AegisName: SCORPION
+    Name: Scorpion
+    Level: 16
+    Hp: 136
+    BaseExp: 169
+    JobExp: 115
+    Attack: 7
+    Attack2: 7
+    Defense: 16
+    MagicDefense: 5
+    Str: 12
+    Agi: 15
+    Vit: 10
+    Int: 5
+    Dex: 19
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Fire
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1000
+    Ai: 01
+    # Sample override so the demo/e2e exercises active AI: this
+    # Scorpion aggros on sight and assists its kin (Modes toggles
+    # override the passive Ai 01 base, as in rAthena).
+    Modes:
+      Aggressive: true
+      Assist: true
+    Drops:
+      - Item: Scorpion's_Tail
+        Rate: 2750
+      - Item: Solid_Shell
+        Rate: 100
+  - Id: 1002
+    AegisName: PORING
+    Name: Poring
+    Level: 1
+    Hp: 55
+    BaseExp: 150
+    JobExp: 40
+    Attack: 1
+    Attack2: 1
+    Defense: 2
+    MagicDefense: 5
+    Str: 6
+    Agi: 1
+    Vit: 1
+    Int: 0
+    Dex: 6
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    RaceGroups:
+      Poring: true
+    Element: Water
+    ElementLevel: 1
+    WalkSpeed: 400
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1000
+    Ai: 02
+    Drops:
+      - Item: Jellopy
+        Rate: 7000
+      - Item: Knife_
+        Rate: 100
+      - Item: Sticky_Mucus
+        Rate: 400
+      - Item: Apple
+        Rate: 1000
+      - Item: Wing_Of_Fly
+        Rate: 500
+  # ---- 普隆德拉近郊代表怪（繁中顯示名，Ai 01 被動）----
+  - Id: 1007
+    AegisName: FABRE
+    Name: 綠棉蟲
+    Level: 2
+    Hp: 63
+    BaseExp: 153
+    JobExp: 44
+    Attack: 8
+    Attack2: 10
+    Defense: 2
+    MagicDefense: 5
+    Str: 9
+    Agi: 7
+    Vit: 2
+    Int: 0
+    Dex: 9
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 400
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 01
+    Drops:
+      - Item: Fluff
+        Rate: 6500
+      - Item: Chrysalid
+        Rate: 5500
+      - Item: Apple
+        Rate: 800
+  - Id: 1010
+    AegisName: WILLOW
+    Name: 樹精
+    Level: 4
+    Hp: 91
+    BaseExp: 162
+    JobExp: 50
+    Attack: 8
+    Attack2: 11
+    Defense: 3
+    MagicDefense: 10
+    Str: 10
+    Agi: 5
+    Vit: 3
+    Int: 0
+    Dex: 12
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 01
+    Drops:
+      - Item: Clover
+        Rate: 600
+      - Item: Apple
+        Rate: 1000
+  - Id: 1012
+    AegisName: RODA_FROG
+    Name: 羅達蛙
+    Level: 3
+    Hp: 77
+    BaseExp: 159
+    JobExp: 48
+    Attack: 9
+    Attack2: 12
+    Defense: 2
+    MagicDefense: 5
+    Str: 10
+    Agi: 8
+    Vit: 4
+    Int: 0
+    Dex: 12
+    Luk: 5
+    Size: Medium
+    Race: Fish
+    Element: Water
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 2016
+    Ai: 01
+    Drops:
+      - Item: Sticky_Mucus
+        Rate: 4000
+      - Item: Green_Potion
+        Rate: 300
+  - Id: 1063
+    AegisName: LUNATIC
+    Name: 瘋兔
+    Level: 3
+    Hp: 68
+    BaseExp: 157
+    JobExp: 46
+    Attack: 9
+    Attack2: 12
+    Defense: 2
+    MagicDefense: 5
+    Str: 10
+    Agi: 8
+    Vit: 3
+    Int: 0
+    Dex: 12
+    Luk: 15
+    Size: Small
+    Race: Brute
+    Element: Neutral
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1456
+    Ai: 01
+    Drops:
+      - Item: Clover
+        Rate: 3500
+      - Item: Feather_Of_Birds
+        Rate: 1000
+      - Item: Apple
+        Rate: 800
+  - Id: 1113
+    AegisName: DROPS
+    Name: 小波利
+    Level: 2
+    Hp: 58
+    BaseExp: 154
+    JobExp: 44
+    Attack: 8
+    Attack2: 10
+    Defense: 2
+    MagicDefense: 5
+    Str: 8
+    Agi: 6
+    Vit: 2
+    Int: 0
+    Dex: 8
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Fire
+    ElementLevel: 1
+    WalkSpeed: 400
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1372
+    Ai: 02
+    Drops:
+      - Item: Jellopy
+        Rate: 7000
+      - Item: Sticky_Mucus
+        Rate: 400
+      - Item: Apple
+        Rate: 900
+  # ---- 普隆德拉周邊生態擴充（第 3 段；繁中顯示名，
+  # AegisName/欄位形狀比照 rAthena mob_db，數值為
+  # 骨架量級近似；Ai 04 主動、06 不動、01/02 被動）----
+  - Id: 1049
+    AegisName: PICKY
+    Name: 小雞
+    Level: 3
+    Hp: 63
+    BaseExp: 157
+    JobExp: 46
+    Attack: 9
+    Attack2: 12
+    Defense: 2
+    MagicDefense: 5
+    Str: 10
+    Agi: 8
+    Vit: 3
+    Int: 0
+    Dex: 12
+    Luk: 10
+    Size: Small
+    Race: Brute
+    Element: Fire
+    ElementLevel: 1
+    WalkSpeed: 150
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1560
+    Ai: 01
+    Drops:
+      - Item: Feather_Of_Birds
+        Rate: 3000
+      - Item: Bill_Of_Birds
+        Rate: 2000
+      - Item: Apple
+        Rate: 800
+  - Id: 1011
+    AegisName: CHONCHON
+    Name: 蒼蠅
+    Level: 4
+    Hp: 67
+    BaseExp: 162
+    JobExp: 50
+    Attack: 10
+    Attack2: 13
+    Defense: 2
+    MagicDefense: 5
+    Str: 10
+    Agi: 10
+    Vit: 4
+    Int: 0
+    Dex: 14
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Wind
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1076
+    Ai: 01
+    Drops:
+      - Item: Shell
+        Rate: 3500
+      - Item: Jellopy
+        Rate: 2500
+      - Item: Wing_Of_Fly
+        Rate: 300
+  - Id: 1008
+    AegisName: PUPA
+    Name: 蟲蛹
+    Level: 2
+    Hp: 59
+    BaseExp: 154
+    JobExp: 44
+    Attack: 1
+    Attack2: 1
+    Defense: 2
+    MagicDefense: 5
+    Str: 6
+    Agi: 1
+    Vit: 2
+    Int: 0
+    Dex: 6
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 1000
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 06
+    Drops:
+      - Item: Chrysalid
+        Rate: 5500
+      - Item: Sticky_Mucus
+        Rate: 1500
+  - Id: 1025
+    AegisName: ROCKER
+    Name: 搖滾蝗蟲
+    Level: 7
+    Hp: 95
+    BaseExp: 180
+    JobExp: 68
+    Attack: 14
+    Attack2: 18
+    Defense: 6
+    MagicDefense: 5
+    Str: 14
+    Agi: 12
+    Vit: 6
+    Int: 0
+    Dex: 16
+    Luk: 5
+    Size: Medium
+    Race: Insect
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1864
+    Ai: 01
+    Drops:
+      - Item: Grasshoppers_Leg
+        Rate: 4000
+      - Item: Jellopy
+        Rate: 2000
+  - Id: 1019
+    AegisName: PECOPECO
+    Name: 大嘴鳥
+    Level: 9
+    Hp: 120
+    BaseExp: 210
+    JobExp: 90
+    Attack: 18
+    Attack2: 24
+    Defense: 8
+    MagicDefense: 5
+    Str: 18
+    Agi: 14
+    Vit: 8
+    Int: 0
+    Dex: 18
+    Luk: 5
+    Size: Large
+    Race: Brute
+    Element: Fire
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1864
+    Ai: 01
+    Drops:
+      - Item: Bill_Of_Birds
+        Rate: 3500
+      - Item: Feather_Of_Birds
+        Rate: 2500
+  - Id: 1020
+    AegisName: MANDRAGORA
+    Name: 曼陀羅魔花
+    Level: 8
+    Hp: 110
+    BaseExp: 200
+    JobExp: 80
+    Attack: 16
+    Attack2: 20
+    Defense: 6
+    MagicDefense: 10
+    Str: 14
+    Agi: 4
+    Vit: 8
+    Int: 6
+    Dex: 20
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 1000
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1768
+    Ai: 06
+    Drops:
+      - Item: Stem
+        Rate: 3000
+      - Item: Clover
+        Rate: 800
+  - Id: 1004
+    AegisName: HORNET
+    Name: 虎蠅
+    Level: 11
+    Hp: 150
+    BaseExp: 240
+    JobExp: 110
+    Attack: 22
+    Attack2: 28
+    Defense: 10
+    MagicDefense: 8
+    Str: 20
+    Agi: 20
+    Vit: 10
+    Int: 4
+    Dex: 24
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Wind
+    ElementLevel: 1
+    WalkSpeed: 150
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1292
+    Ai: 01
+    Drops:
+      - Item: Bee_Sting
+        Rate: 4000
+      - Item: Honey
+        Rate: 800
+  - Id: 1111
+    AegisName: ANDRE
+    Name: 安德烈蟲
+    Level: 12
+    Hp: 170
+    BaseExp: 260
+    JobExp: 120
+    Attack: 24
+    Attack2: 30
+    Defense: 12
+    MagicDefense: 8
+    Str: 24
+    Agi: 14
+    Vit: 12
+    Int: 2
+    Dex: 20
+    Luk: 5
+    Size: Small
+    Race: Insect
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 01
+    Drops:
+      - Item: Garlet
+        Rate: 3500
+      - Item: Shell
+        Rate: 2000
+  - Id: 1023
+    AegisName: ORC_WARRIOR
+    Name: 獸人戰士
+    Level: 15
+    Hp: 240
+    BaseExp: 340
+    JobExp: 170
+    Attack: 32
+    Attack2: 40
+    Defense: 14
+    MagicDefense: 6
+    Str: 30
+    Agi: 16
+    Vit: 16
+    Int: 4
+    Dex: 24
+    Luk: 5
+    Size: Medium
+    Race: DemiHuman
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1864
+    Ai: 04
+    Drops:
+      - Item: Orcish_Voucher
+        Rate: 3000
+      - Item: Apple
+        Rate: 600
+  - Id: 1014
+    AegisName: SPORE
+    Name: 蘑菇
+    Level: 6
+    Hp: 88
+    BaseExp: 172
+    JobExp: 60
+    Attack: 12
+    Attack2: 15
+    Defense: 4
+    MagicDefense: 8
+    Str: 12
+    Agi: 6
+    Vit: 6
+    Int: 2
+    Dex: 14
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Earth
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 01
+    Drops:
+      - Item: Mushroom_Spore
+        Rate: 4500
+      - Item: Apple
+        Rate: 700
+  - Id: 1077
+    AegisName: POISON_SPORE
+    Name: 毒蘑菇
+    Level: 9
+    Hp: 130
+    BaseExp: 215
+    JobExp: 95
+    Attack: 18
+    Attack2: 22
+    Defense: 6
+    MagicDefense: 10
+    Str: 16
+    Agi: 8
+    Vit: 8
+    Int: 4
+    Dex: 18
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Poison
+    ElementLevel: 1
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 01
+    Drops:
+      - Item: Poison_Spore
+        Rate: 4000
+      - Item: Mushroom_Spore
+        Rate: 2000
+  - Id: 1031
+    AegisName: POPORING
+    Name: 毒魔菇
+    Level: 13
+    Hp: 200
+    BaseExp: 290
+    JobExp: 140
+    Attack: 26
+    Attack2: 34
+    Defense: 10
+    MagicDefense: 12
+    Str: 22
+    Agi: 12
+    Vit: 14
+    Int: 6
+    Dex: 22
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Poison
+    ElementLevel: 1
+    WalkSpeed: 300
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 02
+    Drops:
+      - Item: Sticky_Mucus
+        Rate: 3500
+      - Item: Apple
+        Rate: 900
+      - Item: Green_Potion
+        Rate: 500
+  - Id: 1242
+    AegisName: MARIN
+    Name: 馬林
+    Level: 10
+    Hp: 140
+    BaseExp: 225
+    JobExp: 100
+    Attack: 20
+    Attack2: 25
+    Defense: 8
+    MagicDefense: 10
+    Str: 18
+    Agi: 12
+    Vit: 10
+    Int: 8
+    Dex: 20
+    Luk: 5
+    Size: Medium
+    Race: Plant
+    Element: Water
+    ElementLevel: 2
+    WalkSpeed: 400
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1672
+    Ai: 02
+    Drops:
+      - Item: Jellopy
+        Rate: 6000
+      - Item: Sticky_Mucus
+        Rate: 800
+  - Id: 1051
+    AegisName: THIEF_BUG
+    Name: 盜蟲
+    Level: 10
+    Hp: 135
+    BaseExp: 220
+    JobExp: 98
+    Attack: 19
+    Attack2: 24
+    Defense: 8
+    MagicDefense: 6
+    Str: 18
+    Agi: 18
+    Vit: 8
+    Int: 2
+    Dex: 22
+    Luk: 10
+    Size: Small
+    Race: Insect
+    Element: Dark
+    ElementLevel: 1
+    WalkSpeed: 150
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 988
+    Ai: 04
+    Drops:
+      - Item: Garlet
+        Rate: 3000
+      - Item: Jellopy
+        Rate: 1500
+  - Id: 1005
+    AegisName: FAMILIAR
+    Name: 蝙蝠
+    Level: 12
+    Hp: 160
+    BaseExp: 250
+    JobExp: 115
+    Attack: 23
+    Attack2: 29
+    Defense: 9
+    MagicDefense: 8
+    Str: 20
+    Agi: 22
+    Vit: 10
+    Int: 4
+    Dex: 24
+    Luk: 5
+    Size: Small
+    Race: Brute
+    Element: Dark
+    ElementLevel: 1
+    WalkSpeed: 150
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1292
+    Ai: 04
+    Drops:
+      - Item: Tooth_Of_Bat
+        Rate: 3500
+  - Id: 1015
+    AegisName: ZOMBIE
+    Name: 殭屍
+    Level: 14
+    Hp: 220
+    BaseExp: 310
+    JobExp: 150
+    Attack: 28
+    Attack2: 36
+    Defense: 12
+    MagicDefense: 8
+    Str: 26
+    Agi: 8
+    Vit: 18
+    Int: 2
+    Dex: 16
+    Luk: 5
+    Size: Medium
+    Race: Undead
+    Element: Undead
+    ElementLevel: 1
+    WalkSpeed: 300
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 2612
+    Ai: 04
+    Drops:
+      - Item: Decayed_Nail
+        Rate: 3000
+      - Item: Sticky_Mucus
+        Rate: 1000
+  # ---- boss 範例（段B 偵破隱匿）：Class Boss + Modes
+  # Detector，索敵/攻擊無視隱匿（map_d boss_detect_pct
+  # /detector_detect_pct LPC 設定）。數值為手寫範例形狀，
+  # 非真表逐欄複製；掉落引用既有 sample 物品。
+  - Id: 1086
+    AegisName: GOLDEN_THIEF_BUG
+    Name: 黃金蟲
+    Level: 65
+    Hp: 120000
+    BaseExp: 50000
+    JobExp: 30000
+    Attack: 800
+    Attack2: 1000
+    Defense: 80
+    MagicDefense: 50
+    Str: 80
+    Agi: 60
+    Vit: 60
+    Int: 40
+    Dex: 90
+    Luk: 50
+    Size: Large
+    Race: Insect
+    Element: Fire
+    ElementLevel: 2
+    WalkSpeed: 200
+    AttackRange: 1
+    ChaseRange: 12
+    AttackDelay: 1500
+    Ai: 04
+    Class: Boss
+    Modes:
+      Aggressive: true
+      Detector: true
+      KnockbackImmune: true
+    Drops:
+      - Item: Jellopy
+        Rate: 10000

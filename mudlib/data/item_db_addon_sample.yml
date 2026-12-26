@@ -1,0 +1,20 @@
+# 覆寫分層範例（addon 層，預設不啟用）：addon 最後載，
+# 同 id 覆寫主檔（501 改價）、新 id 新增（990001 自訂物品）。
+# 使用者自訂資料放 addon，不動上游主檔，升級不衝突。
+# 啟用方式見 mudlib/conf/README.md。
+Header:
+  Type: ITEM_DB
+  Version: 3
+Body:
+  - Id: 501
+    AegisName: Red_Potion
+    Name: 紅色藥水
+    Type: Healing
+    Buy: 25
+    Weight: 70
+  - Id: 990001
+    AegisName: Custom_Token
+    Name: 自訂代幣
+    Type: Etc
+    Buy: 100
+    Weight: 10

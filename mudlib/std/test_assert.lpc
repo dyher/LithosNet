@@ -1,0 +1,11 @@
+// 測試檔基底類別：include/tests.h macro 用的 assertion helper。
+
+void assert(int cond, string msg) {
+    "/adm/obj/test_harness"->clear_last_error();
+    if (!cond) "/adm/obj/test_harness"->record_failure(msg);
+}
+
+void assert_eq(mixed expected, mixed actual, string expr) {
+    "/adm/obj/test_harness"->clear_last_error();
+    if (!(expected == actual) && save_variable(expected) != save_variable(actual)) "/adm/obj/test_harness"->record_failure(expr + ": expected " + sprintf("%O", expected) + ", got " + sprintf("%O", actual));
+}

@@ -1,0 +1,18 @@
+// 跨檔自訂函式 fixture B：呼叫者 NPC。測試刻意先載入本檔、
+// 後載入定義檔 A，證明 compile_all 註冊後解析與載入順序無關；
+// OnInit 也直接呼叫跨檔函式。
+prontera,50,50,4	script	函式呼叫者	105,{
+	.count = 100;
+	.@n = F_TestGreet("甲");
+	mes "呼叫者 .count=" + .count + " 函式計數=" + .@n;
+	.@d = f_testdouble(21);
+	.@t = callfunc("F_TestTriple", 14);
+	mes "double=" + .@d + " triple=" + .@t;
+	if (is_function("F_TestGreet") && !is_function("F_TestNoSuch"))
+		mes "is_function ok";
+	close;
+	end;
+OnInit:
+	.init_result = F_TestDouble(50);
+	end;
+}

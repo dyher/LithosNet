@@ -1,0 +1,48 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+void do_tests() {
+    // int/float 語意
+    ASSERT_EQ(1, 1);
+    ASSERT_EQ(1.5, 1.5);
+    ASSERT_EQ(0, 1 == 1.0);  // FluffOS == 對數字型別嚴格
+    ASSERT_EQ(-3, -3);
+    ASSERT_EQ(7, 3 + 4);
+    ASSERT_EQ(7.5, 3 + 4.5);
+    ASSERT_EQ(0.5, 1 / 2.0);
+
+    // truthiness：0 與 0.0 為 false、其餘皆 true
+    ASSERT_EQ(1, !0);
+    ASSERT_EQ(0, !1);
+    ASSERT_EQ(1, !0.0);   // FluffOS：0.0 在條件與 "!" 中為 falsy
+    ASSERT_EQ(0, !"");
+    ASSERT_EQ(0, !({}));
+    ASSERT_EQ(1, !(!5));
+
+    // aggregate == 在 FluffOS 為 identity（空 aggregate 共用）
+    mapping a = ([ "x" : 1 ]);
+    mapping b = ([ "x" : 1 ]);
+    ASSERT_EQ(0, a == b);
+    ASSERT_EQ(1, ([]) == ([]));
+    ASSERT_EQ(1, ({}) == ({}));
+    b["y"] = 2;
+    ASSERT_EQ(0, a == b);
+    mapping c = copy(b);
+    ASSERT_EQ(2, sizeof(c));
+
+    // array
+    int *x = ({ 1, 2, 3 });
+    int *y = x;
+    y[0] = 9;
+    ASSERT_EQ(9, x[0]);
+    int *z = copy(x);
+    z[0] = 1;
+    ASSERT_EQ(9, x[0]);
+
+    // 字串為帶 byte 語意的 value type
+    string s = "abc" + "def";
+    ASSERT_EQ("abcdef", s);
+    ASSERT_EQ(102, s[5]);
+    ASSERT_EQ("cd", s[2..3]);
+    ASSERT_EQ("ef", s[<2..<1]);
+}

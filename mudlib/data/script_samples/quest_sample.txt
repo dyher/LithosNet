@@ -1,0 +1,62 @@
+// Hand-written rAthena-shape npc scripts for parse-rate measurement
+// (tools/npc_script_parse.py). Not copied from rAthena: the reference
+// checkout has no npc/ tree, so these follow the well-known syntax.
+// Point the tool at a real npc/ tree to measure that instead.
+
+prontera,60,60,4	script	Quest Giver	100,{
+	mes "[Quest Giver]";
+	if (QuestStep == 0) {
+		mes "Bring me 5 Jellopy and I will reward you.";
+		next;
+		if (select("Accept:Decline") == 2) {
+			mes "Come back later.";
+			close;
+			end;
+		}
+		set QuestStep, 1;
+		mes "Good luck!";
+		close;
+		end;
+	} else if (QuestStep == 1) {
+		.@have = countitem(909);
+		if (.@have < 5) {
+			mes "You have " + .@have + "/5 Jellopy.";
+			close;
+			end;
+		}
+		delitem 909, 5;
+		getitem 501, 3;
+		set Zeny, Zeny + 500;
+		set QuestStep, 2;
+		mes "Well done! Here are 3 Red Potions and 500 zeny.";
+		close;
+		end;
+	}
+	mes "Thanks for your help earlier.";
+	close;
+	end;
+}
+
+prontera,62,60,4	script	Job Changer	101,{
+	mes "[Job Changer]";
+	if (Class != Job_Novice) {
+		mes "You already have a job.";
+		close;
+		end;
+	}
+	mes "Choose your path.";
+	next;
+	switch (select("Swordsman:Mage:Archer:Cancel")) {
+		case 1: .@job = Job_Swordsman; break;
+		case 2: .@job = Job_Mage; break;
+		case 3: .@job = Job_Archer; break;
+		default:
+			mes "Take your time.";
+			close;
+			end;
+	}
+	jobchange .@job;
+	mes "Congratulations on your new job!";
+	close;
+	end;
+}

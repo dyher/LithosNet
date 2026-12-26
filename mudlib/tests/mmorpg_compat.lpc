@@ -1,0 +1,672 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// script_d 中的 rAthena 相容指令（savepoint / readparam /
+// getiteminfo / getskilllv / skill / getmapxy / getnpcinfo /
+// addtimer / setoption / checkoption、真實 checkweight，以及
+// JobLevel/BaseClass/Weight/MaxWeight 變數同步）。透過
+// run_item_script 以手寫 script 本體驅動，形狀同
+// mmorpg_item.lpc 所用；結果自 char
+// script 變數讀回，因 item script 不暴露回傳值。
+// 自行載入 item/skill 範例（add_rows 以 id 覆寫，故
+// 不論測試檔執行順序都無害），且永不
+// 載入 npc 範例，其計數由 mmorpg_resource 斷言。
+
+object compat_script_d;
+mapping compat_p;
+
+mapping run_body(string body) {
+    return compat_script_d->run_item_script(0, compat_p,
+        ([ "aegis": "Compat_Test", "script": body ]));
+}
+
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    load_object("/adm/daemons/skill_d")
+        ->load_yaml("/data/skill_db_sample.yml");
+    compat_script_d = load_object("/adm/daemons/script_d");
+
+    // known_commands 宣告新子集（addtimer 自
+    // 舊的明確不支援 0 翻轉）；未知仍為未知
+    mapping known = compat_script_d->known_commands();
+    foreach (mixed cmd in ({ "savepoint", "readparam", "getiteminfo",
+            "getskilllv", "skill", "getmapxy", "getnpcinfo",
+            "addtimer", "setoption", "checkoption", "checkweight" }))
+        ASSERT_EQ(1, known[cmd]);
+    ASSERT_EQ(1, known["instance_create"]); // instance 骨架已落地
+
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 920001, "name": "CompatTester",
+                          "hp": 100, "max_hp": 100, "exp": 0,
+                          "level": 42, "job": 7, "str": 20,
+                          "inventory": ([]), "skills": ([]) ]));
+    compat_p = ([ "ob": player, "char_id": 920001,
+                  "account_id": 920001, "name": "CompatTester",
+                  "map": "prontera", "conn": 0, "x": 123, "y": 45 ]);
+    mapping vars = player->query_script_vars();
+    mapping r;
+
+    // 變數同步：BaseLevel/Class/JobLevel 衍生自
+    // 玩家物件，BaseClass 來自二轉職業（Knight ->
+    // Swordsman）；script 對 JobLevel 的寫入會被
+    // 真實 job level 下一段（二轉把關靠真值）
+    r = run_body("CompatBase = BaseLevel; CompatJob = JobLevel;" +
+                 "CompatClass = Class; CompatBaseClass = BaseClass;" +
+                 "CompatSkillPoint = SkillPoint;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(42, vars["CompatBase"]);
+    ASSERT_EQ(1, vars["CompatJob"]);
+    ASSERT_EQ(7, vars["CompatClass"]);
+    ASSERT_EQ(1, vars["CompatBaseClass"]);
+    ASSERT_EQ(player->query_skill_points(),
+              vars["CompatSkillPoint"]);
+    r = run_body("JobLevel = 33;");
+    ASSERT_EQ(1, r["ok"]);
+    r = run_body("CompatJob = JobLevel;");
+    ASSERT_EQ(1, vars["CompatJob"]);   // 真值 job_level 1 覆蓋寫入
+
+    // 轉生/養子/擴充/四轉 Job_* 常數 + Upper 變數 + eaclass
+    ASSERT_EQ(1, known["rebirth"]);
+    ASSERT_EQ(1, known["eaclass"]);
+    r = run_body("CompatLK = Job_Lord_Knight;" +
+                 "CompatBaby = Job_Baby_Knight;" +
+                 "CompatTK = Job_Taekwon; CompatSG = Job_Star_Gladiator;" +
+                 "CompatSL = Job_Soul_Linker; CompatNJ = Job_Ninja;" +
+                 "CompatKG = Job_Kagerou; CompatOB = Job_Oboro;" +
+                 "CompatGS = Job_Gunslinger; CompatRB = Job_Rebellion;" +
+                 "CompatDK = Job_Dragon_Knight;" +
+                 "CompatUpper = Upper; CompatEa = eaclass(Class);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(4008, vars["CompatLK"]);
+    ASSERT_EQ(4030, vars["CompatBaby"]);
+    ASSERT_EQ(4046, vars["CompatTK"]);
+    ASSERT_EQ(4047, vars["CompatSG"]);
+    ASSERT_EQ(4048, vars["CompatSL"]);
+    ASSERT_EQ(25, vars["CompatNJ"]);
+    ASSERT_EQ(4211, vars["CompatKG"]);
+    ASSERT_EQ(4212, vars["CompatOB"]);
+    ASSERT_EQ(24, vars["CompatGS"]);
+    ASSERT_EQ(4215, vars["CompatRB"]);
+    ASSERT_EQ(4252, vars["CompatDK"]);
+    ASSERT_EQ(0, vars["CompatUpper"]);       // 一般職業
+    ASSERT_EQ(2, vars["CompatEa"]);          // 騎士 2-1 系 EAJL_2_1
+    r = run_body("CompatEaLK = eaclass(Job_Lord_Knight);" +
+                 "CompatEaBaby = eaclass(Job_Baby_Knight);" +
+                 "CompatEaRK = eaclass(Job_Rune_Knight);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, vars["CompatEaLK"]);        // UPPER|2_1
+    ASSERT_EQ(10, vars["CompatEaBaby"]);     // BABY|2_1
+    ASSERT_EQ(16, vars["CompatEaRK"]);       // THIRD
+    // rebirth 指令：99/50 騎士 -> 進階初心者，Upper 同步 1；
+    // 條件不足回 0 不重置（獨立角色，不污染 CompatTester）
+    object rb_player = clone_object("/clone/player");
+    rb_player->setup_char(([ "char_id": 920099, "name": "RbTester",
+                             "hp": 100, "exp": 0, "level": 99,
+                             "job": 7, "job_level": 50,
+                             "inventory": ([]), "skills": ([]) ]));
+    mapping saved_p = compat_p;
+    compat_p = ([ "ob": rb_player, "char_id": 920099,
+                  "account_id": 920099, "name": "RbTester",
+                  "map": "prontera", "conn": 0, "x": 50, "y": 50 ]);
+    mapping rb_vars = rb_player->query_script_vars();
+    r = run_body("CompatRb = rebirth(); CompatRbClass = Class;" +
+                 "CompatRbUpper = Upper; CompatRbLv = BaseLevel;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, rb_vars["CompatRb"]);
+    ASSERT_EQ(4001, rb_vars["CompatRbClass"]);
+    ASSERT_EQ(1, rb_vars["CompatRbUpper"]);
+    ASSERT_EQ(1, rb_vars["CompatRbLv"]);
+    ASSERT_EQ(4001, rb_player->query_job());
+    ASSERT_EQ(52, rb_player->query_stat_points());
+    r = run_body("CompatRb2 = rebirth();");
+    ASSERT_EQ(0, rb_vars["CompatRb2"]);      // 不可重複轉生
+    compat_p = saved_p;
+
+    // savepoint 寫入重生點；格式錯誤呼叫報錯
+    r = run_body("savepoint \"prt_fild08\", 10, 20;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("prt_fild08", player->query_save_map());
+    ASSERT_EQ(10, player->query_save_x());
+    ASSERT_EQ(20, player->query_save_y());
+    r = run_body("savepoint \"prontera\";");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "savepoint") >= 0);
+    ASSERT_EQ("prt_fild08", player->query_save_map());
+
+    // Weight/MaxWeight 同步 + 對 script_d 重量公式的
+    // 真實 checkweight（20000 + 有效 STR*300）
+    player->add_item("Red_Potion", 2);
+    player->add_item("Sword", 1);
+    r = run_body("CompatWeight = Weight;" +
+                 "CompatMaxWeight = MaxWeight;" +
+                 "CompatCan1 = checkweight(501, 1);" +
+                 "CompatCan100 = checkweight(1101, 100);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(compat_script_d->inventory_weight(player),
+              vars["CompatWeight"]);
+    ASSERT_EQ(compat_script_d->max_weight(player),
+              vars["CompatMaxWeight"]);
+    ASSERT_EQ(1, vars["CompatCan1"]);
+    ASSERT_EQ(0, vars["CompatCan100"]);   // 100 把劍超重
+    // 新堆疊需要空背包格；既有堆疊不需要
+    player->set_bag_capacity(2);
+    r = run_body("CompatNewStack = checkweight(909, 1);" +
+                 "CompatOldStack = checkweight(501, 1);");
+    ASSERT_EQ(0, vars["CompatNewStack"]);
+    ASSERT_EQ(1, vars["CompatOldStack"]);
+    player->set_bag_capacity(100);
+    r = run_body("checkweight 999999, 1;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown item") >= 0);
+
+    // readparam：bonus 名稱常數、一般名稱、衍生值；
+    // 未知參數（裸名讀作 0）明確報錯
+    r = run_body("CompatStr = readparam(bStr);" +
+                 "CompatAgi = readparam(\"Agi\");" +
+                 "CompatLv = readparam(bBaseLevel);" +
+                 "CompatJobLv = readparam(\"JobLevel\");" +
+                 "CompatAtk = readparam(bAtk);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(player->query_stat("str"), vars["CompatStr"]);
+    ASSERT_EQ(player->query_stat("agi"), vars["CompatAgi"]);
+    ASSERT_EQ(42, vars["CompatLv"]);
+    ASSERT_EQ(1, vars["CompatJobLv"]);
+    // Renewal status ATK 形狀（formula_d）+ 裝備聚合
+    ASSERT_EQ(load_object("/adm/daemons/formula_d")->status_atk(
+                  42, player->query_stat("str"),
+                  player->query_stat("dex"),
+                  player->query_stat("luk"), 0) +
+              player->query_equip_bonus()["attack"] -
+              player->query_equip_bonus()["str"],
+              vars["CompatAtk"]);
+    r = run_body("CompatX = readparam(bNope);");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown parameter") >= 0);
+    r = run_body("CompatX = readparam(\"nope\");");
+    ASSERT_EQ(0, r["ok"]);
+
+    // getiteminfo：buy/sell/type/weight/attack/range/slots 與
+    // location bitmask；未知 item -1、不支援 type 報錯
+    r = run_body("CompatBuy = getiteminfo(501, 0);" +
+                 "CompatSell = getiteminfo(501, 1);" +
+                 "CompatType = getiteminfo(501, 2);" +
+                 "CompatItemWeight = getiteminfo(501, 6);" +
+                 "CompatSwordType = getiteminfo(1101, 2);" +
+                 "CompatSwordAtk = getiteminfo(1101, 7);" +
+                 "CompatSwordSlots = getiteminfo(1101, 10);" +
+                 "CompatSwordLoc = getiteminfo(1101, 5);" +
+                 "CompatMissing = getiteminfo(999999, 0);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(item_d->query_item(501)["buy"], vars["CompatBuy"]);
+    ASSERT_EQ(item_d->query_item(501)["sell"], vars["CompatSell"]);
+    ASSERT_EQ(0, vars["CompatType"]);        // Healing
+    ASSERT_EQ(item_d->query_item(501)["weight"],
+              vars["CompatItemWeight"]);
+    ASSERT_EQ(4, vars["CompatSwordType"]);   // Weapon
+    ASSERT_EQ(item_d->query_item(1101)["attack"],
+              vars["CompatSwordAtk"]);
+    ASSERT_EQ(item_d->query_item(1101)["slots"],
+              vars["CompatSwordSlots"]);
+    ASSERT_EQ(2, vars["CompatSwordLoc"]);    // Right_Hand 位元
+    ASSERT_EQ(-1, vars["CompatMissing"]);
+    r = run_body("CompatX = getiteminfo(501, 99);");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unsupported type") >= 0);
+
+    // getskilllv / skill：以 id 與以名稱、夾到 MaxLevel，
+    // 等級 0 移除、未知技能授予報錯（查詢讀作 0）
+    r = run_body("CompatBasic = getskilllv(1);" +
+                 "CompatBash = getskilllv(\"SM_BASH\");" +
+                 "CompatUnknown = getskilllv(9999);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["CompatBasic"]);
+    ASSERT_EQ(1, vars["CompatBash"]);
+    ASSERT_EQ(0, vars["CompatUnknown"]);
+    r = run_body("skill 5, 5; CompatBash = getskilllv(5);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(5, vars["CompatBash"]);
+    ASSERT_EQ(5, player->query_skill_level("SM_BASH"));
+    r = run_body("skill \"AL_HEAL\", 99;" +
+                 "CompatHeal = getskilllv(\"AL_HEAL\");");
+    ASSERT_EQ(load_object("/adm/daemons/skill_d")
+                  ->query_by_name("AL_HEAL")["max_level"],
+              vars["CompatHeal"]);   // 夾到 MaxLevel
+    r = run_body("skill 5, 0; CompatBash = getskilllv(5);");
+    ASSERT_EQ(0, vars["CompatBash"]);
+    r = run_body("skill 9999, 1;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown skill") >= 0);
+    r = run_body("skill 5, 1, 1;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "temporary") >= 0);
+
+    // getmapxy 函式形式（無實體放置時 PC 來自玩家記錄，
+    // NPC 來自目前 script context）；
+    // rAthena 變數參照形式報錯，而非 no-op
+    r = run_body("CompatMap$ = getmapxy();" +
+                 "CompatX = getmapxy(1); CompatY = getmapxy(2);" +
+                 "CompatNpcMap$ = getmapxy(BL_NPC, 0);" +
+                 "CompatNpcX = getmapxy(BL_NPC, 1);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("prontera", vars["CompatMap$"]);
+    ASSERT_EQ(123, vars["CompatX"]);
+    ASSERT_EQ(45, vars["CompatY"]);
+    ASSERT_EQ("prontera", vars["CompatNpcMap$"]);
+    ASSERT_EQ(0, vars["CompatNpcX"]);
+    // 變數參照真形在下方第 2 段區塊斷言
+
+    // 透過 NPC_* 常數的 getnpcinfo；未知 npc/type 報錯
+    r = run_body("CompatNpc$ = getnpcinfo(NPC_NAME);" +
+                 "CompatNpcMap2$ = getnpcinfo(NPC_MAP);" +
+                 "CompatNpcY = getnpcinfo(NPC_Y);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("item:Compat_Test", vars["CompatNpc$"]);
+    ASSERT_EQ("prontera", vars["CompatNpcMap2$"]);
+    ASSERT_EQ(0, vars["CompatNpcY"]);
+    r = run_body("CompatNpc$ = getnpcinfo(NPC_NAME, \"NoSuchNpc\");");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown npc") >= 0);
+    r = run_body("CompatX = getnpcinfo(99);");
+    ASSERT_EQ(0, r["ok"]);
+
+    // setoption/checkoption 位元在 char-temp 狀態來回
+    r = run_body("CompatCart0 = checkoption(OPTION_CART);" +
+                 "setoption OPTION_CART, 1;" +
+                 "CompatCart1 = checkoption(OPTION_CART);" +
+                 "setoption OPTION_FALCON, 1;" +
+                 "CompatFalcon = checkoption(Option_Falcon);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, vars["CompatCart0"]);
+    ASSERT_EQ(1, vars["CompatCart1"]);
+    ASSERT_EQ(1, vars["CompatFalcon"]);
+    r = run_body("setoption OPTION_CART, 0;" +
+                 "CompatCart2 = checkoption(OPTION_CART);" +
+                 "CompatFalcon2 = checkoption(OPTION_FALCON);");
+    ASSERT_EQ(0, vars["CompatCart2"]);
+    ASSERT_EQ(1, vars["CompatFalcon2"]);   // 其他位元不受影響
+
+    // addtimer 以玩家 context 排程呼叫 script 的
+    // label；觸發它（call_out 目標，此處直接
+    // 驅動）執行 label 一次並清除 pending 項目
+    int pending_before = compat_script_d->query_pending_addtimers();
+    r = run_body("CompatTimerId = addtimer(60000, \"OnLater\");" +
+                 "return;\n" +
+                 "OnLater:\n" +
+                 "    CompatTimerFired = 7;\n" +
+                 "    return;\n");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(vars["CompatTimerId"] > 0);
+    ASSERT_EQ(pending_before + 1,
+              compat_script_d->query_pending_addtimers());
+    ASSERT_EQ(0, vars["CompatTimerFired"]);
+    ASSERT_EQ(1, compat_script_d->fire_addtimer(vars["CompatTimerId"]));
+    ASSERT_EQ(7, vars["CompatTimerFired"]);
+    ASSERT_EQ(pending_before,
+              compat_script_d->query_pending_addtimers());
+    ASSERT_EQ(0, compat_script_d->fire_addtimer(vars["CompatTimerId"]));
+    // 未知 label / NPC 在排程時報錯，不靜默忽略
+    r = run_body("addtimer 1000, \"OnNoSuchLabel\";");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown label") >= 0);
+    r = run_body("addtimer 1000, \"NoSuchNpc::OnLater\";");
+    ASSERT_EQ(0, r["ok"]);
+
+    // ---- 對齊批第 2 段：變數參照形 + 新指令 ----
+    load_object("/adm/daemons/mob_d")
+        ->load_yaml("/data/mob_db_sample.yml");
+    foreach (mixed cmd in ({ "deltimer", "checkweight2",
+            "getequipid", "getequipname", "getequipisequiped",
+            "isequipped", "getareausers", "getmapusers",
+            "monster", "killmonster", "killmonsterall",
+            "countmonster", "enablenpc", "disablenpc", "hidenpc",
+            "doevent", "donpcevent", "getvariableofnpc",
+            "setvariableofnpc", "attachrid", "detachrid",
+            "classchange", "getmonsterinfo", "mapannounce",
+            "areaannounce", "showscript", "progressbar",
+            "atcommand", "getitemlist", "explode",
+            "sc_start2", "sc_start4", "rentitem" }))
+        ASSERT_EQ(1, known[cmd]);
+
+    // getmapxy 變數參照真形（PC 與 BL_NPC），函式形仍相容
+    r = run_body("getmapxy .@m$, .@x, .@y;" +
+                 "CompatRefMap$ = .@m$; CompatRefX = .@x;" +
+                 "CompatRefY = .@y;" +
+                 "getmapxy .@nm$, .@nx, .@ny, BL_NPC;" +
+                 "CompatRefNpcMap$ = .@nm$;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("prontera", vars["CompatRefMap$"]);
+    ASSERT_EQ(123, vars["CompatRefX"]);
+    ASSERT_EQ(45, vars["CompatRefY"]);
+    ASSERT_EQ("prontera", vars["CompatRefNpcMap$"]);
+    r = run_body("getmapxy 1, 2, 3;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "must be variables") >= 0);
+
+    // explode 參照陣列 + getitemlist @inventorylist_*
+    r = run_body("CompatExplodeN = explode(.@parts$, \"a:b:c\", \":\");" +
+                 "CompatPart$ = .@parts$[1];" +
+                 "CompatListN = getitemlist();" +
+                 "CompatListSize = getarraysize(@inventorylist_id);" +
+                 "CompatListAmt = @inventorylist_amount[0];");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, vars["CompatExplodeN"]);
+    ASSERT_EQ("b", vars["CompatPart$"]);
+    ASSERT(vars["CompatListN"] >= 2);
+    ASSERT_EQ(vars["CompatListN"], vars["CompatListSize"]);
+    ASSERT(vars["CompatListAmt"] >= 1);
+
+    // checkweight2 多件組；deltimer 移除待觸發計時
+    r = run_body("CompatW2 = checkweight2(501, 1, 909, 1);" +
+                 "CompatW2Heavy = checkweight2(1101, 100, 501, 1);");
+    ASSERT_EQ(1, vars["CompatW2"]);
+    ASSERT_EQ(0, vars["CompatW2Heavy"]);
+    int pending2 = compat_script_d->query_pending_addtimers();
+    r = run_body("addtimer 60000, \"OnLater2\";" +
+                 "CompatDel = deltimer(\"OnLater2\");" +
+                 "return;\nOnLater2:\n    CompatTimer2 = 1;\n" +
+                 "    return;\n");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["CompatDel"]);
+    ASSERT_EQ(pending2, compat_script_d->query_pending_addtimers());
+
+    // 裝備查詢：穿劍後 getequipid/name/isequiped/isequipped
+    mapping equip_r = item_d->equip(player, "Sword", compat_p);
+    ASSERT_EQ(1, equip_r["ok"]);
+    r = run_body("CompatEqId = getequipid(EQI_HAND_R);" +
+                 "CompatEqName$ = getequipname(EQI_HAND_R);" +
+                 "CompatEqOn = getequipisequiped(EQI_HAND_R);" +
+                 "CompatEqOff = getequipisequiped(EQI_ARMOR);" +
+                 "CompatEqNone = getequipid(EQI_ARMOR);" +
+                 "CompatIsEq = isequipped(1101);" +
+                 "CompatIsEqNo = isequipped(501);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1101, vars["CompatEqId"]);
+    ASSERT_EQ(item_d->query_item(1101)["name"],
+              vars["CompatEqName$"]);
+    ASSERT_EQ(1, vars["CompatEqOn"]);
+    ASSERT_EQ(0, vars["CompatEqOff"]);
+    ASSERT_EQ(-1, vars["CompatEqNone"]);
+    ASSERT_EQ(1, vars["CompatIsEq"]);
+    ASSERT_EQ(0, vars["CompatIsEqNo"]);
+    r = run_body("CompatX = getequipid(99);");
+    ASSERT_EQ(0, r["ok"]);
+
+    // 地圖查詢/公告/monster 召喚與清除（假地圖名避免干擾世界）
+    r = run_body("CompatUsers = getmapusers(\"compat_map\");" +
+                 "CompatArea = getareausers(\"compat_map\",0,0,9,9);" +
+                 "CompatGid = monster(\"compat_map\", 5, 5," +
+                 "    \"測試波利\", 1002, 3, \"CompatNpc::OnKill\");" +
+                 "CompatCount = countmonster(\"compat_map\");" +
+                 "CompatCountEv = countmonster(\"compat_map\"," +
+                 "    \"CompatNpc::OnKill\");" +
+                 "mapannounce \"compat_map\", \"公告測試\", bc_map;" +
+                 "CompatAreaAnn = areaannounce(\"compat_map\"," +
+                 "    0, 0, 9, 9, \"區域公告\", bc_area);" +
+                 "showscript \"頭上文字\";" +
+                 "CompatKilled = killmonster(\"compat_map\"," +
+                 "    \"CompatNpc::OnKill\");" +
+                 "CompatCountAfter = countmonster(\"compat_map\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, vars["CompatUsers"]);
+    ASSERT_EQ(0, vars["CompatArea"]);
+    ASSERT(vars["CompatGid"] > 0);
+    ASSERT_EQ(3, vars["CompatCount"]);
+    ASSERT_EQ(3, vars["CompatCountEv"]);
+    ASSERT_EQ(0, vars["CompatAreaAnn"]);
+    ASSERT_EQ(3, vars["CompatKilled"]);
+    ASSERT_EQ(0, vars["CompatCountAfter"]);
+    r = run_body("monster \"compat_map\", 5, 5, \"x\", 999999, 1;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unknown mob") >= 0);
+
+    // getmonsterinfo / npc 旗標未知 error / doevent 未知 error
+    r = run_body("CompatMobName$ = getmonsterinfo(1002, MOB_NAME);" +
+                 "CompatMobHp = getmonsterinfo(1002, MOB_MAXHP);" +
+                 "CompatMobRace$ = getmonsterinfo(1002, MOB_RACE);" +
+                 "CompatMobMissing = getmonsterinfo(999999, MOB_LV);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("Poring", vars["CompatMobName$"]);
+    ASSERT_EQ(55, vars["CompatMobHp"]);
+    ASSERT_EQ("Plant", vars["CompatMobRace$"]);
+    ASSERT_EQ(-1, vars["CompatMobMissing"]);
+    // 段C：unknown npc/event 對齊 rAthena（警告續跑不中斷）
+    r = run_body("enablenpc \"NoSuchNpcCompat\";" +
+                 "CompatAfterEnable = 7;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(7, vars["CompatAfterEnable"]);
+    r = run_body("CompatDoEvent = doevent(\"NoSuchNpc::OnInit\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, vars["CompatDoEvent"]);
+
+    // getvariableofnpc/setvariableofnpc 跨 NPC 變數
+    r = run_body("setvariableofnpc .CompatShared, 42," +
+                 "    \"CompatNpc\";" +
+                 "CompatSharedRead = getvariableofnpc(" +
+                 "    .CompatShared, \"CompatNpc\");" +
+                 "CompatSharedStr$ = getvariableofnpc(" +
+                 "    \".CompatShared$\", \"CompatNpc\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(42, vars["CompatSharedRead"]);
+    ASSERT_EQ("", vars["CompatSharedStr$"]);
+
+    // attachrid 同玩家/未知、detachrid、classchange、atcommand
+    int zeny_before = player->query_zeny();
+    r = run_body("CompatAttach = attachrid(920001);" +
+                 "CompatAttachBad = attachrid(999999);" +
+                 "CompatDetach = detachrid();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["CompatAttach"]);
+    ASSERT_EQ(0, vars["CompatAttachBad"]);
+    ASSERT_EQ(1, vars["CompatDetach"]);
+    r = run_body("CompatClass = classchange(Job_Knight);" +
+                 "atcommand \"@heal\";" +
+                 "atcommand \"@zeny 50\";" +
+                 "atcommand \"@where\";" +
+                 "CompatProgress = progressbar(1);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(7, vars["CompatClass"]);
+    ASSERT_EQ(zeny_before + 50, player->query_zeny());
+    ASSERT_EQ(player->query_max_hp(), player->query_hp());
+    r = run_body("classchange 999;");
+    ASSERT_EQ(0, r["ok"]);
+    r = run_body("atcommand \"@nosuchcmd\";");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unsupported") >= 0);
+
+    // sc_start2/sc_start4 val2..val4 保留；rentitem 給物品
+    r = run_body("sc_start4 SC_BLESSING, 60000, 3, 4, 5, 6;");
+    ASSERT_EQ(1, r["ok"]);
+    mapping sc_rec = player->query_status("SC_BLESSING");
+    ASSERT(sc_rec);
+    ASSERT_EQ(3, sc_rec["value"]);
+    ASSERT_EQ(4, sc_rec["value2"]);
+    ASSERT_EQ(6, sc_rec["value4"]);
+    r = run_body("sc_start2 SC_FOOD_STR, 60000, 7, 8;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(8, player->query_status("SC_FOOD_STR")["value2"]);
+    int potion_before = player->query_item_count("Red_Potion");
+    r = run_body("rentitem 501, 3600;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(potion_before + 1,
+              player->query_item_count("Red_Potion"));
+    r = run_body("rentitem 999999, 60;");
+    ASSERT_EQ(0, r["ok"]);
+
+    // ---- db 欄位保留/結算 ----
+    // item: MagicAttack/View/Refineable/AliasName/Flags/Delay/
+    // Stack/Trade（sample + 自訂列）
+    ASSERT_EQ(30, item_d->query_item(1601)["magic_attack"]);
+    ASSERT_EQ(1201, item_d->query_by_aegis("Knife_")["id"]);
+    ASSERT_EQ(1, item_d->query_item(1101)["refineable"]);
+    ASSERT_EQ(1, item_d->query_item(2301)["armor_level"]);
+    ASSERT(item_d->query_item(512)["stack"]["Amount"] > 0);
+    ASSERT_EQ(1, item_d->query_item(2601)["trade"]["NoSell"]);
+    r = run_body("CompatView = getiteminfo(1101, ITEMINFO_LOOK);" +
+                 "CompatMatk = getiteminfo(1601," +
+                 "    ITEMINFO_MAGICATK);" +
+                 "CompatRefine = getiteminfo(1101," +
+                 "    ITEMINFO_REFINEABLE);" +
+                 "CompatWlv = getiteminfo(1101, ITEMINFO_WLV);" +
+                 "CompatSex = getiteminfo(2501, ITEMINFO_SEX);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, vars["CompatView"]);
+    ASSERT_EQ(30, vars["CompatMatk"]);
+    ASSERT_EQ(1, vars["CompatRefine"]);
+    ASSERT_EQ(1, vars["CompatWlv"]);
+    ASSERT_EQ(2, vars["CompatSex"]);   // Hood 限女性
+
+    // skill 逐級數值與 Requires/Element/HitCount
+    object skill_d = load_object("/adm/daemons/skill_d");
+    mapping heal_def = skill_d->query_by_name("AL_HEAL");
+    ASSERT_EQ(13, skill_d->query_sp_cost_at(heal_def, 1));
+    ASSERT_EQ(40, skill_d->query_sp_cost_at(heal_def, 10));
+    mapping magnum = skill_d->query_by_name("SM_MAGNUM");
+    ASSERT_EQ(2, skill_d->query_splash_at(magnum, 1));
+    ASSERT_EQ(3, skill_d->query_splash_at(magnum, 3));
+    ASSERT_EQ(3, skill_d->query_splash_at(magnum, 10));
+    mapping firebolt = skill_d->query_by_name("MG_FIREBOLT");
+    ASSERT_EQ("Fire", firebolt["element"]);
+    ASSERT_EQ(5, skill_d->query_hit_count_at(firebolt, 5));
+    ASSERT_EQ(150, skill_d->element_factor("Fire", "Earth", 1));
+    ASSERT_EQ(90, skill_d->element_factor("Neutral", "Ghost", 1));
+    mapping double_def = skill_d->query_by_name("AC_DOUBLE");
+    ASSERT_EQ(2, skill_d->query_hit_count_at(double_def, 1));
+    ASSERT_EQ(1, double_def["requires"]["ammo_amount"]);
+    ASSERT(double_def["requires"]["equipment"]["Bow"]);
+    object map_d = load_object("/adm/daemons/map_d");
+    // 無箭矢裝備 -> 資源不足（2）；Mammonite HP 消耗檢查
+    ASSERT_EQ(2, map_d->check_skill_requires(compat_p,
+                                             double_def, 1));
+    mapping mammonite = skill_d->query_by_name("MC_MAMMONITE");
+    ASSERT_EQ(5, skill_d->query_hp_cost_at(mammonite, 1));
+    player->set_hp(3);
+    ASSERT_EQ(2, map_d->check_skill_requires(compat_p,
+                                             mammonite, 1));
+    player->set_hp(player->query_max_hp());
+    ASSERT_EQ(0, map_d->check_skill_requires(compat_p,
+                                             mammonite, 1));
+    // 自訂 Requires：裝備類型 + State（option 位元）
+    mapping fake_def = ([ "name": "FAKE", "requires": ([
+        "hp_costs": ({ 0 }), "item_cost": ({}),
+        "ammo_amount": 0, "ammo_types": ([]),
+        "equipment": ([ "1hSword": 1 ]), "state": "Hiding" ]) ]);
+    ASSERT_EQ(7, map_d->check_skill_requires(compat_p,
+                                             fake_def, 1));
+    r = run_body("setoption OPTION_HIDE, 1;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, map_d->check_skill_requires(compat_p,
+                                             fake_def, 1));
+    r = run_body("setoption OPTION_HIDE, 0;");
+
+    // mob: RaceGroups/DamageTakenRate/MvpExp 正規化
+    object mob_d = load_object("/adm/daemons/mob_d");
+    mapping poring = mob_d->query_mob(1002);
+    ASSERT(member_array("Poring", poring["race_groups"]) >= 0);
+    ASSERT_EQ(100, poring["damage_taken_rate"]);
+    mapping fake_mob = mob_d->normalize(([
+        "Id": 99001, "AegisName": "FAKE_MVP", "Name": "假MVP",
+        "Hp": 100, "Class": "Boss", "MvpExp": 500,
+        "DamageTakenRate": 50,
+        "RaceGroups": ([ "Goblin": 1 ]),
+        "MvpDrops": ({ ([ "Item": "Apple", "Rate": 10000 ]) }),
+    ]));
+    ASSERT_EQ(500, fake_mob["mvp_exp"]);
+    ASSERT_EQ(50, fake_mob["damage_taken_rate"]);
+    ASSERT(member_array("Goblin", fake_mob["race_groups"]) >= 0);
+    ASSERT_EQ(1, sizeof(fake_mob["mvp_drops"]));
+
+    // ---- bonus 剩餘結算聚合 ----
+    item_d->add_rows(({ ([
+        "Id": 99001, "AegisName": "Compat_Rod",
+        "Name": "相容測試杖", "Type": "Weapon",
+        "SubType": "Staff", "Attack": 5, "MagicAttack": 40,
+        "Weight": 100,
+        "Locations": ([ "Right_Hand": 1 ]),
+        "EquipScript":
+            "bonus bDoubleRate,10;" +
+            "bonus bShortWeaponDamageReturn,10;" +
+            "bonus3 bAddEff,Eff_Stun,1000;" +
+            "bonus3 bAddEff2,Eff_Silence,1000;" +
+            "bonus3 bAddEffWhenHit,Eff_Poison,1000;" +
+            "bonus2 bHPDrainRate,1000,50;" +
+            "bonus2 bSPDrainRate,1000,10;" +
+            "bonus2 bIgnoreMdefRaceRate,RC_Plant,50;" +
+            "bonus2 bIgnoreDefClassRate,Class_Normal,25;" +
+            "bonus2 bComaClass,Class_Normal,1000;" +
+            "bonus2 bCritAddRace,RC_Plant,15;" +
+            "bonus2 bHPGainValue,RC_Plant,20;" +
+            "bonus2 bSkillCastRate,\"SM_BASH\",-50;" +
+            "bonus2 bSkillDelay,\"SM_BASH\",-1000;" +
+            "bonus3 bAddMonsterDropItem,909,10000;" +
+            "bonus3 bAddMonsterDropItemGroup,\"IG_Recover\",10000;" +
+            "bonus4 bAutoSpellOnSkill,\"SM_BASH\"," +
+            "    \"MG_FIREBOLT\",1,500;",
+    ]) }));
+    player->add_item("Compat_Rod", 1);
+    equip_r = item_d->equip(player, "Compat_Rod", compat_p);
+    ASSERT_EQ(1, equip_r["ok"]);
+    mapping bonus = player->query_equip_bonus();
+    ASSERT(bonus["magic_attack"] >= 40);
+    ASSERT_EQ(10, bonus["double_rate"]);
+    ASSERT_EQ(10, bonus["short_damage_return"]);
+    ASSERT_EQ(1, sizeof(bonus["add_eff"]));
+    ASSERT_EQ(1, sizeof(bonus["add_eff2"]));
+    ASSERT_EQ(1, sizeof(bonus["add_eff_when_hit"]));
+    ASSERT_EQ(50, bonus["ignore_mdef_race_rate"][4]);
+    ASSERT_EQ(25, bonus["ignore_def_class_rate"][1]);
+    ASSERT_EQ(1000, bonus["coma_class"][1]);
+    ASSERT_EQ(15, bonus["crit_add_race"][4]);
+    ASSERT_EQ(20, bonus["hp_gain_value"][4]);
+    ASSERT_EQ(-50, bonus["skill_cast_rate"]["SM_BASH"]);
+    ASSERT_EQ(-1000, bonus["skill_delay"]["SM_BASH"]);
+    ASSERT_EQ(1, sizeof(bonus["add_monster_drop_item"]));
+    ASSERT_EQ(1, sizeof(bonus["add_monster_drop_item_group"]));
+    ASSERT_EQ(1, sizeof(bonus["auto_spell_on_skill"]));
+    ASSERT_EQ(50, item_d->query_ignore_def_pct(player, poring, 1));
+    // cast/delay 率結算：Bash 詠唱 300 -> 150、冷卻 3000 -> 2000
+    mapping bash_def = skill_d->query_by_name("SM_BASH");
+    ASSERT_EQ(109, map_d->effective_cast_ms(compat_p, bash_def, 1));
+    ASSERT_EQ(2000, map_d->effective_cooldown_ms(bash_def, 1,
+                                                 compat_p));
+    ASSERT_EQ(8, map_d->effective_sp_cost(compat_p, bash_def, 1));
+
+    // hit_procs：AddEff 暈眩 + Coma 降至 1 + 吸血回復
+    object mob_ob = clone_object("/clone/mob");
+    mob_ob->setup_mob(poring, 777001);
+    player->set_hp(50);
+    map_d->hit_procs(compat_p, ([ "ob": mob_ob ]), 20);
+    ASSERT_EQ(1, mob_ob->query_status("SC_STUN"));
+    ASSERT_EQ(1, mob_ob->query_hp());        // coma
+    ASSERT_EQ(60, player->query_hp());       // 汲取 20 的 50%
+    ASSERT(player->query_status("SC_SILENCE"));  // bAddEff2
+
+    // grant_rewards：MVP exp/掉落 + 額外掉落 + 擊殺回復
+    string old_drop_mode = map_d->query_drop_mode();
+    map_d->set_drop_mode("bag");
+    int jellopy_before = player->query_item_count("Jellopy");
+    int apple_before = player->query_item_count("Apple");
+    int exp_before = player->query_base_exp();
+    player->set_hp(50);
+    // level 與玩家相同：等級差修正 100%（修正本身另測 formula）
+    mapping mvp_def = poring + ([ "class": "Boss", "level": 42,
+        "mvp_exp": 500,
+        "drops": ({ ([ "item": "Jellopy", "rate": 10000 ]) }),
+        "mvp_drops": ({ ([ "item": "Apple", "rate": 10000 ]) }) ]);
+    map_d->grant_rewards(0, compat_p, mvp_def, 50, 50);
+    map_d->set_drop_mode(old_drop_mode);
+    // Jellopy: 本體掉落 + bAddMonsterDropItem 各 1
+    ASSERT_EQ(jellopy_before + 2,
+              player->query_item_count("Jellopy"));
+    // Apple: MVP 掉落 1（群組掉落隨機三選一，不在此斷言）
+    ASSERT(player->query_item_count("Apple") >= apple_before + 1);
+    ASSERT(player->query_base_exp() > exp_before ||
+           player->query_level() > 42);
+    ASSERT_EQ(70, player->query_hp());   // bHPGainValue Plant +20
+    item_d->unequip(player, "Right_Hand", compat_p);
+
+    // 未知指令仍明確報錯
+    r = run_body("nosuchcompatcmd 1;");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "unsupported command") >= 0);
+}

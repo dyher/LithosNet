@@ -1,0 +1,67 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 舊商業 lib 相容層（config "compat efuns : dhzg"，
+// 僅在 config.neolith 啟用）。自寫範例，形狀仿
+// GBK 年代 lib：scene 索引、以 journal store 為底的
+// dotted-key 持久化，以及誠實的協定 stub（send_user 等
+// 函式記錄呼叫形狀、什麼都不送 -- 已佚失 driver 的
+// wire protocol 無法猜測，見 docs/dhzg對照評估.md）。
+
+class CompatPoint { int X; int Y; }
+private class CompatPoint Origin = new(class CompatPoint);
+
+void do_tests() {
+    // 全域初始化器 new(class X) 能編譯並執行
+    ASSERT_EQ(0, Origin->X);
+    // 舊式尾隨逗號 + (class X) cast 形狀
+    ASSERT_EQ(3, sizeof(({ 1, 2, 3, })));
+    mixed casted = (class CompatPoint) Origin;
+    ASSERT_EQ(0, casted->Y);
+
+    // scene 索引：對 this_object 呼叫 add_to_scene(z, x, y)
+    object me = this_object();
+    ASSERT_EQ(1, add_to_scene(7, 100, 200));
+    ASSERT_EQ(7, get_z(me));
+    ASSERT_EQ(100, get_x(me));
+    ASSERT_EQ(200, get_y(me));
+    int oid = getoid(me);
+    ASSERT_EQ(1, oid > 0);
+    ASSERT_EQ(oid, getoid(me));        // 每個物件固定不變
+    mixed *near = get_scene_object(7, 105, 195, 0);
+    ASSERT_EQ(1, sizeof(near));
+    ASSERT_EQ(0, sizeof(get_scene_object(8, 100, 200, 0)));
+    ASSERT_EQ(1, set_block(7, 101, 200, 1));
+    ASSERT_EQ(1, get_block(7, 101, 200));
+    ASSERT_EQ(1, remove_block(7, 101, 200, 1));
+    ASSERT_EQ(0, get_block(7, 101, 200));
+
+    // 以 journal store 為底的 dotted-key 持久化
+    compat_save_id(me, "compat_test_char");
+    ASSERT_EQ(42, set_save_2("pf.fall", 42));
+    ASSERT_EQ(42, get_save_2("pf.fall"));
+    ASSERT_EQ(50, add_save_2("pf.fall", 8));
+    ASSERT_EQ(50, get_save_2("pf.fall"));
+    delete_save_2("pf.fall");
+    ASSERT_EQ(0, get_save_2("pf.fall"));
+
+    // 協定 stub：記錄形狀、回傳估計值、什麼都不送
+    mapping before = compat_stub_stats();
+    int est = send_user(me, "%c%d%w%c", 0x50, 1234, 7, 1);
+    ASSERT_EQ(8, est);                 // 1 + 4 + 2 + 1
+    ASSERT_EQ(1, write_user(me, "你好 %s", "世界"));
+    ASSERT_EQ(1, notify("系統公告"));
+    mapping after = compat_stub_stats();
+    ASSERT_EQ(before["send_user"] + 1, after["send_user"]);
+    ASSERT_EQ(before["write_user"] + 1, after["write_user"]);
+    ASSERT_EQ(before["notify"] + 1, after["notify"]);
+    ASSERT_EQ(1, sizeof(compat_stub_log()) > 0);
+    // stub 必須表明自己是什麼
+    ASSERT_EQ(1, strsrch(after["protocol"], "stub") >= 0);
+
+    // 小型形狀猜測
+    ASSERT_EQ(5, range_value(99, 1, 5));
+    ASSERT_EQ(1, range_value(-3, 1, 5));
+    ASSERT_EQ(3, range_value(3, 1, 5));
+    ASSERT_EQ(0, get_char_picid(me));
+}

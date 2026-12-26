@@ -1,0 +1,9 @@
+// 繼承測試夾具：帶資料與可覆寫函式的基底類別。
+
+string base_name = "base";
+int base_counter = 0;
+
+string get_name() { return base_name; }
+string describe() { return "base describe"; }
+int bump() { return ++base_counter; }
+int inherited_only() { return 42; }

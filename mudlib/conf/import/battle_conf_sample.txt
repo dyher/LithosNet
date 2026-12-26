@@ -1,0 +1,9 @@
+// 運維差分範例（auriga conf/import 形狀）：把本檔複製改名為
+// battle_conf.txt（同目錄）才會生效；預設只有範例檔，
+// server 完全用 adm/battle_config.lpc 的預設值。
+// 形狀：key: value，一行一項，// 註解；只寫要改的旋鈕，
+// 沒寫的維持預設。倍率 100 = 1 倍（200 = 2 倍）。
+// 全部旋鈕一覽：python3 tools/dump_defaults.py
+base_exp_rate: 200
+job_exp_rate: 200
+drop_rate: 150

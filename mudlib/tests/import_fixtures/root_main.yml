@@ -1,0 +1,7 @@
+# Root-relative import paths (rAthena style: db/re/... from tree root).
+Body:
+  - Id: 10
+    Name: root_own
+Footer:
+  Imports:
+  - Path: tests/import_fixtures/b.yml

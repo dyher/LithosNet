@@ -1,0 +1,17 @@
+# NeolithSharp MMORPG skeleton demo.
+# Run from repo root:
+#   dotnet neolith-sharp.dll -f mudlib/config.mmorpg
+# Login :16900  Char :16121  Map :15121 (binary protocol, no telnet port)
+name : NeolithSharp-MMORPG
+mud ip : 0.0.0.0
+port number : 0
+mudlib directory : .
+master file : /adm/obj/master
+simulated efun file : /adm/simul_efun
+log directory : /log
+include directories : /include
+global include file : <globals.h>
+default fail message : What?
+maximum evaluation cost : 3000000
+maximum call depth : 100
+heartbeat interval : 1

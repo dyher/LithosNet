@@ -1,0 +1,64 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 密碼雜湊（MMORPG.md）：LPC 設定參數的 PBKDF2、
+// 自描述儲存格式、timing-safe verify。舊明文
+// 儲存值 verify 為 0 / info 0，LPC 可遷移它們。
+
+void do_tests() {
+    // 預設參數：sha256、100000 iterations、隨機 salt
+    string stored = mmorpg_password_hash("secret");
+    ASSERT_EQ("$pbkdf2-sha256$i=100000$", stored[0..23]);
+    ASSERT_EQ(1, mmorpg_password_verify("secret", stored));
+    ASSERT_EQ(0, mmorpg_password_verify("wrong", stored));
+    ASSERT_EQ(0, mmorpg_password_verify("secret ", stored));
+    mapping info = mmorpg_password_info(stored);
+    ASSERT_EQ("sha256", info["algo"]);
+    ASSERT_EQ(100000, info["iterations"]);
+
+    // 每次 hash 新隨機 salt：相同密碼、不同儲存
+    // 值、兩者皆 verify
+    string stored2 = mmorpg_password_hash("secret");
+    ASSERT_NE(stored, stored2);
+    ASSERT_EQ(1, mmorpg_password_verify("secret", stored2));
+
+    // LPC 設定參數被遵循且自描述
+    string fast = mmorpg_password_hash("hunter2",
+        ([ "iterations": 1000, "algo": "sha512" ]));
+    ASSERT_EQ("$pbkdf2-sha512$i=1000$", fast[0..21]);
+    ASSERT_EQ(1, mmorpg_password_verify("hunter2", fast));
+    ASSERT_EQ(0, mmorpg_password_verify("hunter3", fast));
+    ASSERT_EQ(1000, mmorpg_password_info(fast)["iterations"]);
+
+    // 已知 vector（PBKDF2-HMAC-SHA256、password/salt1234、1 iter）：
+    // 接受固定 salt 供測試/遷移
+    string vector = mmorpg_password_hash("password",
+        ([ "iterations": 1, "salt": "salt1234" ]));
+    ASSERT_EQ("$pbkdf2-sha256$i=1$c2FsdDEyMzQ=$" +
+              "A3txk3Whu0pO3YU3bLiz5X8zoIv2nAJkJIgk9xLhUJ8=", vector);
+    ASSERT_EQ(1, mmorpg_password_verify("password", vector));
+
+    // 舊明文 / 格式錯誤儲存值：永不 verify、
+    // info 回報 0，caller 可於下次登入遷移
+    ASSERT_EQ(0, mmorpg_password_verify("secret", "secret"));
+    ASSERT_EQ(0, mmorpg_password_info("secret"));
+    ASSERT_EQ(0, mmorpg_password_verify("secret", "$pbkdf2-sha256$junk"));
+    ASSERT_EQ(0, mmorpg_password_info("$argon2i$v=19$whatever"));
+    ASSERT_EQ(0, mmorpg_password_verify("secret", ""));
+
+    // 竄改 hash 不 verify
+    string tampered = vector[0..<2] +
+        (vector[<1] == 'A' ? "B" : "A");
+    ASSERT_EQ(0, mmorpg_password_verify("password", tampered));
+
+    // 空密碼可 hash（政策為 LPC 決定）
+    string empty = mmorpg_password_hash("", ([ "iterations": 1000 ]));
+    ASSERT_EQ(1, mmorpg_password_verify("", empty));
+    ASSERT_EQ(0, mmorpg_password_verify("x", empty));
+
+    // 參數 guard
+    ASSERT(catch(mmorpg_password_hash("x", ([ "algo": "md5" ]))));
+    ASSERT(catch(mmorpg_password_hash("x", ([ "iterations": 0 ]))));
+    ASSERT(catch(mmorpg_password_hash("x", ([ "salt_bytes": 4 ]))));
+    ASSERT(catch(mmorpg_password_hash("x", ([ "key_bytes": 8 ]))));
+}

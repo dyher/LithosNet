@@ -1,0 +1,11 @@
+// MMORPG mudlib 的共用路徑（ES2 include/ 式）。
+#define ACCOUNT_D "/adm/daemons/account_d"
+#define RESOURCE_D "/adm/daemons/resource_d"
+#define ITEM_D "/adm/daemons/item_d"
+#define MOB_D "/adm/daemons/mob_d"
+#define SKILL_D "/adm/daemons/skill_d"
+#define NPC_D "/adm/daemons/npc_d"
+#define QUEST_D "/adm/daemons/quest_d"
+#define SCRIPT_D "/adm/daemons/script_d"
+#define SOCIAL_D "/adm/daemons/social_d"
+#define WOE_D "/adm/daemons/woe_d"

@@ -1,0 +1,336 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 段A：SC 逐技能結算擴充（script_d sc_table 頻次>=3 全收
+// 123 項 + inventory 百分比池 + item_d 聚合折算）。
+// 驗證：表完整性（id 唯一、stat 皆 status_bonus_keys 或
+// none）、食物 CASH/卷軸 flat 真結算、百分比池經
+// query_equip_bonus 折算、標記類 none 只記錄不灌加成、
+// Masquerade 減益負值。專屬 char_id，不污染存檔。
+
+object sx_script_d;
+mapping sx_p;
+
+mapping sx_run(string body) {
+    return sx_script_d->run_item_script(0, sx_p,
+        ([ "aegis": "ScExpand_Test", "script": body ]));
+}
+
+void do_tests() {
+    // 前置測試跑完後 accounts journal store 可能已關閉
+    // （script sync_out persist 需要，未開會 throw）；已開
+    // 時 open 會 error，catch 忽略（實測隔離環境需要此行）。
+    catch(mmorpg_store_open("accounts", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ])));
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    sx_script_d = load_object("/adm/daemons/script_d");
+
+    // ---- 表完整性：249 項、id 唯一、stat 皆真結算鍵
+    // 或 "none"（SC 真結算批後 flat+閘門 229 / none 20）----
+    mapping table = sx_script_d->sc_table();
+    ASSERT_EQ(249, sizeof(table));
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 935001,
+                          "account_id": 935001,
+                          "name": "ScExpandTester", "hp": 500,
+                          "max_hp": 500, "exp": 0, "job": 7,
+                          "level": 42, "job_level": 10,
+                          "zeny": 0, "inventory": ([]),
+                          "skills": ([]) ]));
+    mixed *bonus_keys = player->status_bonus_keys();
+    mapping seen_ids = ([]);
+    int flat_n = 0;
+    foreach (mixed name in keys(table)) {
+        mixed *def = table[name];
+        ASSERT(!seen_ids[def[0]]);
+        seen_ids[def[0]] = name;
+        if (def[1] == "none") {
+            ASSERT_EQ(0, def[2]);
+        } else {
+            flat_n++;
+            ASSERT(member_array(def[1], bonus_keys) >= 0);
+            // lifepotion/manapotion 家族乘數/fixed 為 0，
+            // 回復率取 val2（apply_sc_values 特例）
+            ASSERT(def[2] != 0 ||
+                   (sizeof(def) > 3 && def[3] != 0) ||
+                   member_array(name, ({ "SC_S_LIFEPOTION",
+                       "SC_L_LIFEPOTION", "SC_M_LIFEPOTION",
+                       "SC_G_LIFEPOTION",
+                       "SC_S_MANAPOTION" })) >= 0);
+        }
+    }
+    ASSERT_EQ(229, flat_n);
+
+    sx_p = ([ "ob": player, "char_id": 935001,
+              "account_id": 935001, "name": "ScExpandTester",
+              "map": "prontera", "conn": 0, "x": 50, "y": 50 ]);
+    mapping r;
+
+    // ---- 食物 CASH / 卷軸 flat 真結算 ----
+    r = sx_run("sc_start SC_FOOD_STR_CASH, 60000, 10;" +
+               "sc_start SC_FOOD_VIT_CASH, 60000, 7;" +
+               "sc_start2 SC_M_DEFSCROLL, 60000, 500, 200;" +
+               "sc_start SC_ALMIGHTY, 60000, 30;" +
+               "sc_start SC_ASSUMPTIO, 60000, 5;" +
+               "SxAlmighty = getstatus(SC_ALMIGHTY, 1);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(30, player->query_script_vars()["SxAlmighty"]);
+    ASSERT_EQ(10, player->query_status("SC_FOOD_STR_CASH")["str"]);
+    ASSERT_EQ(7, player->query_status("SC_FOOD_VIT_CASH")["vit"]);
+    ASSERT_EQ(500, player->query_status("SC_M_DEFSCROLL")["defense"]);
+    ASSERT_EQ(200, player->query_status("SC_M_DEFSCROLL")["value2"]);
+    ASSERT_EQ(30, player->query_status("SC_ALMIGHTY")["attack"]);
+    // ASSUMPTIO 官方 bDef = val1*50
+    ASSERT_EQ(250, player->query_status("SC_ASSUMPTIO")["defense"]);
+    // 聚合：str 10 折 attack、vit 7 折 defense/max_hp
+    mapping bonus = player->query_equip_bonus();
+    ASSERT_EQ(10, bonus["str"]);
+    ASSERT(bonus["attack"] >= 40);       // 30 + str 10
+    ASSERT(bonus["defense"] >= 750);     // 500 + 250 + vit/2
+    ASSERT(bonus["max_hp"] >= 35);       // vit 7 * 5
+
+    // ---- 百分比池：DEF_RATE/INCREASE_MAXHP 經 item_d 折算 ----
+    int def_before = bonus["defense"];
+    int hp_before = bonus["max_hp"];
+    r = sx_run("sc_start SC_DEF_RATE, 60000, 10;" +
+               "sc_start SC_INCREASE_MAXHP, 60000, 10;" +
+               "sc_start SC_MDEF_RATE, 60000, 10;" +
+               "sc_start SC_CONTENTS_29, 60000, 5;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(10,
+        player->query_status("SC_DEF_RATE")["defense_rate"]);
+    ASSERT_EQ(10,
+        player->query_status("SC_INCREASE_MAXHP")["max_hp_rate"]);
+    bonus = player->query_equip_bonus();
+    ASSERT_EQ(10, bonus["defense_rate"]);
+    ASSERT_EQ(10, bonus["max_hp_rate"]);
+    ASSERT_EQ(10, bonus["magic_defense_rate"]);
+    ASSERT_EQ(5, bonus["attack_rate"]);
+    ASSERT(bonus["defense"] > def_before);
+    ASSERT(bonus["max_hp"] > hp_before);
+
+    // ---- 標記類 none：只記錄值/到期，不灌 flat ----
+    r = sx_run("sc_start SC_FATALMENACE, 60000, 5;" +
+               "sc_start SC_TRIANGLESHOT, 60000, 5;" +
+               "sc_start SC_FEINTBOMB, 60000, 3;" +
+               "sc_start2 SC_S_LIFEPOTION, 60000, -5, 5;" +
+               "sc_start SC_INFINITY_DRINK, 60000, 0;" +
+               "SxFatal = getstatus(SC_FATALMENACE);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, player->query_script_vars()["SxFatal"]);
+    ASSERT_EQ(5, player->query_status("SC_FATALMENACE")["value"]);
+    ASSERT_EQ(0, player->query_status("SC_FATALMENACE")["attack"]);
+    ASSERT_EQ(-5, player->query_status("SC_S_LIFEPOTION")["value"]);
+    // 段B：lifepotion 回復率取 val2 進 hp_regen_rate 池
+    ASSERT_EQ(5,
+        player->query_status("SC_S_LIFEPOTION")["hp_regen_rate"]);
+    ASSERT(player->query_status("SC_INFINITY_DRINK"));
+
+    // ---- Masquerade 減益負值真結算 ----
+    r = sx_run("sc_start SC_ENERVATION, 60000, 5;" +
+               "sc_start SC_GROOMY, 60000, 5;" +
+               "sc_start SC_UNLUCKY, 60000, 5;" +
+               "sc_start SC_WEAKNESS, 60000, 5;" +
+               "sc_start SC_SLOWDOWN, 60000, 100;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(-25, player->query_status("SC_ENERVATION")["attack"]);
+    ASSERT_EQ(-10, player->query_status("SC_GROOMY")["hit"]);
+    ASSERT_EQ(-5, player->query_status("SC_UNLUCKY")["critical"]);
+    ASSERT_EQ(-10,
+        player->query_status("SC_WEAKNESS")["max_hp_rate"]);
+    ASSERT_EQ(-100,
+        player->query_status("SC_SLOWDOWN")["speed_rate"]);
+
+    // ---- 對齊尾巴批：經驗/掉寶/治療/SP/遠攻新池 + fixed ----
+    r = sx_run("sc_start SC_EXPBOOST, 60000, 50;" +
+               "sc_start SC_ITEMBOOST, 60000, 100;" +
+               "sc_start SC_ATKPOTION, 60000, 45;" +
+               "sc_start SC_SPCOST_RATE, 60000, 10;" +
+               "sc_start SC_MTF_RANGEATK, 60000, 7;" +
+               "sc_start SC_STR_SCROLL, 60000, 20;" +
+               "sc_start SC_INFINITY_DRINK, 60000, 0;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(50, player->query_status("SC_EXPBOOST")["exp_rate"]);
+    ASSERT_EQ(100, player->query_status("SC_ITEMBOOST")["drop_rate"]);
+    ASSERT_EQ(45, player->query_status("SC_ATKPOTION")["attack"]);
+    ASSERT_EQ(-10,
+        player->query_status("SC_SPCOST_RATE")["use_sp_rate"]);
+    ASSERT_EQ(7,
+        player->query_status("SC_MTF_RANGEATK")["long_atk_rate"]);
+    ASSERT_EQ(20, player->query_status("SC_STR_SCROLL")["str"]);
+    // fixed 第 4 欄：val1=0 仍給固定 crit_atk_rate 5
+    ASSERT_EQ(5, player->query_status("SC_INFINITY_DRINK")
+                     ["crit_atk_rate"]);
+    bonus = player->query_equip_bonus();
+    ASSERT_EQ(50, bonus["exp_rate"]);
+    ASSERT_EQ(100, bonus["drop_rate"]);
+    ASSERT_EQ(7, bonus["long_atk_rate"]);
+    ASSERT_EQ(5, bonus["crit_atk_rate"]);
+
+    // ---- sc_end 解除新 SC ----
+    r = sx_run("sc_end SC_FOOD_STR_CASH;" +
+               "SxGone = getstatus(SC_FOOD_STR_CASH);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxGone"]);
+    ASSERT(!player->query_status("SC_FOOD_STR_CASH"));
+
+    // ---- 段B 硬控/標記閘門池 + map_d 行動閘門 ----
+    object map_d = load_object("/adm/daemons/map_d");
+    r = sx_run("sc_start SC_STUN, 60000, 1;" +
+               "SxStun = getstatus(SC_STUN);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, player->query_status("SC_STUN")["action_lock"]);
+    mapping gate = map_d->player_sc_gate(sx_p);
+    ASSERT_EQ(1, gate["no_move"]);
+    ASSERT_EQ(1, gate["no_attack"]);
+    ASSERT_EQ(1, gate["no_cast"]);
+    ASSERT_EQ(3, map_d->sc_opt_fields(player)["opt1"]);
+    r = sx_run("sc_end SC_STUN; sc_start SC_SILENCE, 60000, 1;" +
+               "sc_start SC_BLIND, 60000, 1;" +
+               "sc_start SC_CURSE, 60000, 1;" +
+               "sc_start SC_POISON, 60000, 1;");
+    ASSERT_EQ(1, r["ok"]);
+    gate = map_d->player_sc_gate(sx_p);
+    ASSERT_EQ(0, gate["no_move"]);
+    ASSERT_EQ(1, gate["no_cast"]);       // 沉默只鎖施法
+    ASSERT_EQ(1, player->query_status("SC_SILENCE")["cast_lock"]);
+    ASSERT_EQ(-25, player->query_status("SC_BLIND")["hit"]);
+    ASSERT_EQ(-25,
+        player->query_status("SC_CURSE")["attack_rate"]);
+    ASSERT_EQ(-25,
+        player->query_status("SC_POISON")["defense_rate"]);
+    // opt2: poison1 + curse2 + silence4 + blind16 = 23
+    ASSERT_EQ(23, map_d->sc_opt_fields(player)["opt2"]);
+
+    // REFRESH：解除既有負面 + 期間免疫新負面
+    r = sx_run("sc_start SC_REFRESH, 60000, 1;" +
+               "SxSil = getstatus(SC_SILENCE);" +
+               "SxPoi = getstatus(SC_POISON);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxSil"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxPoi"]);
+    ASSERT_EQ(100,
+        player->query_status("SC_REFRESH")["debuff_resist"]);
+    r = sx_run("sc_start SC_STUN, 60000, 1;" +
+               "SxStun2 = getstatus(SC_STUN);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxStun2"]);
+    r = sx_run("sc_end SC_REFRESH; sc_start SC_STUN, 60000, 1;" +
+               "SxStun3 = getstatus(SC_STUN); sc_end SC_STUN;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, player->query_script_vars()["SxStun3"]);
+
+    // COMMONSC_RESIST 100% 擋負面
+    r = sx_run("sc_start SC_COMMONSC_RESIST, 60000, 100;" +
+               "sc_start SC_SILENCE, 60000, 1;" +
+               "SxSil2 = getstatus(SC_SILENCE);" +
+               "sc_end SC_COMMONSC_RESIST;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxSil2"]);
+
+    // 隱匿/偵破/變身形狀
+    r = sx_run("sc_start SC_HIDING, 60000, 5;" +
+               "sc_start SC_SIGHT, 60000, 1;" +
+               "transform 1002, 60000;");
+    ASSERT_EQ(1, r["ok"]);
+    gate = map_d->player_sc_gate(sx_p);
+    ASSERT_EQ(1, gate["hidden"]);
+    ASSERT_EQ(1, gate["detect"]);
+    ASSERT_EQ(1002, gate["transform_class"]);
+    ASSERT_EQ(1, player->query_status("SC_HIDING")["hide"]);
+    ASSERT_EQ(3, map_d->sc_opt_fields(player)["option"]);
+    // 受擊解除隱匿（RemoveOnDamaged）
+    map_d->sc_break_on_damage(player);
+    ASSERT(!player->query_status("SC_HIDING"));
+    r = sx_run("awake; SxTrans = getstatus(SC_MONSTER_TRANSFORM);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, player->query_script_vars()["SxTrans"]);
+
+    // 元素武器/防具屬性 + 抗性 + 武器完美
+    r = sx_run("sc_start SC_ASPERSIO, 60000, 1;" +
+               "sc_start SC_ARMOR_ELEMENT_FIRE, 60000, 1;" +
+               "sc_start4 SC_ARMOR_RESIST, 60000, 10, 20, 30, 40;" +
+               "sc_start SC_WEAPONPERFECTION, 60000, 1;" +
+               "sc_start SC_UNLIMIT, 60000, 5;" +
+               "sc_start SC_LIFEINSURANCE, 60000, 1;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("Holy", map_d->player_atk_element(sx_p));
+    ASSERT_EQ("Fire", map_d->player_def_element(sx_p));
+    ASSERT_EQ(30, map_d->player_element_resist(sx_p, "Fire"));
+    ASSERT_EQ(10, map_d->player_element_resist(sx_p, "Water"));
+    ASSERT_EQ(0, map_d->player_element_resist(sx_p, "Holy"));
+    ASSERT_EQ(1, player->query_status_bonus()["ignore_size"]);
+    ASSERT_EQ(250,
+        player->query_status("SC_UNLIMIT")["long_atk_rate"]);
+    ASSERT_EQ(1,
+        player->query_status_bonus()["no_death_penalty"]);
+
+    // ---- boss 偵破隱匿（段B）：一般怪索敵不到隱匿者、
+    // boss/detector 無視隱匿、機率/種族 LPC 設定 ----
+    // 合成 def（黃金蟲 sample 列形狀；真表列由
+    // mmorpg_formula 計數與 mob_d normalize 覆蓋）
+    mapping boss_def = ([ "id": 1086, "name": "黃金蟲",
+        "hp": 120000, "attack": 800, "defense": 80,
+        "level": 65, "dex": 90, "race": "Insect",
+        "class": "Boss", "attack_delay": 1500,
+        "modes": ([ "aggressive": 1, "detector": 1 ]) ]);
+    ASSERT_EQ("Boss", boss_def["class"]);
+    ASSERT_EQ(1, boss_def["modes"]["detector"]);
+    object boss_ob = clone_object("/clone/mob");
+    boss_ob->setup_mob(boss_def, 935101);
+    mapping boss_m = ([ "ob": boss_ob, "map": "prontera",
+                        "aggro": ([]), "next_attack_tick": 0 ]);
+    object poring_ob = clone_object("/clone/mob");
+    poring_ob->setup_mob(([ "id": 1002, "name": "Poring",
+        "hp": 55, "attack": 1, "defense": 2, "level": 1,
+        "dex": 6, "race": "Plant", "class": "Normal",
+        "attack_delay": 1000, "modes": ([]) ]), 935102);
+    mapping poring_m = ([ "ob": poring_ob, "map": "prontera",
+                          "aggro": ([]), "next_attack_tick": 0 ]);
+    ASSERT_EQ(100, map_d->query_detect_config()["boss"]);
+    ASSERT_EQ(100, map_d->mob_detect_pct(boss_m));
+    ASSERT_EQ(0, map_d->mob_detect_pct(poring_m));
+    r = sx_run("sc_start SC_HIDING, 60000, 5;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, map_d->player_sc_gate(sx_p)["hidden"]);
+    // 一般怪：看不見、索敵不進仇恨表、攻擊閘門擋下
+    ASSERT_EQ(0, map_d->mob_can_see_player(poring_m, sx_p));
+    ASSERT_EQ(0, map_d->mob_acquire_target(935102, poring_m,
+                                           sx_p, 0));
+    ASSERT_EQ(0, poring_m["aggro"][935001]);
+    int hp_before = player->query_hp();
+    map_d->mob_attack_player(935102, poring_m, 0, sx_p);
+    ASSERT_EQ(hp_before, player->query_hp());
+    ASSERT(player->query_status("SC_HIDING"));
+    // boss：偵破隱匿，索敵進仇恨表（攻擊真結算在
+    // mmorpg_instance 驗證，本檔評估步數預算考量）
+    ASSERT_EQ(1, map_d->mob_can_see_player(boss_m, sx_p));
+    ASSERT_EQ(1, map_d->mob_acquire_target(935101, boss_m,
+                                           sx_p, 0));
+    ASSERT_EQ(1, boss_m["aggro"][935001]);
+    // 機率設定：boss pct=0 且無 detector 的合成 boss
+    // 不偵破；種族表可讓一般怪偵破（設定後還原預設）
+    object fake_ob = clone_object("/clone/mob");
+    fake_ob->setup_mob(([ "id": 999001, "name": "合成Boss",
+        "hp": 100, "attack": 10, "defense": 0, "level": 50,
+        "dex": 50, "race": "Demon", "class": "Boss",
+        "modes": ([ "aggressive": 1 ]),
+        "attack_delay": 1000 ]), 935103);
+    mapping fake_m = ([ "ob": fake_ob, "map": "prontera",
+                        "aggro": ([]), "next_attack_tick": 0 ]);
+    ASSERT_EQ(100, map_d->mob_detect_pct(fake_m));
+    map_d->set_boss_detect_pct(0);
+    ASSERT_EQ(0, map_d->mob_detect_pct(fake_m));
+    ASSERT_EQ(100, map_d->mob_detect_pct(boss_m));
+    map_d->set_boss_detect_pct(100);
+    map_d->set_race_detect_pct("Plant", 100);
+    ASSERT_EQ(100, map_d->mob_detect_pct(poring_m));
+    map_d->set_race_detect_pct("Plant", 0);
+    ASSERT_EQ(0, map_d->mob_detect_pct(poring_m));
+    destruct(boss_ob);
+    destruct(poring_ob);
+    destruct(fake_ob);
+
+    destruct(player);
+}

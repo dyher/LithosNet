@@ -1,0 +1,8 @@
+Header:
+  Type: FIXTURE_DB
+Body:
+  - Id: 2
+    Name: from_a
+Footer:
+  Imports:
+  - Path: c.yml

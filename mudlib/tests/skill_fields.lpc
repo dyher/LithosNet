@@ -1,0 +1,252 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// skill_db/mob_db 欄位對映尾巴：DamageFlags/Unit/CopyFlags/
+// GiveAp/ActiveInstance/CastTimeFlags/CastDelayFlags/
+// AfterCastWalkDelay/NoNearNPC/CastDefenseReduction 與
+// mob ClientAttackMotion/DamageTaken/Resistance/
+// MagicResistance/GroupId 的正規化、查詢與結算形狀。
+// 列以手寫 rAthena 形狀餵 normalize（不登記進全域索引，
+// 免污染其他測試的計數；GroupId 查詢需登記，用專屬 id）。
+void do_tests() {
+    object skill_d = load_object("/adm/daemons/skill_d");
+    object mob_d = load_object("/adm/daemons/mob_d");
+
+    // ---- 全欄位技能列（真表形狀）----
+    mapping def = skill_d->normalize(([
+        "Id": 990001, "Name": "TEST_FIELDS", "MaxLevel": 5,
+        "Type": "Magic", "TargetType": "Ground", "Range": 9,
+        "CastTime": ({ ([ "Level": 1, "Time": 1000 ]),
+                       ([ "Level": 5, "Time": 500 ]) }),
+        "FixedCastTime": 200,
+        "AfterCastActDelay": 1000,
+        "AfterCastWalkDelay": ({ ([ "Level": 2, "Time": 200 ]),
+                                 ([ "Level": 5, "Time": 800 ]) }),
+        "DamageFlags": ([ "Splash": 1, "SplashSplit": 1,
+                          "IgnoreFlee": 1, "IgnoreDefense": 1,
+                          "IgnoreElement": 1, "IgnoreAtkCard": 1,
+                          "IgnoreDefCard": 1, "Critical": 1 ]),
+        "Unit": ([ "Id": "Testwall", "Interval": 500,
+                   "Target": "Enemy",
+                   "Range": ({ ([ "Level": 1, "Size": 2 ]),
+                               ([ "Level": 5, "Size": 3 ]) }),
+                   "Layout": 1,
+                   "Flag": ([ "PathCheck": 1, "NoOverlap": 1 ]) ]),
+        "CopyFlags": ([ "Skill": ([ "Plagiarism": 1,
+                                    "Reproduce": 1 ]) ]),
+        "GiveAp": ({ ([ "Level": 1, "Amount": 6 ]),
+                     ([ "Level": 5, "Amount": 30 ]) }),
+        "ActiveInstance": ({ ([ "Level": 1, "Max": 2 ]),
+                             ([ "Level": 5, "Max": 3 ]) }),
+        "CastTimeFlags": ([ "IgnoreDex": 1, "IgnoreItemBonus": 1 ]),
+        "CastDelayFlags": ([ "IgnoreStatus": 1 ]),
+        "NoNearNPC": ([ "Type": ([ "WarpPortal": 1 ]) ]),
+        "CastDefenseReduction": 33,
+        "Requires": ([ "ApCost": ({ ([ "Level": 1, "Amount": 10 ]),
+                                    ([ "Level": 5,
+                                       "Amount": 50 ]) }) ]),
+    ]));
+
+    // 詠唱拆段（map_d cast_split_ms 直接消費的形狀）
+    ASSERT_EQ(1000, def["variable_cast_times"][0]);
+    ASSERT_EQ(500, def["variable_cast_times"][4]);
+    ASSERT_EQ(200, def["fixed_cast_times"][0]);
+    ASSERT_EQ(1200, skill_d->query_cast_time_at(def, 1));
+    ASSERT_EQ(700, skill_d->query_cast_time_at(def, 5));
+
+    // DamageFlags：旗標查詢 + 結算形狀
+    ASSERT_EQ(1, skill_d->query_damage_flag(def, "Splash"));
+    ASSERT_EQ(0, skill_d->query_damage_flag(def, "NoDamage"));
+    mapping shape = skill_d->damage_flag_shape(def);
+    ASSERT_EQ(1, shape["splash_split"]);
+    ASSERT_EQ(1, shape["crit_allowed"]);
+    ASSERT_EQ(0, shape["no_damage"]);
+    mapping adj = skill_d->apply_damage_flags(def, ([
+        "damage": 900, "crit_chance": 30, "hit_rate": 80,
+        "defense": 50, "element_factor_pct": 150,
+        "atk_card_pct": 20, "def_card_pct": 10,
+        "emp_atk_pct": 5, "target_count": 3 ]));
+    ASSERT_EQ(300, adj["damage"]);          // SplashSplit 900/3
+    ASSERT_EQ(30, adj["crit_chance"]);      // Critical 可暴擊
+    ASSERT_EQ(100, adj["hit_rate"]);        // IgnoreFlee 必中
+    ASSERT_EQ(0, adj["defense"]);           // IgnoreDefense
+    ASSERT_EQ(100, adj["element_factor_pct"]); // IgnoreElement
+    ASSERT_EQ(0, adj["atk_card_pct"]);      // IgnoreAtkCard
+    ASSERT_EQ(0, adj["def_card_pct"]);      // IgnoreDefCard
+    ASSERT_EQ(5, adj["emp_atk_pct"]);       // 無 NoEmpAtk 不動
+
+    // NoDamage/NoCrit/NoEmpAtk（他表形狀）結算
+    mapping nodmg = skill_d->normalize(([
+        "Id": 990002, "Name": "TEST_NODMG", "MaxLevel": 1,
+        "DamageFlags": ([ "NoDamage": 1, "NoCrit": 1,
+                          "NoEmpAtk": 1 ]),
+    ]));
+    mapping adj2 = skill_d->apply_damage_flags(nodmg, ([
+        "damage": 500, "crit_chance": 40, "emp_atk_pct": 9 ]));
+    ASSERT_EQ(0, adj2["damage"]);
+    ASSERT_EQ(0, adj2["crit_chance"]);
+    ASSERT_EQ(0, adj2["emp_atk_pct"]);
+    // 無旗標技能：結算輸入原樣通過
+    mapping plain = skill_d->normalize(([
+        "Id": 990003, "Name": "TEST_PLAIN", "MaxLevel": 1 ]));
+    mapping adj3 = skill_d->apply_damage_flags(plain, ([
+        "damage": 500, "crit_chance": 40, "defense": 50 ]));
+    ASSERT_EQ(500, adj3["damage"]);
+    ASSERT_EQ(40, adj3["crit_chance"]);
+    ASSERT_EQ(50, adj3["defense"]);
+    ASSERT_EQ(0, skill_d->query_unit(plain));
+
+    // Unit 地面單位記錄+查詢
+    ASSERT_EQ("Testwall", skill_d->query_unit_id(def));
+    ASSERT_EQ(500, skill_d->query_unit_tick_ms(def));
+    ASSERT_EQ("Enemy", skill_d->query_unit(def)["target"]);
+    ASSERT_EQ(1, skill_d->query_unit_flag(def, "PathCheck"));
+    ASSERT_EQ(0, skill_d->query_unit_flag(def, "NoEnemy"));
+    ASSERT_EQ(2, skill_d->query_unit_range_at(def, 1));
+    ASSERT_EQ(3, skill_d->query_unit_range_at(def, 5));
+    ASSERT_EQ(1, skill_d->query_unit_layout_at(def, 3));
+
+    // CopyFlags 抄襲閘門
+    ASSERT_EQ(1, skill_d->can_copy_skill(def, "Plagiarism"));
+    ASSERT_EQ(1, skill_d->can_copy_skill(def, "Reproduce"));
+    ASSERT_EQ(0, skill_d->can_copy_skill(plain, "Plagiarism"));
+    ASSERT_EQ(2, sizeof(skill_d->query_copy_flags(def)));
+
+    // GiveAp 逐級 + AP 池結算（上限 clamp/消耗/不足不扣）
+    ASSERT_EQ(6, skill_d->query_give_ap_at(def, 1));
+    ASSERT_EQ(30, skill_d->query_give_ap_at(def, 5));
+    int cid = 990001;
+    skill_d->clear_ap(cid);
+    ASSERT_EQ(0, skill_d->query_ap(cid));
+    ASSERT_EQ(6, skill_d->give_ap_to(cid, def, 1));
+    ASSERT_EQ(30, skill_d->give_ap_to(cid, def, 5));
+    ASSERT_EQ(36, skill_d->query_ap(cid));
+    ASSERT_EQ(10, skill_d->query_ap_cost_at(def, 1));
+    ASSERT_EQ(1, skill_d->spend_ap_for_skill(cid, def, 1));
+    ASSERT_EQ(26, skill_d->query_ap(cid));
+    ASSERT_EQ(0, skill_d->spend_ap_for_skill(cid, def, 5));
+    ASSERT_EQ(26, skill_d->query_ap(cid));   // 不足不扣
+    skill_d->set_ap(cid, 195);
+    ASSERT_EQ(5, skill_d->give_ap_to(cid, def, 5)); // 夾限 200
+    ASSERT_EQ(200, skill_d->query_ap(cid));
+    mapping pool = skill_d->query_ap_pool();
+    ASSERT_EQ(200, pool[cid]);
+    skill_d->clear_ap(cid);
+    ASSERT_EQ(0, skill_d->query_ap(cid));
+    skill_d->load_ap_pool(pool);
+    ASSERT_EQ(200, skill_d->query_ap(cid));
+    skill_d->clear_ap(cid);
+
+    // ActiveInstance 上限登記表
+    ASSERT_EQ(2, skill_d->query_active_instance_at(def, 1));
+    ASSERT_EQ(3, skill_d->query_active_instance_at(def, 5));
+    skill_d->clear_active_instances(cid);
+    ASSERT_EQ(1, skill_d->register_active_instance(cid, def, 1));
+    ASSERT_EQ(1, skill_d->register_active_instance(cid, def, 1));
+    ASSERT_EQ(0, skill_d->register_active_instance(cid, def, 1));
+    ASSERT_EQ(0, skill_d->can_place_active_instance(cid, def, 1));
+    ASSERT_EQ(1, skill_d->can_place_active_instance(cid, def, 5));
+    ASSERT_EQ(2, skill_d->query_active_instance_count(cid, def));
+    ASSERT_EQ(1, skill_d->unregister_active_instance(cid, def));
+    ASSERT_EQ(1, skill_d->register_active_instance(cid, def, 1));
+    skill_d->clear_active_instances(cid);
+    ASSERT_EQ(0, skill_d->query_active_instance_count(cid, def));
+    // 上限 0 = 不限制
+    ASSERT_EQ(1, skill_d->register_active_instance(cid, plain, 1));
+    skill_d->clear_active_instances(cid);
+
+    // CastTimeFlags/CastDelayFlags 結算
+    // 詠唱 1200：IgnoreDex+IgnoreItemBonus，只剩狀態 10%
+    ASSERT_EQ(1080, skill_d->adjust_cast_time_ms(def, 1, 50, 10, 20));
+    // 延遲 1000：IgnoreStatus，DEX 10% + 裝備 20% = 30%
+    ASSERT_EQ(700, skill_d->adjust_cast_delay_ms(def, 1, 10, 50, 20));
+    ASSERT_EQ(1, skill_d->query_cast_time_flag(def, "IgnoreDex"));
+    ASSERT_EQ(0, skill_d->query_cast_delay_flag(def, "IgnoreDex"));
+    // 無旗標：三路全套
+    mapping casty = skill_d->normalize(([
+        "Id": 990004, "Name": "TEST_CASTY", "MaxLevel": 1,
+        "CastTime": 1000, "AfterCastActDelay": 1000 ]));
+    ASSERT_EQ(600, skill_d->adjust_cast_time_ms(casty, 1, 10, 10, 20));
+    ASSERT_EQ(600, skill_d->adjust_cast_delay_ms(casty, 1, 10, 10, 20));
+
+    // AfterCastWalkDelay 逐級 + 移動閘門
+    ASSERT_EQ(200, skill_d->query_after_cast_walk_delay_at(def, 2));
+    ASSERT_EQ(800, skill_d->query_after_cast_walk_delay_at(def, 5));
+    ASSERT_EQ(0, skill_d->can_walk_after_cast(def, 5, 799));
+    ASSERT_EQ(1, skill_d->can_walk_after_cast(def, 5, 800));
+
+    // NoNearNPC 閘門（AdditionalRange 缺值預設相鄰 1 格）
+    ASSERT_EQ(0, skill_d->can_cast_near_npc(def, "WarpPortal", 1));
+    ASSERT_EQ(1, skill_d->can_cast_near_npc(def, "WarpPortal", 2));
+    ASSERT_EQ(1, skill_d->can_cast_near_npc(def, "Shop", 0));
+    ASSERT_EQ(1, skill_d->can_cast_near_npc(plain, "WarpPortal", 0));
+
+    // CastDefenseReduction 詠唱中防禦折減 33%
+    ASSERT_EQ(33, skill_d->query_cast_defense_reduction(def));
+    ASSERT_EQ(67, skill_d->apply_cast_defense(def, 100));
+    ASSERT_EQ(100, skill_d->apply_cast_defense(plain, 100));
+
+    // HitCount Count 子鍵逐級（真表形狀）
+    mapping hits = skill_d->normalize(([
+        "Id": 990005, "Name": "TEST_HITS", "MaxLevel": 3,
+        "HitCount": ({ ([ "Level": 1, "Count": 2 ]),
+                       ([ "Level": 3, "Count": 5 ]) }) ]));
+    ASSERT_EQ(2, skill_d->query_hit_count_at(hits, 1));
+    ASSERT_EQ(5, skill_d->query_hit_count_at(hits, 3));
+
+    // ---- mob 欄位 ----
+    mapping mob = mob_d->normalize(([
+        "Id": 990201, "AegisName": "TEST_MOB", "Name": "測試怪",
+        "Hp": 1000, "AttackMotion": 480,
+        "ClientAttackMotion": 288, "DamageTaken": 10,
+        "Resistance": 200, "MagicResistance": 100,
+        "GroupId": 5 ]));
+    ASSERT_EQ(288, mob_d->query_client_attack_motion(mob));
+    ASSERT_EQ(10, mob_d->query_damage_taken(mob));
+    ASSERT_EQ(10, mob["damage_taken_rate"]); // map_d 結算欄同步
+    ASSERT_EQ(200, mob_d->query_resistance(mob, 0));
+    ASSERT_EQ(100, mob_d->query_resistance(mob, 1));
+    ASSERT_EQ(5, mob_d->query_group_id(mob));
+    // RES 200 -> 減傷 50%；MRES 100 -> 減傷 33%
+    ASSERT_EQ(500, mob_d->apply_resistance(mob, 1000, 0));
+    ASSERT_EQ(670, mob_d->apply_resistance(mob, 1000, 1));
+    ASSERT_EQ(100, mob_d->apply_damage_taken(mob, 1000));
+    // 合併：1000 -> RES 500 -> DamageTaken 10% = 50
+    ASSERT_EQ(50, mob_d->mob_damage_after_defenses(mob, 1000, 0));
+
+    // 缺值預設：ClientAttackMotion = AttackMotion、
+    // DamageTaken 100、抗性 0、GroupId 0
+    mapping mob2 = mob_d->normalize(([
+        "Id": 990202, "AegisName": "TEST_MOB2", "Name": "測試怪2",
+        "AttackMotion": 384 ]));
+    ASSERT_EQ(384, mob_d->query_client_attack_motion(mob2));
+    ASSERT_EQ(100, mob_d->query_damage_taken(mob2));
+    ASSERT_EQ(0, mob_d->query_resistance(mob2, 0));
+    ASSERT_EQ(0, mob_d->query_group_id(mob2));
+    ASSERT_EQ(1000, mob_d->mob_damage_after_defenses(mob2, 1000, 0));
+    // 舊 DamageTakenRate 相容；DamageTaken 優先
+    mapping mob3 = mob_d->normalize(([
+        "Id": 990203, "AegisName": "TEST_MOB3", "Name": "測試怪3",
+        "DamageTakenRate": 50 ]));
+    ASSERT_EQ(50, mob_d->query_damage_taken(mob3));
+    mapping mob4 = mob_d->normalize(([
+        "Id": 990204, "AegisName": "TEST_MOB4", "Name": "測試怪4",
+        "DamageTaken": 1, "DamageTakenRate": 50 ]));
+    ASSERT_EQ(1, mob_d->query_damage_taken(mob4));
+
+    // GroupId 同群組查詢（登記專屬 id 列）
+    mob_d->add_rows(({
+        ([ "Id": 990201, "AegisName": "TEST_MOB", "Name": "測試怪",
+           "GroupId": 5 ]),
+        ([ "Id": 990205, "AegisName": "TEST_MOB5", "Name": "測試怪5",
+           "GroupId": 5 ]),
+        ([ "Id": 990206, "AegisName": "TEST_MOB6", "Name": "測試怪6",
+           "GroupId": 4 ]),
+    }));
+    mixed *group5 = mob_d->mobs_in_group(5);
+    ASSERT_EQ(2, sizeof(group5));
+    ASSERT_EQ(990201, group5[0]["id"]);
+    ASSERT_EQ(990205, group5[1]["id"]);
+    ASSERT_EQ(0, sizeof(mob_d->mobs_in_group(0)));
+    ASSERT_EQ(0, sizeof(mob_d->mobs_in_group(999)));
+}

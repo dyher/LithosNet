@@ -1,0 +1,389 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 交易/露天商店/郵件（trade_d）+ battle config 倍率。
+// 專屬 char_id，結尾取消/收攤/領清，不污染存檔狀態。
+object make_player(int char_id, int account_id, string name) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": account_id,
+                          "name": name, "hp": 100, "max_hp": 100,
+                          "exp": 0, "job": 1, "level": 10,
+                          "zeny": 100000, "inventory": ([]),
+                          "skills": ([]) ]));
+    return player;
+}
+
+void do_tests() {
+    object trade_d = load_object("/adm/daemons/trade_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    object bc = load_object("/adm/battle_config");
+    item_d->load_yaml("/data/item_db_sample.yml");
+
+    // ---- battle config 倍率真讀取 ----
+    ASSERT_EQ(100, bc->query("base_exp_rate"));
+    ASSERT_EQ(1000, bc->apply_rate(1000, "base_exp_rate"));
+    bc->set_override("base_exp_rate", 200);
+    ASSERT_EQ(2000, load_object("/adm/daemons/formula_d")
+                  ->base_exp_with_rate(1000));
+    bc->set_override("drop_rate", 200);
+    ASSERT_EQ(10000, load_object("/adm/daemons/formula_d")
+                  ->drop_rate_with_rate(7000, "Etc"));
+    ASSERT_EQ(1400, load_object("/adm/daemons/formula_d")
+                  ->drop_rate_with_rate(700, "Etc"));
+    bc->set_override("refine_rate_bonus", 1000);
+    mapping sword_def = item_d->query_by_aegis("Sword");
+    int rate0 = item_d->refine_rate(sword_def, 10, "normal");
+    bc->clear_overrides();
+    ASSERT_EQ(rate0 - 1000,
+              item_d->refine_rate(sword_def, 10, "normal"));
+    ASSERT_EQ(200, bc->tax_of(10000, "vending_tax")); // 2%
+    ASSERT_EQ(0, bc->set_override("bogus_key", 1));
+    // atcommand 形狀：別名/等級
+    ASSERT_EQ("warp", bc->resolve_atcommand("goto"));
+    ASSERT_EQ(50, bc->atcommand_level("item"));
+    ASSERT_EQ(-1, bc->atcommand_level("bogus"));
+
+    object a = make_player(950001, 950100, "TradeA");
+    object b = make_player(950002, 950101, "TradeB");
+    a->add_item("Sword", 1);
+    a->add_item("Red_Potion", 10);
+    b->add_item("Jellopy", 5);
+    mapping sword = a->instances_of("Sword")[0];
+    a->update_instance(sword["uid"], ([ "refine": 7 ]));
+
+    // ---- 交易邀請/拒絕/接受 ----
+    ASSERT_EQ(9, trade_d->invite_trade(a, a)["code"]);
+    ASSERT_EQ(1, trade_d->invite_trade(a, b)["ok"]);
+    ASSERT_EQ(950001,
+              trade_d->pending_trade_invite(950002)["from"]);
+    ASSERT_EQ(1, trade_d->decline_trade(950002)["ok"]);
+    ASSERT_EQ(3, trade_d->accept_trade(b, a)["code"]);
+    trade_d->invite_trade(a, b);
+    mapping r = trade_d->accept_trade(b, a);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, trade_d->in_trade(950001));
+    ASSERT_EQ(1, trade_d->invite_trade(b, a)["code"]);
+
+    // 放精煉實例+堆疊+zeny 進託管（背包即扣）
+    r = trade_d->trade_add_item(a, b, "Sword", 1, sword["uid"]);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, a->query_item_count("Sword"));
+    r = trade_d->trade_add_item(a, b, "Red_Potion", 3, 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(7, a->query_item_count("Red_Potion"));
+    r = trade_d->trade_set_zeny(a, 5000);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(95000, a->query_zeny());
+    r = trade_d->trade_add_item(b, a, "Jellopy", 5, 0);
+    ASSERT_EQ(1, r["ok"]);
+    trade_d->trade_set_zeny(b, 1000);
+
+    // 防詐：一邊確認後對方改動重置雙方確認
+    r = trade_d->confirm_trade(a, b);
+    ASSERT_EQ(1, r["locked"]); ASSERT_EQ(0, r["done"]);
+    ASSERT_EQ(5, trade_d->trade_add_item(
+        a, b, "Red_Potion", 1, 0)["code"]); // 已鎖定不可改
+    trade_d->trade_set_zeny(b, 2000);       // 改動重置
+    mapping s = trade_d->session_of_char(950001);
+    ASSERT_EQ(0, s["a_lock"]); ASSERT_EQ(0, s["b_lock"]);
+
+    // 雙方確認原子交換：uid/精煉保留、zeny 互換
+    trade_d->confirm_trade(a, b);
+    r = trade_d->confirm_trade(b, a);
+    ASSERT_EQ(1, r["done"]);
+    ASSERT_EQ(0, trade_d->in_trade(950001));
+    ASSERT_EQ(1, b->query_item_count("Sword"));
+    ASSERT_EQ(sword["uid"],
+              b->instances_of("Sword")[0]["uid"]);
+    ASSERT_EQ(7, b->query_refine_uid(sword["uid"]));
+    ASSERT_EQ(3, b->query_item_count("Red_Potion"));
+    ASSERT_EQ(5, a->query_item_count("Jellopy"));
+    ASSERT_EQ(95000 + 2000, a->query_zeny());
+    ASSERT_EQ(100000 - 2000 + 5000, b->query_zeny());
+
+    // 綁定件拒絕放上交易欄
+    mapping bound = a->add_item_instance("Knife", ([
+        "bound": "char", "bound_account": 950100,
+        "bound_char": 950001 ]));
+    trade_d->invite_trade(a, b);
+    trade_d->accept_trade(b, a);
+    ASSERT_EQ(3, trade_d->trade_add_item(
+        a, b, "Knife", 1, bound["uid"])["code"]);
+    // 取消退回託管
+    trade_d->trade_add_item(a, b, "Jellopy", 2, 0);
+    trade_d->trade_set_zeny(a, 3000);
+    int a_zeny = a->query_zeny();
+    r = trade_d->cancel_trade(950001, a, b);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(950002, r["other"]);
+    ASSERT_EQ(5, a->query_item_count("Jellopy"));
+    ASSERT_EQ(a_zeny + 3000, a->query_zeny());
+
+    // 斷線取消：自己進待退回、對方直接退回，不遺失
+    trade_d->invite_trade(a, b);
+    trade_d->accept_trade(b, a);
+    trade_d->trade_add_item(a, b, "Jellopy", 1, 0);
+    trade_d->trade_add_item(b, a, "Red_Potion", 1, 0);
+    int notify = trade_d->on_disconnect(950001, b);
+    ASSERT_EQ(950002, notify);
+    ASSERT_EQ(3, b->query_item_count("Red_Potion"));
+    r = trade_d->claim_returns(a);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(1, r["items"]);
+    ASSERT_EQ(5, a->query_item_count("Jellopy"));
+
+    // 負重/背包檢查：b 背包塞滿時確認不過、保持鎖定可取消
+    object c = make_player(950003, 950102, "TradeC");
+    c->set_bag_capacity(1);
+    c->add_item("Jellopy", 1);
+    trade_d->invite_trade(a, c);
+    trade_d->accept_trade(c, a);
+    trade_d->trade_add_item(a, c, "Red_Potion", 1, 0);
+    trade_d->confirm_trade(a, c);
+    r = trade_d->confirm_trade(c, a);
+    ASSERT_EQ(0, r["ok"]); ASSERT_EQ(20, r["code"]);
+    trade_d->cancel_trade(950001, a, c);
+    ASSERT_EQ(7, a->query_item_count("Red_Potion"));
+
+    // ---- 露天商店 ----
+    r = trade_d->open_shop(b, "測試攤位", "prontera", 50, 50);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, trade_d->open_shop(b, "重複", "prontera",
+                                    50, 50)["code"]);
+    // 上架精煉實例 + 堆疊定價
+    r = trade_d->shop_add_item(b, "Sword", 1, sword["uid"],
+                               10000);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, b->query_item_count("Sword"));
+    r = trade_d->shop_add_item(b, "Red_Potion", 3, 0, 100);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, sizeof(trade_d->query_shop(950002)["items"]));
+    ASSERT_EQ(7, trade_d->shop_buy(b, b, 950002,
+                                   "Red_Potion", 1, 0)["code"]);
+    // 購買堆疊部分量：扣款、賣家得款扣 2% 稅、餘量留攤
+    int b_zeny = b->query_zeny();
+    r = trade_d->shop_buy(a, b, 950002, "Red_Potion", 2, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(200, r["total"]);
+    ASSERT_EQ(4, r["tax"]); ASSERT_EQ(1, r["remaining"]);
+    ASSERT_EQ(b_zeny + 196, b->query_zeny());
+    ASSERT_EQ(9, a->query_item_count("Red_Potion"));
+    // 購買實例：uid/精煉保留、售罄下架
+    r = trade_d->shop_buy(a, b, 950002, "Sword", 1,
+                          sword["uid"]);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(sword["uid"], a->instances_of("Sword")[0]["uid"]);
+    ASSERT_EQ(7, a->query_refine_uid(sword["uid"]));
+    ASSERT_EQ(1, sizeof(trade_d->query_shop(950002)["items"]));
+    ASSERT_EQ(4, trade_d->shop_buy(a, b, 950002, "Sword", 1,
+                                   sword["uid"])["code"]);
+    // zeny 不足拒絕不扣量
+    a->set_zeny(50);
+    ASSERT_EQ(5, trade_d->shop_buy(a, b, 950002,
+                                   "Red_Potion", 1, 0)["code"]);
+    a->set_zeny(100000);
+    // 收攤退回未售
+    r = trade_d->close_shop(950002, b);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, b->query_item_count("Red_Potion"));
+    ASSERT_EQ(0, trade_d->query_shop(950002));
+
+    // ---- 郵件 ----
+    // 寄實例+堆疊+zeny（手續費 100）
+    int a_zeny2 = a->query_zeny();
+    r = trade_d->send_mail(a, 950002, "TradeB", "測試信",
+                          "附件請查收", 5000, ({
+        ([ "aegis": "Sword", "count": 1, "uid": sword["uid"] ]),
+        ([ "aegis": "Red_Potion", "count": 2, "uid": 0 ]) }));
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(100, r["fee"]);
+    ASSERT_EQ(a_zeny2 - 5100, a->query_zeny());
+    ASSERT_EQ(0, a->query_item_count("Sword"));
+    int mail_id = r["mail"]["id"];
+    ASSERT_EQ(1, sizeof(trade_d->inbox(950002)));
+    ASSERT_EQ(1, trade_d->unread_count(950002));
+    ASSERT_EQ(5, trade_d->claim_mail(a, mail_id)["code"]);
+    r = trade_d->read_mail(b, mail_id);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, trade_d->unread_count(950002));
+    int b_zeny2 = b->query_zeny();
+    r = trade_d->claim_mail(b, mail_id);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(b_zeny2 + 5000, b->query_zeny());
+    ASSERT_EQ(sword["uid"], b->instances_of("Sword")[0]["uid"]);
+    ASSERT_EQ(7, b->query_refine_uid(sword["uid"]));
+    ASSERT_EQ(6, trade_d->claim_mail(b, mail_id)["code"]);
+    trade_d->delete_mail(mail_id);
+
+    // 分開領取（rodex 形狀）：先領 zeny 物品保留、不可刪/
+    // 不可退，再領物品後 claimed 成立可刪；inbox_all 含已領
+    a->add_item("Jellopy", 2);
+    r = trade_d->send_mail(a, 950002, "TradeB", "分開領",
+                          "", 700, ({
+        ([ "aegis": "Jellopy", "count": 2, "uid": 0 ]) }));
+    ASSERT_EQ(1, r["ok"]);
+    mail_id = r["mail"]["id"];
+    ASSERT_EQ(1, sizeof(trade_d->inbox_all(950002)));
+    ASSERT_EQ(0, trade_d->delete_mail(mail_id));
+    b_zeny2 = b->query_zeny();
+    int b_jellopy = b->query_item_count("Jellopy");
+    r = trade_d->claim_mail_zeny(b, mail_id);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(700, r["got"]);
+    ASSERT_EQ(b_zeny2 + 700, b->query_zeny());
+    ASSERT_EQ(b_jellopy, b->query_item_count("Jellopy"));
+    ASSERT_EQ(6, trade_d->claim_mail_zeny(b, mail_id)["code"]);
+    ASSERT_EQ(6, trade_d->return_mail(b, mail_id)["code"]);
+    ASSERT_EQ(0, trade_d->delete_mail(mail_id));
+    r = trade_d->claim_mail_items(b, mail_id);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(b_jellopy + 2, b->query_item_count("Jellopy"));
+    ASSERT_EQ(6, trade_d->claim_mail_items(b, mail_id)["code"]);
+    ASSERT_EQ(0, sizeof(trade_d->inbox(950002)));
+    ASSERT_EQ(1, sizeof(trade_d->inbox_all(950002)));
+    ASSERT_EQ(1, trade_d->delete_mail(mail_id));
+    ASSERT_EQ(0, sizeof(trade_d->inbox_all(950002)));
+    // 無附件信可直接刪
+    r = trade_d->send_mail(a, 950002, "TradeB", "純文字",
+                          "hi", 0, ({}));
+    ASSERT_EQ(1, trade_d->delete_mail(r["mail"]["id"]));
+
+    // 綁定件不可寄（NoMail/綁定檢查）、失敗不扣費不遺失
+    a_zeny2 = a->query_zeny();
+    r = trade_d->send_mail(a, 950002, "TradeB", "綁定信", "",
+                           0, ({ ([ "aegis": "Knife",
+                                    "count": 1,
+                                    "uid": bound["uid"] ]) }));
+    ASSERT_EQ(0, r["ok"]); ASSERT_EQ(3, r["code"]);
+    ASSERT_EQ(a_zeny2, a->query_zeny());
+    ASSERT_EQ(1, a->query_item_count("Knife"));
+
+    // 退信：附件原樣回寄件者
+    r = trade_d->send_mail(a, 950002, "TradeB", "退回測試",
+                          "", 1000, ({
+        ([ "aegis": "Jellopy", "count": 2, "uid": 0 ]) }));
+    mail_id = r["mail"]["id"];
+    r = trade_d->return_mail(b, mail_id);
+    ASSERT_EQ(1, r["ok"]);
+    int ret_id = r["mail"]["id"];
+    ASSERT_EQ(1, sizeof(trade_d->inbox(950001)));
+    a_zeny2 = a->query_zeny();
+    r = trade_d->claim_mail(a, ret_id);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(a_zeny2 + 1000, a->query_zeny());
+    ASSERT_EQ(5, a->query_item_count("Jellopy"));
+    trade_d->delete_mail(mail_id);
+    trade_d->delete_mail(ret_id);
+
+    // 過期自動退回寄件者
+    r = trade_d->send_mail(a, 950002, "TradeB", "過期測試",
+                          "", 500, ({}));
+    mail_id = r["mail"]["id"];
+    trade_d->set_mail_expires(mail_id, time() - 1);
+    ASSERT_EQ(0, sizeof(trade_d->inbox(950002)));
+    mixed *a_inbox = trade_d->inbox(950001);
+    ASSERT_EQ(1, sizeof(a_inbox));
+    r = trade_d->claim_mail(a, a_inbox[0]["id"]);
+    ASSERT_EQ(1, r["ok"]);
+    trade_d->delete_mail(mail_id);
+    trade_d->delete_mail(a_inbox[0]["id"]);
+    ASSERT_EQ(0, sizeof(trade_d->inbox(950001)));
+    ASSERT_EQ(0, sizeof(trade_d->inbox(950002)));
+
+    // ---- 內容深化批：離線擺攤 + 拍賣真結算 ----
+    object seller = make_player(950021, 950120, "OfflineSeller");
+    object buyer = make_player(950022, 950121, "OfflineBuyer");
+    seller->add_item("Red_Potion", 5);
+    r = trade_d->open_shop(seller, "離線小攤", "prontera", 50, 50);
+    ASSERT_EQ(1, r["ok"]);
+    r = trade_d->shop_add_item(seller, "Red_Potion", 5, 0, 100);
+    ASSERT_EQ(1, r["ok"]);
+    r = trade_d->set_shop_offline(seller, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, trade_d->query_shop(950021)["offline"]);
+    // 賣家斷線：離線攤保留
+    trade_d->on_disconnect(950021, 0);
+    ASSERT(trade_d->query_shop(950021));
+    // 買家向離線攤購買（賣家物件 0），得款扣稅進待退回
+    int buyer_zeny = buyer->query_zeny();
+    r = trade_d->shop_buy(buyer, 0, 950021, "Red_Potion", 2, 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(200, r["total"]);
+    ASSERT_EQ(buyer_zeny - 200, buyer->query_zeny());
+    ASSERT_EQ(2, buyer->query_item_count("Red_Potion"));
+    r = trade_d->claim_returns(seller);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(196, r["zeny"]);   // 200 - 2% 稅
+    // 收攤退回未售 3 瓶
+    r = trade_d->close_shop(950021, seller);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, seller->query_item_count("Red_Potion"));
+    ASSERT_EQ(0, trade_d->query_shop(950021));
+
+    // 拍賣：上架託管+上架費、出價退前手、一口價成交
+    seller->add_item("Jellopy", 3);
+    int seller_zeny = seller->query_zeny();
+    r = trade_d->auction_create(seller, "Jellopy", 3, 0,
+                                1000, 5000, 3600);
+    ASSERT_EQ(1, r["ok"]);
+    int auction_id = r["auction"]["id"];
+    ASSERT_EQ(0, seller->query_item_count("Jellopy"));
+    ASSERT_EQ(seller_zeny - 100, seller->query_zeny());
+    ASSERT_EQ(7, trade_d->auction_bid(seller, auction_id,
+                                      2000)["code"]);
+    r = trade_d->auction_bid(buyer, auction_id, 1500);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(buyer_zeny - 200 - 1500, buyer->query_zeny());
+    object bidder2 = make_player(950023, 950122, "Bidder2");
+    r = trade_d->auction_bid(bidder2, auction_id, 1550);
+    ASSERT_EQ(6, r["code"]);   // 低於最低加價
+    r = trade_d->auction_bid(bidder2, auction_id, 2000);
+    ASSERT_EQ(1, r["ok"]);
+    // 前最高出價者退回待退回佇列
+    r = trade_d->claim_returns(buyer);
+    ASSERT_EQ(1500, r["zeny"]);
+    // 一口價成交：得物、賣家得款扣 5% 稅
+    r = trade_d->auction_buyout(buyer, auction_id);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(3, buyer->query_item_count("Jellopy"));
+    r = trade_d->claim_returns(bidder2);
+    ASSERT_EQ(2000, r["zeny"]);
+    r = trade_d->claim_returns(seller);
+    ASSERT_EQ(4750, r["zeny"]);   // 5000 - 5%
+    ASSERT_EQ("sold",
+              trade_d->query_auction(auction_id)["status"]);
+    // 到期無出價退物
+    seller->add_item("Jellopy", 1);
+    r = trade_d->auction_create(seller, "Jellopy", 1, 0,
+                                500, 0, 3600);
+    int auction2 = r["auction"]["id"];
+    r = trade_d->auction_settle_expired(time() + 7200);
+    ASSERT(r["settled"] >= 1);
+    ASSERT_EQ("expired",
+              trade_d->query_auction(auction2)["status"]);
+    r = trade_d->claim_returns(seller);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, seller->query_item_count("Jellopy"));
+
+    // 提前結標：無出價拒絕（code 12）、非賣家拒絕（9）、
+    // 有出價以最高價成交進 pending
+    seller->add_item("Jellopy", 1);
+    r = trade_d->auction_create(seller, "Jellopy", 1, 0,
+                                500, 5000, 3600);
+    int auction3 = r["auction"]["id"];
+    ASSERT_EQ(12, trade_d->auction_close_early(seller,
+                                               auction3)["code"]);
+    r = trade_d->auction_bid(buyer, auction3, 800);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ("OfflineBuyer",
+              trade_d->query_auction(auction3)
+                  ["high_bidder_name"]);
+    ASSERT_EQ(9, trade_d->auction_close_early(buyer,
+                                              auction3)["code"]);
+    r = trade_d->auction_close_early(seller, auction3);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(800, r["price"]);
+    ASSERT_EQ("sold",
+              trade_d->query_auction(auction3)["status"]);
+    r = trade_d->claim_returns(buyer);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(4, buyer->query_item_count("Jellopy"));
+    r = trade_d->claim_returns(seller);
+    ASSERT_EQ(760, r["zeny"]);   // 800 - 5% 稅
+}

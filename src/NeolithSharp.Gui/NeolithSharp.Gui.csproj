@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Desktop GUI shell (Windows-first, "small globe" tray shape):
+       pick mudlib/config, start/stop/restart the driver in-process,
+       minimize to the system tray, status + log tail, Fusion-style
+       knob index for newcomers. Linux shape: the console host plus
+       docs/GUI與Android開服.md (WinForms is Windows-only; a Linux
+       tray needs a separate toolkit, not faked here). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>neolith-sharp-gui</AssemblyName>
+    <RootNamespace>NeolithSharp.Gui</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NeolithSharp\NeolithSharp.Core.csproj" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.10" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,125 @@
+// 全資料庫匯入檢查：把 resource_d 指向掛載在
+// mudlib 內的真實 rAthena 樹（root，如 "/rathena"），經
+// 各自的 Footer Imports 鏈載入
+// item_db / mob_db / skill_db / skill_tree_db / quest_db，
+// 再抽查知名資料列。由 tools/rathena_import.py 驅動，
+// 它建一次性 overlay mudlib（symlink）並為
+// "[import]" 標記行加上時間戳，計時各資料庫。
+//
+// 每個資料庫印一行 "[import] <db> rows=N"，以及
+// "[import] check <name> ok|FAIL ..." 抽查，最後以
+// exit code 0（全部 ok）或 1 關閉 driver。
+
+int failures;
+
+void check(string name, mixed got, mixed want) {
+    if (got == want)
+        write("[import] check " + name + " ok (" + got + ")\n");
+    else {
+        failures++;
+        write("[import] check " + name + " FAIL got=" + got +
+              " want=" + want + "\n");
+    }
+}
+
+void run(string root, string mode) {
+    failures = 0;
+    object resource_d = load_object("/adm/daemons/resource_d");
+    resource_d->set_root(root);
+    resource_d->set_mode(mode);
+    write("[import] root=" + root + " mode=" + mode + "\n");
+
+    write("[import] item_db start\n");
+    object item_d = load_object("/adm/daemons/item_d");
+    int items = item_d->load_yaml(root + "/db/item_db.yml");
+    write("[import] item_db rows=" + items +
+          " indexed=" + item_d->query_count() + "\n");
+
+    write("[import] mob_db start\n");
+    object mob_d = load_object("/adm/daemons/mob_d");
+    int mobs = mob_d->load_yaml(root + "/db/mob_db.yml");
+    write("[import] mob_db rows=" + mobs +
+          " indexed=" + mob_d->query_count() + "\n");
+
+    write("[import] skill_db start\n");
+    object skill_d = load_object("/adm/daemons/skill_d");
+    int skills = skill_d->load_yaml(root + "/db/skill_db.yml");
+    write("[import] skill_db rows=" + skills +
+          " indexed=" + skill_d->query_count() + "\n");
+
+    write("[import] skill_tree_db start\n");
+    int tree_entries = skill_d->load_tree_yaml(
+        root + "/db/skill_tree.yml");
+    write("[import] skill_tree_db rows=" + tree_entries +
+          " indexed=" + skill_d->query_tree_count() +
+          " entries=" + skill_d->query_tree_entry_count() + "\n");
+
+    write("[import] quest_db start\n");
+    object quest_d = load_object("/adm/daemons/quest_d");
+    int quests = quest_d->load_yaml(root + "/db/quest_db.yml");
+    write("[import] quest_db rows=" + quests +
+          " indexed=" + quest_d->query_count() + "\n");
+
+    // 對照長期穩定的 rAthena 數值抽查（Renewal）。
+    mapping potion = item_d->query_item(501);
+    check("item 501 aegis", potion && potion["aegis"], "Red_Potion");
+    check("item 501 buy", potion && potion["buy"], 10);
+    check("item 501 sell (Buy/2 default)", potion && potion["sell"], 5);
+    mapping jellopy = item_d->query_by_aegis("Jellopy");
+    check("item Jellopy id", jellopy && jellopy["id"], 909);
+    mapping poring = mob_d->query_mob(1002);
+    check("mob 1002 aegis", poring && poring["aegis"], "PORING");
+    check("mob 1002 hp", poring && poring["hp"], 55);
+    check("mob 1002 base_exp", poring && poring["base_exp"], 150);
+    check("mob 1002 drops", poring && sizeof(poring["drops"]), 8);
+    check("mob 1002 drop0", poring && poring["drops"][0]["item"],
+          "Jellopy");
+    check("mob 1002 drop0 rate", poring && poring["drops"][0]["rate"],
+          7000);
+    mapping basic = skill_d->query_by_name("NV_BASIC");
+    check("skill NV_BASIC max_level", basic && basic["max_level"], 9);
+    mapping bash = skill_d->query_by_name("SM_BASH");
+    check("skill SM_BASH max_level", bash && bash["max_level"], 10);
+    check("skill SM_BASH sp_cost", bash && bash["sp_cost"], 8);
+    mapping magnum = skill_d->query_tree_entry("Swordman", "SM_MAGNUM");
+    check("tree Swordman SM_MAGNUM max_level",
+          magnum && magnum["max_level"], 10);
+    check("tree SM_MAGNUM requires SM_BASH",
+          magnum && sizeof(magnum["requires"]) &&
+          magnum["requires"][0]["name"], "SM_BASH");
+    check("tree SM_MAGNUM requires level",
+          magnum && sizeof(magnum["requires"]) &&
+          magnum["requires"][0]["level"], 5);
+    // Inherit：Swordman 學 Novice 的 NV_BASIC，但 Exclude 項目
+    // （NV_TRICKDEAD）仍留在 Novice
+    check("tree Swordman inherits NV_BASIC",
+          skill_d->query_tree_entry("Swordman", "NV_BASIC") &&
+          skill_d->query_tree_entry("Swordman", "NV_BASIC")
+              ["max_level"], 9);
+    check("tree Swordman excludes NV_TRICKDEAD",
+          skill_d->query_tree_entry("Swordman", "NV_TRICKDEAD"), 0);
+    mapping pneuma = skill_d->query_tree_entry("Acolyte", "AL_PNEUMA");
+    check("tree Acolyte AL_PNEUMA max_level",
+          pneuma && pneuma["max_level"], 1);
+    check("skill SM_MAGNUM splash_range",
+          skill_d->query_splash_range(
+              skill_d->query_by_name("SM_MAGNUM")), 2);
+    check("skill SM_MAGNUM target kind",
+          skill_d->query_target_kind(
+              skill_d->query_by_name("SM_MAGNUM")), "splash");
+    check("skill AL_PNEUMA target kind",
+          skill_d->query_target_kind(
+              skill_d->query_by_name("AL_PNEUMA")), "ground");
+    mapping quest = quest_d->query_quest(1100);
+    check("quest 1100 title", quest && quest["title"],
+          "Solo in the Sphinx Dungeon!");
+    check("quest 1100 target mob",
+          quest && sizeof(quest["targets"]) &&
+          quest["targets"][0]["mob"], "ZEROM");
+    check("quest 1100 target count",
+          quest && sizeof(quest["targets"]) &&
+          quest["targets"][0]["count"], 20);
+
+    write("[import] done failures=" + failures + "\n");
+    shutdown(failures ? 1 : 0);
+}

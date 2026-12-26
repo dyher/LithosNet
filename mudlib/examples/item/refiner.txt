@@ -1,0 +1,18 @@
+// 範例：精煉師（裝備檢查 + 精煉；不自動載入）
+// 學到的指令：getequipid / getequiprefinerycnt /
+// successrefitem / mes / close
+prontera,160,180,4	script	精煉師#範例	4_M_DWARF,{
+	mes "[精煉師]";
+	if (getequipid(EQI_HAND_R) == -1) {
+		mes "先裝備武器再來吧。";
+		close;
+	}
+	mes "目前精煉值 +" + getequiprefinerycnt(EQI_HAND_R) + "。";
+	mes "要試著精煉嗎？";
+	next;
+	if (select("精煉:取消") == 2) close;
+	successrefitem EQI_HAND_R;
+	mes "[精煉師]";
+	mes "完成了！";
+	close;
+}

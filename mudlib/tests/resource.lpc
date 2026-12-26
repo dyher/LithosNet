@@ -1,0 +1,394 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 通用資源匯入 efun（MMORPG.md）：table / YAML / kv / grid。
+// driver 只解析結構；欄位名稱/型別與 grid layout
+// 為 LPC 選項，故同一引擎讀任何遊戲資料檔。
+void do_tests() {
+    // ---- table：一般 CSV -> 字串 array 的 array ----
+    mixed *rows = mmorpg_parse_table("1002,PORING,55\n1001,SCORPION,1107\n");
+    ASSERT_EQ(2, sizeof(rows));
+    ASSERT_EQ(({ "1002", "PORING", "55" }), rows[0]);
+    ASSERT_EQ(({ "1001", "SCORPION", "1107" }), rows[1]);
+    // trim 預設開、空行跳過、容忍 CRLF
+    rows = mmorpg_parse_table(" a , b \r\n\r\n c , d \r\n");
+    ASSERT_EQ(({ "a", "b" }), rows[0]);
+    ASSERT_EQ(({ "c", "d" }), rows[1]);
+    // trim 關保留空格
+    rows = mmorpg_parse_table(" a , b \n", ([ "trim": 0 ]));
+    ASSERT_EQ(({ " a ", " b " }), rows[0]);
+    // 經 delimiter 的 TSV
+    rows = mmorpg_parse_table("a\tb\tc\n1\t2\t3\n", ([ "delimiter": "\t" ]));
+    ASSERT_EQ(({ "1", "2", "3" }), rows[1]);
+    // 引號欄位：內含 delimiter、"" escape、內嵌換行
+    rows = mmorpg_parse_table("\"a,b\",\"say \"\"hi\"\"\",plain\n\"two\nlines\",x,y\n");
+    ASSERT_EQ(({ "a,b", "say \"hi\"", "plain" }), rows[0]);
+    ASSERT_EQ("two\nlines", rows[1][0]);
+    // 舊 rAthena txt 形狀：無 header、// 註解、typed 欄位
+    rows = mmorpg_parse_table(
+        "//Id,Name,Hp,Rate,Tradeable\n" +
+        "1002,PORING,55,0.5,yes\n" +
+        "// a comment line\n" +
+        "1001,SCORPION,,2,no\n",
+        ([ "comment": "//",
+           "columns": ({
+               ([ "name": "Id", "type": "int" ]),
+               "Name",
+               ([ "name": "Hp", "type": "int" ]),
+               ([ "name": "Rate", "type": "float" ]),
+               ([ "name": "Tradeable", "type": "bool" ]),
+           }) ]));
+    ASSERT_EQ(2, sizeof(rows));
+    ASSERT_EQ(1002, rows[0]["Id"]);
+    ASSERT_EQ("PORING", rows[0]["Name"]);
+    ASSERT_EQ(55, rows[0]["Hp"]);
+    ASSERT_EQ(1, rows[0]["Tradeable"]);
+    ASSERT_EQ(0, rows[1]["Hp"]);        // 空 int -> 0
+    ASSERT_EQ(0, rows[1]["Tradeable"]); // "no" -> 0
+    // header 列提供名稱；欄位只提供型別
+    rows = mmorpg_parse_table("Id,Name,Hp\n1002,Poring,55\n",
+        ([ "header": 1,
+           "columns": ({ ([ "type": "int" ]), "Name", ([ "type": "int" ]) }) ]));
+    ASSERT_EQ(1, sizeof(rows));
+    ASSERT_EQ(1002, rows[0]["Id"]);
+    ASSERT_EQ("Poring", rows[0]["Name"]);
+    ASSERT_EQ(55, rows[0]["Hp"]);
+    // 只有 header：全字串；skip 丟棄實體 preamble 行
+    rows = mmorpg_parse_table("junk line\nanother\nId,Name\n1,x\n",
+        ([ "skip": 2, "header": 1 ]));
+    ASSERT_EQ("x", rows[0]["Name"]);
+    // bool 拼法與 hex int；空 float -> 0
+    rows = mmorpg_parse_table("true,FALSE,0x10,\n",
+        ([ "columns": ({
+            ([ "name": "a", "type": "bool" ]),
+            ([ "name": "b", "type": "bool" ]),
+            ([ "name": "c", "type": "int" ]),
+            ([ "name": "d", "type": "float" ]),
+        }) ]));
+    ASSERT_EQ(1, rows[0]["a"]);
+    ASSERT_EQ(0, rows[0]["b"]);
+    ASSERT_EQ(16, rows[0]["c"]);
+    ASSERT_EQ(0, rows[0]["d"]);
+    // table 錯誤：欄位計數（含行號）、壞 typed 值、
+    // 未終止引號、未知選項、重複欄位
+    string err = catch(mmorpg_parse_table("a,b\n1,2,3\n"));
+    ASSERT(err);
+    ASSERT_EQ(1, strsrch(err, "line 2") >= 0);
+    ASSERT(catch(mmorpg_parse_table("x\n",
+        ([ "columns": ({ ([ "name": "n", "type": "int" ]) }) ]))));
+    ASSERT(catch(mmorpg_parse_table("\"unterminated\n")));
+    ASSERT(catch(mmorpg_parse_table("a\n", ([ "bogus": 1 ]))));
+    ASSERT(catch(mmorpg_parse_table("a,a\n1,2\n", ([ "header": 1 ]))));
+    ASSERT(catch(mmorpg_parse_table("a,b\n", ([ "delimiter": ",," ]))));
+
+    // ---- table nested_delimiters: auriga item_db { script } 欄 ----
+    // 大括號內逗號不切欄；巢狀大括號、引號內大括號、空 {} 皆可
+    rows = mmorpg_parse_table(
+        "501,Red_Potion,{ itemheal rand(45,65),0; },{ bonus bStr,1; },{}" + "\n" +
+        "1201,Sword,{ if (1) { bonus bAtk,5; } mes \"}\"; },{},{}" + "\n",
+        ([ "comment": "//", "nested_delimiters": "{}" ]));
+    ASSERT_EQ(2, sizeof(rows));
+    ASSERT_EQ(5, sizeof(rows[0]));
+    ASSERT_EQ("{ itemheal rand(45,65),0; }", rows[0][2]);
+    ASSERT_EQ("{ bonus bStr,1; }", rows[0][3]);
+    ASSERT_EQ("{}", rows[0][4]);
+    ASSERT_EQ("{ if (1) { bonus bAtk,5; } mes \"}\"; }", rows[1][2]);
+    // auriga 形狀整列（位置式欄位 + 末三欄 script）：欄數正確
+    rows = mmorpg_parse_table(
+        "501,Red_Potion,紅色藥水,0,50,25,70,0,0,0,0,4294967295,2," +
+        "0,0,0,0,1,{ itemheal rand(45,65),0; },{},{}\n",
+        ([ "nested_delimiters": "{}" ]));
+    ASSERT_EQ(21, sizeof(rows[0]));
+    ASSERT_EQ("{ itemheal rand(45,65),0; }", rows[0][18]);
+    // 多組配對 "{}[]":中括號內逗號同樣不切；跨行巢狀保留換行
+    rows = mmorpg_parse_table("a,[1,2],{x,\ny},b\n",
+        ([ "nested_delimiters": "{}[]" ]));
+    ASSERT_EQ(({ "a", "[1,2]", "{x,\ny}", "b" }), rows[0]);
+    // 未啟用時維持原行為（大括號內逗號照切）
+    rows = mmorpg_parse_table("{a,b},c\n");
+    ASSERT_EQ(3, sizeof(rows[0]));
+    // 錯誤：未閉合、未配對關閉、跨種類錯配、引號未閉合、壞選項值
+    ASSERT(catch(mmorpg_parse_table("a,{b,c\n",
+        ([ "nested_delimiters": "{}" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,b},c\n",
+        ([ "nested_delimiters": "{}" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,{[}],b\n",
+        ([ "nested_delimiters": "{}[]" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,{ mes \"x; },b\n",
+        ([ "nested_delimiters": "{}" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,b\n",
+        ([ "nested_delimiters": "{" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,b\n",
+        ([ "nested_delimiters": ",}" ]))));
+    ASSERT(catch(mmorpg_parse_table("a,b\n",
+        ([ "nested_delimiters": "{{" ]))));
+
+    // ---- YAML：rAthena db 形狀（Header/Body、巢狀 Drops/Modes）----
+    mapping doc = mmorpg_parse_yaml(
+        "# Monster Database\n" +
+        "Header:\n" +
+        "  Type: MOB_DB\n" +
+        "  Version: 3\n" +
+        "Body:\n" +
+        "  - Id: 1002\n" +
+        "    AegisName: PORING\n" +
+        "    Name: Poring\n" +
+        "    Hp: 55\n" +
+        "    Ai: 02\n" +
+        "    Modes:\n" +
+        "      Detector: true\n" +
+        "    Drops:\n" +
+        "      - Item: Jellopy\n" +
+        "        Rate: 7000\n" +
+        "      - Item: Apple # trailing comment\n" +
+        "        Rate: 150\n" +
+        "        StealProtected: false\n" +
+        "  - Id: 1001\n" +
+        "    AegisName: SCORPION\n" +
+        "Footer:\n" +
+        "  Imports:\n" +
+        "  - Path: db/import/mob_db.yml\n");
+    ASSERT_EQ("MOB_DB", doc["Header"]["Type"]);
+    ASSERT_EQ(3, doc["Header"]["Version"]);
+    ASSERT_EQ(2, sizeof(doc["Body"]));
+    mapping poring = doc["Body"][0];
+    ASSERT_EQ(1002, poring["Id"]);
+    ASSERT_EQ("PORING", poring["AegisName"]);
+    ASSERT_EQ(55, poring["Hp"]);
+    ASSERT_EQ("02", poring["Ai"]); // 前導零維持字串
+    ASSERT_EQ(1, poring["Modes"]["Detector"]);
+    ASSERT_EQ(2, sizeof(poring["Drops"]));
+    ASSERT_EQ("Jellopy", poring["Drops"][0]["Item"]);
+    ASSERT_EQ(7000, poring["Drops"][0]["Rate"]);
+    ASSERT_EQ("Apple", poring["Drops"][1]["Item"]);
+    ASSERT_EQ(0, poring["Drops"][1]["StealProtected"]);
+    ASSERT_EQ("SCORPION", doc["Body"][1]["AegisName"]);
+    // 父 key 自身 indent 的 block sequence（上方 Footer/Imports）
+    ASSERT_EQ("db/import/mob_db.yml", doc["Footer"]["Imports"][0]["Path"]);
+
+    // scalar 推論：hex、float、exponent、null、quoted、plain
+    doc = mmorpg_parse_yaml(
+        "hex: 0x0064\n" +
+        "neg: -12\n" +
+        "ratio: 0.5\n" +
+        "sci: 1.5e3\n" +
+        "nothing: ~\n" +
+        "also_nothing:\n" +
+        "quoted: \"a: b # not a comment\"\n" +
+        "single: 'it''s'\n" +
+        "plain: hello world\n" +
+        "yes_is_string: yes\n");
+    ASSERT_EQ(100, doc["hex"]);
+    ASSERT_EQ(-12, doc["neg"]);
+    ASSERT_EQ(1, doc["ratio"] > 0.49 && doc["ratio"] < 0.51);
+    ASSERT_EQ(1, doc["sci"] > 1499.0 && doc["sci"] < 1501.0);
+    ASSERT_EQ(0, doc["nothing"]);
+    ASSERT_EQ(0, doc["also_nothing"]);
+    ASSERT_EQ("a: b # not a comment", doc["quoted"]);
+    ASSERT_EQ("it's", doc["single"]);
+    ASSERT_EQ("hello world", doc["plain"]);
+    ASSERT_EQ("yes", doc["yes_is_string"]);
+
+    // block scalar：literal |、folded >、strip chomping |-
+    doc = mmorpg_parse_yaml(
+        "Script: |\n" +
+        "  mes \"hi\";\n" +
+        "  close;\n" +
+        "Folded: >\n" +
+        "  one two\n" +
+        "  three\n" +
+        "\n" +
+        "  four\n" +
+        "Stripped: |-\n" +
+        "  no newline\n" +
+        "After: 1\n");
+    ASSERT_EQ("mes \"hi\";\nclose;\n", doc["Script"]);
+    ASSERT_EQ("one two three\nfour\n", doc["Folded"]);
+    ASSERT_EQ("no newline", doc["Stripped"]);
+    ASSERT_EQ(1, doc["After"]);
+
+    // flow collection、巢狀；頂層 list 與 scalar 文件
+    doc = mmorpg_parse_yaml("list: [1, two, 3.5, [4], {k: v}]\nempty: []\nmap: {}\n");
+    ASSERT_EQ(1, doc["list"][0]);
+    ASSERT_EQ("two", doc["list"][1]);
+    ASSERT_EQ(4, doc["list"][3][0]);
+    ASSERT_EQ("v", doc["list"][4]["k"]);
+    ASSERT_EQ(0, sizeof(doc["empty"]));
+    ASSERT_EQ(0, sizeof(doc["map"]));
+    mixed *top = mmorpg_parse_yaml("- a\n- b\n- - nested\n  - list\n");
+    ASSERT_EQ("a", top[0]);
+    ASSERT_EQ(({ "nested", "list" }), top[2]);
+    ASSERT_EQ(42, mmorpg_parse_yaml("42\n"));
+    ASSERT_EQ(0, mmorpg_parse_yaml("# only a comment\n"));
+    // 重複 key：後者勝；容忍文件標記
+    doc = mmorpg_parse_yaml("---\na: 1\na: 2\n...\n");
+    ASSERT_EQ(2, doc["a"]);
+    // YAML 錯誤：壞 indent、tab indent、anchor、depth cap、flow junk
+    err = catch(mmorpg_parse_yaml("a:\n  b: 1\n c: 2\n"));
+    ASSERT(err);
+    ASSERT_EQ(1, strsrch(err, "line 3") >= 0);
+    ASSERT(catch(mmorpg_parse_yaml("a:\n\tb: 1\n")));
+    ASSERT(catch(mmorpg_parse_yaml("a: &anchor 1\n")));
+    ASSERT(catch(mmorpg_parse_yaml("a:\n  b:\n    c: 1\n",
+        ([ "max_depth": 1 ]))));
+    ASSERT(catch(mmorpg_parse_yaml("a: [1, 2\n")));
+    ASSERT(catch(mmorpg_parse_yaml("a: 1\n", ([ "bogus": 1 ]))));
+
+    // ---- kv / INI ----
+    doc = mmorpg_parse_kv(
+        "# server config\n" +
+        "; also a comment\n" +
+        "name = prontera\n" +
+        "port = 5121\n" +
+        "ratio = 0.5\n" +
+        "pvp = true\n" +
+        "motd = \"welcome: traveler\"\n" +
+        "[rates]\n" +
+        "exp = 100\n" +
+        "drop = 50\n" +
+        "[rates]\n" +
+        "exp = 200\n");
+    ASSERT_EQ("prontera", doc["name"]);
+    ASSERT_EQ(5121, doc["port"]);
+    ASSERT_EQ(1, doc["pvp"]);
+    ASSERT_EQ("welcome: traveler", doc["motd"]);
+    ASSERT_EQ(200, doc["rates"]["exp"]); // 重複 section 合併、後者勝
+    ASSERT_EQ(50, doc["rates"]["drop"]);
+    // colon 分隔符；值可再含分隔符
+    doc = mmorpg_parse_kv("url: http://example.com\n",
+        ([ "separator": ":" ]));
+    ASSERT_EQ("http://example.com", doc["url"]);
+    // sections 關：section header 為錯誤；缺分隔符亦然
+    ASSERT(catch(mmorpg_parse_kv("[x]\na = 1\n", ([ "sections": 0 ]))));
+    err = catch(mmorpg_parse_kv("a = 1\njust words\n"));
+    ASSERT(err);
+    ASSERT_EQ(1, strsrch(err, "line 2") >= 0);
+    ASSERT(catch(mmorpg_parse_kv("a = 1\n", ([ "bogus": 1 ]))));
+
+    // ---- grid：純以選項描述的 GAT 式 layout ----
+    // magic(6) + u32le w + u32le h + 4x3 個 20 bytes cell、type 在前。
+    buffer gat = mmorpg_pack("<BBBBBBII", 71, 82, 65, 84, 1, 2, 4, 3);
+    int *types = ({ 0, 1, 0, 5, 0, 1, 0, 0, 0, 0, 0, 1 });
+    int ti;
+    for (ti = 0; ti < sizeof(types); ti++)
+        gat += mmorpg_pack("<B", types[ti]) + allocate_buffer(19);
+    mapping grid = mmorpg_parse_grid(gat,
+        ([ "header_bytes": 14, "width_offset": 6, "height_offset": 10,
+           "cell_bytes": 20, "blocked_values": ({ 1, 5 }) ]));
+    ASSERT_EQ(4, grid["width"]);
+    ASSERT_EQ(3, grid["height"]);
+    ASSERT_EQ(4, grid["blocked"]);
+    ASSERT_EQ(12, sizeof(grid["cells"]));
+    ASSERT_EQ(5, grid["cells"][3]);
+    // 相同選項經 mmorpg_map_load format "grid" 建地圖
+    mmorpg_reset();
+    mapping minfo = mmorpg_map_load("gatmap", gat,
+        ([ "format": "grid", "header_bytes": 14, "width_offset": 6,
+           "height_offset": 10, "cell_bytes": 20,
+           "blocked_values": ({ 1, 5 }) ]));
+    ASSERT_EQ(4, minfo["width"]);
+    ASSERT_EQ(4, minfo["blocked"]);
+    ASSERT_EQ(1, mmorpg_map_blocked("gatmap", 1, 0));
+    ASSERT_EQ(1, mmorpg_map_blocked("gatmap", 3, 0)); // type 5
+    ASSERT_EQ(0, mmorpg_map_blocked("gatmap", 0, 0));
+    ASSERT_EQ(1, mmorpg_map_blocked("gatmap", 3, 2));
+    // 預設：u32le dims 在 0/4、header 緊隨其後、1-byte cell、
+    // blocked ({1})；flip_y 將列鏡射進地圖座標
+    buffer raw = mmorpg_pack("<II", 2, 2) + mmorpg_pack("<BBBB", 1, 0, 0, 0);
+    grid = mmorpg_parse_grid(raw);
+    ASSERT_EQ(1, grid["blocked"]);
+    ASSERT_EQ(1, grid["cells"][0]);
+    grid = mmorpg_parse_grid(raw, ([ "flip_y": 1 ]));
+    ASSERT_EQ(0, grid["cells"][0]);
+    ASSERT_EQ(1, grid["cells"][2]); // 檔案列 0 現為底列
+    // 自訂 offset 的 u16be 維度、cell 內 type byte
+    buffer be = mmorpg_pack(">HH", 2, 1) + mmorpg_pack("<BBBB", 9, 1, 9, 0);
+    grid = mmorpg_parse_grid(be,
+        ([ "dim_type": "u16be", "height_offset": 2, "header_bytes": 4,
+           "cell_bytes": 2,
+           "type_offset": 1 ]));
+    ASSERT_EQ(2, grid["width"]);
+    ASSERT_EQ(1, grid["blocked"]);
+    ASSERT_EQ(1, grid["cells"][0]);
+    // grid 錯誤：大小不符、零維度、壞 dim_type、
+    // type_offset 在 cell 外、無 format "grid" 的 grid 選項
+    ASSERT(catch(mmorpg_parse_grid(raw + allocate_buffer(1))));
+    ASSERT(catch(mmorpg_parse_grid(raw[0..9])));
+    ASSERT(catch(mmorpg_parse_grid(mmorpg_pack("<II", 0, 2))));
+    ASSERT(catch(mmorpg_parse_grid(raw, ([ "dim_type": "u8" ]))));
+    ASSERT(catch(mmorpg_parse_grid(raw, ([ "type_offset": 1 ]))));
+    ASSERT(catch(mmorpg_parse_grid(raw, ([ "blocked_values": ({ 300 }) ]))));
+    ASSERT(catch(mmorpg_map_load("bad", raw, ([ "cell_bytes": 2 ]))));
+    ASSERT(catch(mmorpg_map_load("bad", raw,
+        ([ "format": "grid", "blocked_chars": "#" ]))));
+    mmorpg_reset();
+
+    // ---- YAML imports：遞迴跟隨、mode 過濾、merge ----
+    // base "file"：import 路徑在匯入檔案旁解析。
+    // Renewal 保留、Prerenewal 丟棄、缺失跳過；Body 列
+    // 先自身再依序 import 串接（a，再 a 的 c）。
+    mapping rep = mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "modes": ({ "Renewal" }),
+           "missing": "skip", "report": 1 ]));
+    mixed *body = rep["doc"]["Body"];
+    ASSERT_EQ(4, sizeof(body));
+    ASSERT_EQ("own", body[0]["Name"]);
+    ASSERT_EQ("from_a", body[1]["Name"]);
+    ASSERT_EQ("from_c", body[2]["Name"]);
+    ASSERT_EQ("c_overrides_a", body[3]["Name"]); // 較後列、相同 Id 2
+    ASSERT_EQ(3, sizeof(rep["files"]));          // main、a、c
+    ASSERT_EQ(2, sizeof(rep["skipped"]));        // b（mode）、missing
+    // 無 modes 選項：每個 mode 都跟隨
+    mapping doc2 = mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "missing": "skip" ]));
+    ASSERT_EQ(5, sizeof(doc2["Body"]));
+    // missing 預設錯誤；imports:0 只解析該一檔
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "modes": ({ "Renewal" }) ]))));
+    mapping doc3 = mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "imports": 0 ]));
+    ASSERT_EQ(1, sizeof(doc3["Body"]));
+    // base "root"（預設）：路徑自 mudlib root 解析；
+    // "root" 選項把資源樹掛在前綴下
+    mapping doc4 = mmorpg_parse_yaml_file(
+        "/tests/import_fixtures/root_main.yml");
+    ASSERT_EQ(2, sizeof(doc4["Body"]));
+    ASSERT_EQ("from_b", doc4["Body"][1]["Name"]);
+    mapping doc5 = mmorpg_parse_yaml_file(
+        "/tests/import_fixtures/mounted_main.yml",
+        ([ "root": "/tests" ]));
+    ASSERT_EQ(2, sizeof(doc5["Body"]));
+    ASSERT_EQ("from_b", doc5["Body"][1]["Name"]);
+    // merge 策略：override 取代 array、keep 保留自身
+    mapping doc6 = mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "modes": ({ "Renewal" }), "missing": "skip",
+           "merge": "override" ]));
+    ASSERT_EQ(2, sizeof(doc6["Body"])); // c 的 Body 取代 a 的，再 main 的
+    mapping doc7 = mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "modes": ({ "Renewal" }), "missing": "skip",
+           "merge": "keep" ]));
+    ASSERT_EQ(1, sizeof(doc7["Body"]));
+    ASSERT_EQ("own", doc7["Body"][0]["Name"]);
+    // cycle 偵測命名鏈；depth cap 拋出
+    string cyc = catch(mmorpg_parse_yaml_file(
+        "/tests/import_fixtures/cycle1.yml", ([ "base": "file" ])));
+    ASSERT(cyc);
+    ASSERT(strsrch(cyc, "cycle") >= 0);
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "file", "missing": "skip", "max_import_depth": 1 ]))));
+    // diamond imports 預設 dedupe、dedupe:0 載兩次
+    mapping doc8 = mmorpg_parse_yaml_file("/tests/import_fixtures/d_main.yml",
+        ([ "base": "file" ]));
+    ASSERT_EQ(4, sizeof(doc8["Body"])); // 30,31,33,32（leaf 一次）
+    mapping doc9 = mmorpg_parse_yaml_file("/tests/import_fixtures/d_main.yml",
+        ([ "base": "file", "dedupe": 0 ]));
+    ASSERT_EQ(5, sizeof(doc9["Body"]));
+    // 錯誤：缺頂層檔案、壞選項值、未知選項
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/nope.yml")));
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "base": "sideways" ]))));
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "merge": "smush" ]))));
+    ASSERT(catch(mmorpg_parse_yaml_file("/tests/import_fixtures/main.yml",
+        ([ "bogus": 1 ]))));
+}

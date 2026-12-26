@@ -1,0 +1,183 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// node_d（伺服器間頻道）：registry 路由、通用 topic
+// 分發、一次性 handoff token 生命週期，在
+// process 內演練（single/coordinator-local 路徑）。雙 process
+// 形狀由 tools/mmorpg_node_e2e.py 涵蓋。
+
+mapping got_msg;
+mapping got_ack;
+
+void on_test_topic(mapping payload) { got_msg = payload; }
+void on_ack(mapping data) { got_ack = data; }
+
+void do_tests() {
+    object node_d = load_object("/adm/daemons/node_d");
+    got_msg = 0;
+    got_ack = 0;
+
+    // 單 process 預設：全部本機、頻道停用
+    node_d->configure(([ "role": "single", "name": "single",
+                         "maps": ({ "prontera", "prt_fild08" }),
+                         "map_port": 15121 ]));
+    ASSERT_EQ(0, node_d->channel_enabled());
+    ASSERT_EQ(1, node_d->route_for_map("prt_fild08")["local"]);
+    ASSERT_EQ(1, node_d->owns_map("prontera"));
+
+    // 通用 topic 路由到已註冊 LPC handler
+    node_d->register_handler("test_topic", this_object(),
+                             "on_test_topic");
+    ASSERT_EQ(1, node_d->send_message("single", "test_topic",
+                                      ([ "n": 42 ])));
+    ASSERT_EQ(42, got_msg["n"]);
+
+    // handoff prepare -> ack -> 一次性 consume
+    mapping snapshot = ([
+        "account_id": 2000001,
+        "char": ([ "char_id": 150001, "name": "Hero",
+                   "map": "prt_fild08", "x": 50, "y": 90 ]),
+        "account_vars": ([ "seen": 1 ]),
+        "map": "prt_fild08", "x": 50, "y": 90,
+    ]);
+    string id = node_d->request_handoff(snapshot, this_object(),
+                                        "on_ack", ([ "conn": 7 ]));
+    ASSERT(id != 0);
+    ASSERT_EQ(1, got_ack["ok"]);
+    ASSERT_EQ(15121, got_ack["map_port"]);
+    ASSERT_EQ(7, got_ack["conn"]);
+    string token = got_ack["token"];
+    ASSERT(sizeof(token) == 32);
+    // 錯誤 char/account 不能 consume，且嘗試會燒掉它
+    ASSERT_EQ(0, node_d->consume_token(token, 2000001, 999));
+    ASSERT_EQ(0, node_d->consume_token(token, 2000001, 150001));
+
+    got_ack = 0;
+    node_d->request_handoff(snapshot, this_object(), "on_ack", ([]));
+    mapping snap = node_d->consume_token(got_ack["token"],
+                                         2000001, 150001);
+    ASSERT(mapp(snap));
+    ASSERT_EQ("prt_fild08", snap["map"]);
+    ASSERT_EQ(1, snap["account_vars"]["seen"]);
+    // 一次性：第二次 consume 失敗
+    ASSERT_EQ(0, node_d->consume_token(got_ack["token"],
+                                       2000001, 150001));
+    ASSERT_EQ(0, node_d->consume_token("", 2000001, 150001));
+    ASSERT_EQ(0, node_d->consume_token("nope", 2000001, 150001));
+
+    // coordinator 路由：自己的 map 本機、未註冊 map 無處去
+    node_d->configure(([ "role": "coordinator", "name": "coord",
+                         "maps": ({ "prontera" }),
+                         "map_port": 15122, "secret": "s" ]));
+    ASSERT_EQ(1, node_d->channel_enabled());
+    ASSERT_EQ(1, node_d->route_for_map("prontera")["local"]);
+    ASSERT_EQ(0, node_d->route_for_map("prt_fild08"));
+    ASSERT_EQ(0, node_d->request_handoff(snapshot, this_object(),
+                                         "on_ack", ([])));
+
+    // ---- topic 路由表（guild/party/family/pet/woe）----
+    mapping routes = node_d->topic_routes();
+    ASSERT_EQ("coordinator", routes["social_guild"]["scope"]);
+    ASSERT_EQ("coordinator", routes["social_party"]["scope"]);
+    ASSERT_EQ("coordinator", routes["social_family"]["scope"]);
+    ASSERT_EQ("coordinator", routes["woe_castle"]["scope"]);
+    ASSERT_EQ("broadcast", routes["social_sync"]["scope"]);
+    ASSERT_EQ("broadcast", routes["guild_chat"]["scope"]);
+    ASSERT_EQ("broadcast", routes["party_chat"]["scope"]);
+    ASSERT_EQ("broadcast", routes["family_event"]["scope"]);
+    ASSERT_EQ("broadcast", routes["pet_sync"]["scope"]);
+    ASSERT_EQ("broadcast", routes["woe_sync"]["scope"]);
+    ASSERT_EQ("map_owner", routes["pet_event"]["scope"]);
+    ASSERT_EQ(1, routes["social_sync"]["queueable"]);
+    ASSERT_EQ(0, routes["guild_chat"]["queueable"]);
+
+    // ---- envelope dedup + per-origin sequence ----
+    node_d->reset_routing_state();
+    got_msg = 0;
+    mapping env = ([ "n": 1, "_msg_id": "nodeX-1-1",
+                     "_origin": "nodeX", "_seq": 1 ]);
+    ASSERT_EQ(1, node_d->dispatch("test_topic", env));
+    ASSERT_EQ(1, got_msg["n"]);
+    ASSERT_EQ(0, node_d->dispatch("test_topic", env));
+    ASSERT_EQ(1, node_d->query_stats()["duplicate"]);
+    // seq 1 -> 4：記錄缺口 2，仍送達
+    ASSERT_EQ(1, node_d->dispatch("test_topic",
+        ([ "n": 4, "_msg_id": "nodeX-4-1",
+           "_origin": "nodeX", "_seq": 4 ])));
+    ASSERT_EQ(2, node_d->query_stats()["gap"]);
+    // 遲到 seq 3 帶新 id：亂序、送達
+    ASSERT_EQ(1, node_d->dispatch("test_topic",
+        ([ "n": 3, "_msg_id": "nodeX-3-1",
+           "_origin": "nodeX", "_seq": 3 ])));
+    ASSERT_EQ(1, node_d->query_stats()["out_of_order"]);
+    ASSERT_EQ(3, got_msg["n"]);
+
+    // ---- routed send：coordinator scope + broadcast local ----
+    mapping routed = node_d->send_topic("woe_castle",
+        ([ "op": "status" ]));
+    ASSERT_EQ(1, routed["ok"]);
+    ASSERT_EQ(1, routed["code"]);
+    ASSERT_EQ("local", routed["state"]);
+    got_msg = 0;
+    routed = node_d->broadcast("test_topic", ([ "n": 7 ]));
+    ASSERT_EQ(1, routed["code"]);
+    ASSERT_EQ(7, got_msg["n"]);
+    ASSERT(got_msg["_msg_id"]);
+    ASSERT_EQ("coord", got_msg["_origin"]);
+
+    // ---- presence registry + char/map route 狀態 ----
+    node_d->register_presence(150001, "prontera");
+    ASSERT_EQ("local", node_d->route_for_char(150001)["state"]);
+    node_d->apply_presence(([ "op": "online",
+                              "char_id": 150002,
+                              "map": "prt_fild08",
+                              "node": "nodeX" ]));
+    ASSERT_EQ("remote", node_d->route_for_char(150002)["state"]);
+    node_d->apply_presence(([ "op": "offline",
+                              "char_id": 150002 ]));
+    ASSERT_EQ("down", node_d->route_for_char(150002)["state"]);
+    ASSERT_EQ("unknown", node_d->route_for_char(999999)["state"]);
+    ASSERT_EQ("unknown", node_d->route_status("prt_fild08")
+        ["state"]);
+    ASSERT_EQ("local", node_d->route_status("prontera")["state"]);
+    ASSERT_EQ(0, sizeof(node_d->query_fresh_nodes()));
+    ASSERT_EQ(0, node_d->prune_stale_nodes());
+
+    // ---- map node link-down 降級 ----
+    node_d->configure(([ "role": "map", "name": "map1",
+                         "maps": ({ "prt_fild08" }),
+                         "map_port": 15123, "secret": "s",
+                         "peer_host": "127.0.0.1",
+                         "peer_port": 15124 ]));
+    node_d->reset_routing_state();
+    // 可排隊 authority op 排隊而非丟棄
+    routed = node_d->send_topic("social_guild",
+        ([ "op": "guild_query", "guild_id": 1 ]));
+    ASSERT_EQ(2, routed["code"]);
+    ASSERT_EQ("down", routed["state"]);
+    ASSERT_EQ(1, node_d->query_outbox_size());
+    ASSERT_EQ(1, node_d->query_stats()["queued"]);
+    // link 仍斷時 flush 保留佇列
+    ASSERT_EQ(0, node_d->flush_outbox("coordinator"));
+    ASSERT_EQ(1, node_d->query_outbox_size());
+    // chat broadcast 降級為僅本機、不排隊
+    routed = node_d->send_topic("guild_chat",
+        ([ "op": "guild_chat", "char_id": 150001,
+           "text": "hi" ]));
+    ASSERT_EQ(2, routed["code"]);
+    ASSERT_EQ("degraded", routed["state"]);
+    ASSERT_EQ(1, node_d->query_outbox_size());
+    // 不可排隊 handoff 丟棄並記 stats
+    ASSERT_EQ(0, node_d->send_message("coordinator",
+                                      "handoff_prepare",
+                                      ([ "map": "prontera" ])));
+    ASSERT(node_d->query_stats()["dropped"] >= 1);
+    ASSERT_EQ("down", node_d->route_status("prontera")["state"]);
+    node_d->reset_routing_state();
+    ASSERT_EQ(0, node_d->query_outbox_size());
+
+    // 還原單 process 預設給後續測試檔
+    node_d->configure(([ "role": "single", "name": "single",
+                         "maps": ({ "prontera", "prt_fild08" }),
+                         "map_port": 15121 ]));
+}

@@ -1,0 +1,17 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// telnet IAC/no-echo 的 efun 面語意（無互動玩家時的回傳值形狀）；
+// 協商 byte 流與密碼 no-echo 流程由 tools/telnet_e2e.py 模擬客戶端驗證。
+
+void do_tests() {
+    // 無互動 session：input_to/get_char 回 0（FluffOS 成功回 1）
+    ASSERT_EQ(0, input_to("nowhere", 1));
+    ASSERT_EQ(0, get_char("nowhere", 0));
+    // remove_get_char：無參數 -3；in_input 無玩家 0
+    ASSERT_EQ(-3, remove_get_char());
+    ASSERT_EQ(0, in_input());
+    // query_charmode：缺參數 -1，非互動物件 -2
+    ASSERT_EQ(-1, query_charmode());
+    ASSERT_EQ(-2, query_charmode(this_object()));
+}

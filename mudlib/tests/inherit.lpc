@@ -1,0 +1,11 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+void do_tests() {
+    object child = load_object("/tests/lib/child");
+    ASSERT_EQ("child:base", child->get_name());
+    ASSERT_EQ("child(base describe)", child->describe());
+    ASSERT_EQ(42, child->inherited_only());
+    ASSERT_EQ(1, child->bump());
+    ASSERT_EQ(2, child->bump());
+}

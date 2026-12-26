@@ -1,0 +1,843 @@
+# Sample skill tree database in rAthena YAML format (Header/Body).
+# Field names follow rAthena's db/skill_tree.yml definitions
+# (Job/Inherit{Job: true}/Tree[{Name,MaxLevel,Exclude,BaseLevel,
+# JobLevel,Requires[{Name,Level}]}]); hand-written 13-job sample:
+# Novice + six first jobs (Swordman/Mage/Archer/Acolyte/Merchant/
+# Thief, each inheriting Novice) + six second jobs (Knight/Priest/
+# Wizard/Blacksmith/Hunter/Assassin, each inheriting its first job),
+# covering the skills in skill_db_sample.yml, plus 2-2 second jobs
+# (inherit shape only) and third jobs inheriting their second job
+# with one representative skill each. Deviations for the
+# skeleton: SM_MAGNUM JobLevel is a skeleton value so the level gate
+# is exercised, and AL_PNEUMA requires AL_HEAL 3 here (real rAthena:
+# AL_WARP 4, not in the sample skill_db). Point resource_d at a real
+# rAthena db/ tree (set_path("skill_tree_db",
+# "/rathena/db/skill_tree.yml")) to import the full set through its
+# Footer Imports chain.
+Header:
+  Type: SKILL_TREE_DB
+  Version: 1
+
+Body:
+  - Job: Novice
+    Tree:
+      - Name: NV_BASIC
+        MaxLevel: 9
+      - Name: NV_FIRSTAID
+        MaxLevel: 1
+      # 結婚技能形狀（任務取得門檻未建模，effect none 誠實拒放）
+  - Job: Swordman
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: SM_SWORD
+        MaxLevel: 10
+      - Name: SM_BASH
+        MaxLevel: 10
+      - Name: SM_PROVOKE
+        MaxLevel: 10
+      - Name: SM_MAGNUM
+        MaxLevel: 10
+        JobLevel: 5
+        Requires:
+          - Name: SM_BASH
+            Level: 5
+      - Name: SM_ENDURE
+        MaxLevel: 10
+        Requires:
+          - Name: SM_PROVOKE
+            Level: 5
+      - Name: SM_RECOVERY
+        MaxLevel: 10
+  - Job: Mage
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: MG_FIREBOLT
+        MaxLevel: 10
+      - Name: MG_COLDBOLT
+        MaxLevel: 10
+      - Name: MG_LIGHTNINGBOLT
+        MaxLevel: 10
+      - Name: MG_FIREBALL
+        MaxLevel: 10
+        Requires:
+          - Name: MG_FIREBOLT
+            Level: 5
+      - Name: MG_NAPALMBEAT
+        MaxLevel: 10
+      - Name: MG_SAFETYWALL
+        MaxLevel: 10
+        Requires:
+          - Name: MG_NAPALMBEAT
+            Level: 5
+  - Job: Archer
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: AC_DOUBLE
+        MaxLevel: 10
+      - Name: AC_SHOWER
+        MaxLevel: 10
+        Requires:
+          - Name: AC_DOUBLE
+            Level: 5
+      - Name: AC_OWL
+        MaxLevel: 10
+      - Name: AC_VULTURE
+        MaxLevel: 10
+        Requires:
+          - Name: AC_OWL
+            Level: 3
+      - Name: AC_CONCENTRATION
+        MaxLevel: 10
+        Requires:
+          - Name: AC_VULTURE
+            Level: 5
+  - Job: Acolyte
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: AL_HEAL
+        MaxLevel: 10
+      - Name: AL_PNEUMA
+        MaxLevel: 1
+        Requires:
+          - Name: AL_HEAL
+            Level: 3
+      - Name: AL_BLESSING
+        MaxLevel: 10
+      - Name: AL_INCAGI
+        MaxLevel: 10
+        Requires:
+          - Name: AL_BLESSING
+            Level: 3
+      - Name: AL_CURE
+        MaxLevel: 1
+        Requires:
+          - Name: AL_HEAL
+            Level: 2
+      - Name: AL_ANGELUS
+        MaxLevel: 10
+        Requires:
+          - Name: AL_BLESSING
+            Level: 3
+  - Job: Merchant
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: MC_MAMMONITE
+        MaxLevel: 10
+      - Name: MC_DISCOUNT
+        MaxLevel: 10
+      - Name: MC_OVERCHARGE
+        MaxLevel: 10
+        Requires:
+          - Name: MC_DISCOUNT
+            Level: 3
+      - Name: MC_PUSHCART
+        MaxLevel: 10
+      - Name: MC_VENDING
+        MaxLevel: 10
+        Requires:
+          - Name: MC_PUSHCART
+            Level: 3
+  - Job: Thief
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: TF_POISON
+        MaxLevel: 10
+      - Name: TF_STEAL
+        MaxLevel: 10
+      - Name: TF_DOUBLE
+        MaxLevel: 10
+      - Name: TF_HIDING
+        MaxLevel: 10
+      - Name: TF_DETOXIFY
+        MaxLevel: 1
+        Requires:
+          - Name: TF_POISON
+            Level: 3
+  - Job: Knight
+    Inherit:
+      Swordman: true
+    Tree:
+      - Name: KN_PIERCE
+        MaxLevel: 10
+      - Name: KN_BRANDISHSPEAR
+        MaxLevel: 10
+        Requires:
+          - Name: KN_PIERCE
+            Level: 5
+  - Job: Priest
+    Inherit:
+      Acolyte: true
+    Tree:
+      - Name: PR_SANCTUARY
+        MaxLevel: 10
+        Requires:
+          - Name: AL_HEAL
+            Level: 5
+      - Name: PR_MAGNUS
+        MaxLevel: 10
+        Requires:
+          - Name: PR_SANCTUARY
+            Level: 3
+  - Job: Wizard
+    Inherit:
+      Mage: true
+    Tree:
+      - Name: WZ_METEOR
+        MaxLevel: 10
+        Requires:
+          - Name: MG_FIREBALL
+            Level: 5
+      - Name: WZ_STORMGUST
+        MaxLevel: 10
+        Requires:
+          - Name: MG_LIGHTNINGBOLT
+            Level: 5
+  - Job: Blacksmith
+    Inherit:
+      Merchant: true
+    Tree:
+      - Name: BS_HAMMERFALL
+        MaxLevel: 5
+        Requires:
+          - Name: MC_MAMMONITE
+            Level: 5
+  - Job: Hunter
+    Inherit:
+      Archer: true
+    Tree:
+      - Name: HT_BLITZBEAT
+        MaxLevel: 5
+        Requires:
+          - Name: AC_DOUBLE
+            Level: 5
+      - Name: HT_ANKLESNARE
+        MaxLevel: 5
+  - Job: Assassin
+    Inherit:
+      Thief: true
+    Tree:
+      - Name: AS_SONICBLOW
+        MaxLevel: 10
+        Requires:
+          - Name: TF_POISON
+            Level: 5
+
+  # ---- 二轉 2-2 系：繼承形狀（專屬技能待後續批次）----
+  - Job: Crusader
+    Inherit:
+      Swordman: true
+  - Job: Monk
+    Inherit:
+      Acolyte: true
+  - Job: Sage
+    Inherit:
+      Mage: true
+  - Job: Rogue
+    Inherit:
+      Thief: true
+  - Job: Alchemist
+    Inherit:
+      Merchant: true
+  - Job: Bard
+    Inherit:
+      Archer: true
+  - Job: Dancer
+    Inherit:
+      Archer: true
+  # ---- 三轉：繼承對應二轉 + 代表技能 ----
+  - Job: Rune_Knight
+    Inherit:
+      Knight: true
+    Tree:
+      - Name: RK_IGNITIONBREAK
+        MaxLevel: 5
+  - Job: Warlock
+    Inherit:
+      Wizard: true
+    Tree:
+      - Name: WL_CRIMSONROCK
+        MaxLevel: 5
+  - Job: Ranger
+    Inherit:
+      Hunter: true
+    Tree:
+      - Name: RA_ARROWSTORM
+        MaxLevel: 10
+  - Job: Arch_Bishop
+    Inherit:
+      Priest: true
+    Tree:
+      - Name: AB_ADORAMUS
+        MaxLevel: 10
+      - Name: AB_HIGHNESSHEAL
+        MaxLevel: 5
+        Requires:
+          - Name: AL_HEAL
+            Level: 10
+  - Job: Mechanic
+    Inherit:
+      Blacksmith: true
+    Tree:
+      - Name: NC_AXEBOOMERANG
+        MaxLevel: 5
+  - Job: Guillotine_Cross
+    Inherit:
+      Assassin: true
+    Tree:
+      - Name: GC_CROSSIMPACT
+        MaxLevel: 5
+  - Job: Royal_Guard
+    Inherit:
+      Crusader: true
+    Tree:
+      - Name: LG_SHIELDPRESS
+        MaxLevel: 10
+  - Job: Sorcerer
+    Inherit:
+      Sage: true
+    Tree:
+      - Name: SO_PSYCHIC_WAVE
+        MaxLevel: 5
+  - Job: Minstrel
+    Inherit:
+      Bard: true
+    Tree:
+      - Name: WM_SEVERE_RAINSTORM
+        MaxLevel: 5
+  - Job: Wanderer
+    Inherit:
+      Dancer: true
+    Tree:
+      - Name: WA_SWING_DANCE
+        MaxLevel: 5
+  - Job: Sura
+    Inherit:
+      Monk: true
+    Tree:
+      - Name: SR_TIGERCANNON
+        MaxLevel: 10
+  - Job: Genetic
+    Inherit:
+      Alchemist: true
+    Tree:
+      - Name: GN_CARTCANNON
+        MaxLevel: 5
+  - Job: Shadow_Chaser
+    Inherit:
+      Rogue: true
+    Tree:
+      - Name: SC_FATALMENACE
+        MaxLevel: 10
+  # ---- 四轉：繼承對應三轉 + 代表技能（形狀骨架）----
+  - Job: Dragon_Knight
+    Inherit:
+      Rune_Knight: true
+    Tree:
+      - Name: DK_HACKANDSLASHER
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Meister
+    Inherit:
+      Mechanic: true
+    Tree:
+      - Name: MT_AXE_STOMP
+        MaxLevel: 5
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Shadow_Cross
+    Inherit:
+      Guillotine_Cross: true
+    Tree:
+      - Name: SHC_ETERNAL_SLASH
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Arch_Mage
+    Inherit:
+      Warlock: true
+    Tree:
+      - Name: AG_DEADLY_PROJECTION
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Cardinal
+    Inherit:
+      Arch_Bishop: true
+    Tree:
+      - Name: CD_PETITIO
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Windhawk
+    Inherit:
+      Ranger: true
+    Tree:
+      - Name: WH_CALAMITY_GALE
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Imperial_Guard
+    Inherit:
+      Royal_Guard: true
+    Tree:
+      - Name: IG_SHIELD_SHOOTING
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Biolo
+    Inherit:
+      Genetic: true
+    Tree:
+      - Name: BO_ACIDIFIED_ZONE
+        MaxLevel: 5
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Abyss_Chaser
+    Inherit:
+      Shadow_Chaser: true
+    Tree:
+      - Name: ABC_ABYSS_DAGGER
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Elemental_Master
+    Inherit:
+      Sorcerer: true
+    Tree:
+      - Name: EM_DIAMOND_STORM
+        MaxLevel: 5
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Inquisitor
+    Inherit:
+      Sura: true
+    Tree:
+      - Name: IQ_BLAZING_FLAME_BLAST
+        MaxLevel: 10
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Troubadour
+    Inherit:
+      Minstrel: true
+    Tree:
+      - Name: TR_ROSEBLOSSOM
+        MaxLevel: 5
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+  - Job: Trouvere
+    Inherit:
+      Wanderer: true
+    Tree:
+      - Name: TR_RHYTHMSHOOTING
+        MaxLevel: 5
+      # 特性技能形狀（被動，結算見 formula_d trait_effects）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10
+
+  # ---- 轉生進階系：繼承對應一般系（專屬進階技能待補）----
+  - Job: Novice_High
+    Inherit:
+      Novice: true
+  - Job: Swordman_High
+    Inherit:
+      Swordman: true
+  - Job: Mage_High
+    Inherit:
+      Mage: true
+  - Job: Archer_High
+    Inherit:
+      Archer: true
+  - Job: Acolyte_High
+    Inherit:
+      Acolyte: true
+  - Job: Merchant_High
+    Inherit:
+      Merchant: true
+  - Job: Thief_High
+    Inherit:
+      Thief: true
+  - Job: Lord_Knight
+    Inherit:
+      Knight: true
+  - Job: High_Priest
+    Inherit:
+      Priest: true
+  - Job: High_Wizard
+    Inherit:
+      Wizard: true
+  - Job: Whitesmith
+    Inherit:
+      Blacksmith: true
+  - Job: Sniper
+    Inherit:
+      Hunter: true
+  - Job: Assassin_Cross
+    Inherit:
+      Assassin: true
+  - Job: Paladin
+    Inherit:
+      Crusader: true
+  - Job: Champion
+    Inherit:
+      Monk: true
+  - Job: Professor
+    Inherit:
+      Sage: true
+  - Job: Stalker
+    Inherit:
+      Rogue: true
+  - Job: Creator
+    Inherit:
+      Alchemist: true
+  - Job: Clown
+    Inherit:
+      Bard: true
+  - Job: Gypsy
+    Inherit:
+      Dancer: true
+  # ---- 養子系：繼承對應一般系 ----
+  - Job: Baby_Novice
+    Inherit:
+      Novice: true
+  - Job: Baby_Swordman
+    Inherit:
+      Swordman: true
+  - Job: Baby_Mage
+    Inherit:
+      Mage: true
+  - Job: Baby_Archer
+    Inherit:
+      Archer: true
+  - Job: Baby_Acolyte
+    Inherit:
+      Acolyte: true
+  - Job: Baby_Merchant
+    Inherit:
+      Merchant: true
+  - Job: Baby_Thief
+    Inherit:
+      Thief: true
+  - Job: Baby_Knight
+    Inherit:
+      Knight: true
+  - Job: Baby_Priest
+    Inherit:
+      Priest: true
+  - Job: Baby_Wizard
+    Inherit:
+      Wizard: true
+  - Job: Baby_Blacksmith
+    Inherit:
+      Blacksmith: true
+  - Job: Baby_Hunter
+    Inherit:
+      Hunter: true
+  - Job: Baby_Assassin
+    Inherit:
+      Assassin: true
+  - Job: Baby_Crusader
+    Inherit:
+      Crusader: true
+  - Job: Baby_Monk
+    Inherit:
+      Monk: true
+  - Job: Baby_Sage
+    Inherit:
+      Sage: true
+  - Job: Baby_Rogue
+    Inherit:
+      Rogue: true
+  - Job: Baby_Alchemist
+    Inherit:
+      Alchemist: true
+  - Job: Baby_Bard
+    Inherit:
+      Bard: true
+  - Job: Baby_Dancer
+    Inherit:
+      Dancer: true
+  # ---- 擴充職業：繼承前置 + 代表技能 ----
+  - Job: Taekwon
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: TK_STORMKICK
+        MaxLevel: 7
+  - Job: Star_Gladiator
+    Inherit:
+      Taekwon: true
+    Tree:
+      - Name: SG_SUN_WARM
+        MaxLevel: 3
+  - Job: Soul_Linker
+    Inherit:
+      Taekwon: true
+    Tree:
+      - Name: SL_KAIZEL
+        MaxLevel: 7
+  - Job: Ninja
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: NJ_HUUMA
+        MaxLevel: 5
+  - Job: Kagerou
+    Inherit:
+      Ninja: true
+    Tree:
+      - Name: KO_HUUMARANKA
+        MaxLevel: 5
+  - Job: Oboro
+    Inherit:
+      Ninja: true
+    Tree:
+      - Name: KO_HUUMARANKA
+        MaxLevel: 5
+  - Job: Gunslinger
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: GS_TRIPLEACTION
+        MaxLevel: 1
+  - Job: Rebellion
+    Inherit:
+      Gunslinger: true
+    Tree:
+      - Name: RL_FIRE_RAIN
+        MaxLevel: 5
+
+  # ---- 超級初心者系／召喚師系（繼承前置 + 代表技能；
+  # 超級初心者一轉技能全學、喵族三系專屬機制未建模）----
+  - Job: Super_Novice
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: SN_FALLENEMPIRE
+        MaxLevel: 5
+      - Name: SN_GUARDIAN_ANGEL
+        MaxLevel: 5
+  - Job: Super_Novice_E
+    Inherit:
+      Super_Novice: true
+  - Job: Baby_Super_Novice
+    Inherit:
+      Baby_Novice: true
+    Tree:
+      - Name: SN_FALLENEMPIRE
+        MaxLevel: 5
+      - Name: SN_GUARDIAN_ANGEL
+        MaxLevel: 5
+  # 召喚師三系代表技能（海/陸/空歸屬見 job_d 三系表）
+  - Job: Summoner
+    Inherit:
+      Novice: true
+    Tree:
+      - Name: SU_PICKYPECK
+        MaxLevel: 5
+      - Name: SU_CN_METEOR
+        MaxLevel: 5
+        Requires:
+          - Name: SU_PICKYPECK
+            Level: 3
+      - Name: SU_TUNAPARTY
+        MaxLevel: 5
+      - Name: SU_GROOMING
+        MaxLevel: 5
+      - Name: SU_TUNABELLY
+        MaxLevel: 5
+        Requires:
+          - Name: SU_TUNAPARTY
+            Level: 3
+      - Name: SU_BUNCHOFSHRIMP
+        MaxLevel: 5
+      - Name: SU_SCAROFTAROU
+        MaxLevel: 5
+        Requires:
+          - Name: SU_PICKYPECK
+            Level: 3
+      - Name: SU_LUNATICCARROTBEAT
+        MaxLevel: 5
+      - Name: SU_SV_STEMSPEAR
+        MaxLevel: 5
+      - Name: SU_SV_ROOTTWIST
+        MaxLevel: 5
+        Requires:
+          - Name: SU_SV_STEMSPEAR
+            Level: 3
+  - Job: Spirit_Handler
+    Inherit:
+      Summoner: true
+    Tree:
+      - Name: SH_HYUN_ROKS_BREEZE
+        MaxLevel: 5
+      - Name: SH_BLESSING_OF_MYSTICAL_CREATURES
+        MaxLevel: 5
+      - Name: SH_HOGOGONG_STRIKE
+        MaxLevel: 5
+        Requires:
+          - Name: SH_HYUN_ROKS_BREEZE
+            Level: 3
+      - Name: SH_MARINE_FESTIVAL_OF_KI_SUL
+        MaxLevel: 5
+      # 特性技能形狀（擴充四轉骨架）
+      - Name: TRAIT_POW
+        MaxLevel: 10
+      - Name: TRAIT_STA
+        MaxLevel: 10
+      - Name: TRAIT_WIS
+        MaxLevel: 10
+      - Name: TRAIT_SPL
+        MaxLevel: 10
+      - Name: TRAIT_CON
+        MaxLevel: 10
+      - Name: TRAIT_CRT
+        MaxLevel: 10

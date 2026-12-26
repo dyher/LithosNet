@@ -1,0 +1,852 @@
+# Sample item database in rAthena YAML format (Header/Body/Footer).
+# Field names and values follow rAthena's db/re/item_db_*.yml
+# definitions (Id/AegisName/Name/Type/Buy/Sell/Weight/Attack/Defense/
+# Jobs/Classes/Locations/...); this is a hand-written sample, not a
+# copy of the rAthena database. Point resource_d at a real rAthena
+# db/ tree to import the full set.
+#
+# Display layer is Traditional Chinese: Name is the zh-TW display
+# name, AegisName keeps the rAthena original so scripts/drops/shop
+# references stay compatible. Jobs/Classes/Gender/EquipLevelMin/Max
+# carry the rAthena restriction shape and item_d retains + enforces
+# them on equip (see item_d header for shape notes).
+Header:
+  Type: ITEM_DB
+  Version: 3
+
+Body:
+  # ---- 消耗品 ----
+  - Id: 501
+    AegisName: Red_Potion
+    Name: 紅色藥水
+    Type: Healing
+    Buy: 10
+    Weight: 70
+    Script: |
+      itemheal rand(45,65),0;
+  - Id: 502
+    AegisName: Orange_Potion
+    Name: 橘色藥水
+    Type: Healing
+    Buy: 55
+    Weight: 100
+    Script: |
+      itemheal rand(105,145),0;
+  - Id: 503
+    AegisName: Yellow_Potion
+    Name: 黃色藥水
+    Type: Healing
+    Buy: 550
+    Weight: 130
+    Script: |
+      itemheal rand(175,235),0;
+  - Id: 504
+    AegisName: White_Potion
+    Name: 白色藥水
+    Type: Healing
+    Buy: 1200
+    Weight: 150
+    Script: |
+      itemheal rand(325,405),0;
+  - Id: 505
+    AegisName: Blue_Potion
+    Name: 藍色藥水
+    Type: Healing
+    Buy: 5000
+    Weight: 150
+    Script: |
+      itemheal 0,rand(60,80);
+  # 綠色藥水（解毒）：sc_end SC_POISON（SC 表已含中毒）
+  - Id: 506
+    AegisName: Green_Potion
+    Name: 綠色藥水
+    Type: Healing
+    Buy: 40
+    Weight: 70
+    Script: |
+      sc_end SC_POISON;
+  - Id: 512
+    AegisName: Apple
+    Name: 蘋果
+    Type: Healing
+    Buy: 15
+    Weight: 20
+    Flags:
+      BuyingStore: true
+    Stack:
+      Amount: 30000
+      Inventory: true
+  - Id: 525
+    AegisName: Panacea
+    Name: 萬能藥
+    Type: Healing
+    Buy: 500
+    Weight: 100
+  - Id: 601
+    AegisName: Wing_Of_Fly
+    Name: 蒼蠅翅膀
+    Type: DelayConsume
+    Buy: 250
+    Weight: 50
+  # 蝴蝶翅膀（602 Butterfly_Wing）在 item_db_sample.txt（legacy txt
+  # 樣本）裡，商店以 602 販售。
+
+  # ---- 雜物／掉落物 ----
+  - Id: 705
+    AegisName: Clover
+    Name: 四葉幸運草
+    Type: Etc
+    Buy: 10
+    Weight: 10
+  - Id: 909
+    AegisName: Jellopy
+    Name: 黏稠液體
+    Type: Etc
+    Buy: 6
+    Weight: 10
+  - Id: 914
+    AegisName: Fluff
+    Name: 柔毛
+    Type: Etc
+    Buy: 10
+    Weight: 10
+  - Id: 915
+    AegisName: Chrysalid
+    Name: 蟲蛹
+    Type: Etc
+    Buy: 12
+    Weight: 10
+  - Id: 916
+    AegisName: Feather_Of_Birds
+    Name: 鳥的羽毛
+    Type: Etc
+    Buy: 10
+    Weight: 10
+  - Id: 938
+    AegisName: Sticky_Mucus
+    Name: 黏液
+    Type: Etc
+    Buy: 70
+    Weight: 10
+
+  # ---- 周邊魔物掉落雜物（第 3 段；繁中名）----
+  - Id: 7033
+    AegisName: Poison_Spore
+    Name: 毒蘑菇孢子
+    Type: Etc
+    Buy: 30
+    Weight: 10
+  - Id: 921
+    AegisName: Mushroom_Spore
+    Name: 蘑菇孢子
+    Type: Etc
+    Buy: 20
+    Weight: 10
+  - Id: 935
+    AegisName: Shell
+    Name: 貝殼
+    Type: Etc
+    Buy: 15
+    Weight: 10
+  - Id: 7032
+    AegisName: Bee_Sting
+    Name: 蜂針
+    Type: Etc
+    Buy: 25
+    Weight: 10
+  - Id: 518
+    AegisName: Honey
+    Name: 蜂蜜
+    Type: Etc
+    Buy: 100
+    Weight: 10
+  - Id: 905
+    AegisName: Stem
+    Name: 植物莖
+    Type: Etc
+    Buy: 12
+    Weight: 10
+  - Id: 925
+    AegisName: Bill_Of_Birds
+    Name: 鳥嘴
+    Type: Etc
+    Buy: 18
+    Weight: 10
+  - Id: 940
+    AegisName: Grasshoppers_Leg
+    Name: 蝗蟲後腿
+    Type: Etc
+    Buy: 16
+    Weight: 10
+  - Id: 931
+    AegisName: Orcish_Voucher
+    Name: 獸人獠牙
+    Type: Etc
+    Buy: 40
+    Weight: 10
+  - Id: 910
+    AegisName: Garlet
+    Name: 加勒結晶
+    Type: Etc
+    Buy: 14
+    Weight: 10
+  - Id: 913
+    AegisName: Tooth_Of_Bat
+    Name: 蝙蝠牙齒
+    Type: Etc
+    Buy: 22
+    Weight: 10
+  - Id: 957
+    AegisName: Decayed_Nail
+    Name: 腐爛的指甲
+    Type: Etc
+    Buy: 28
+    Weight: 10
+
+  # ---- 武器（各職代表；Jobs 為職業限制形狀）----
+  - Id: 1101
+    AegisName: Sword
+    Name: 短劍
+    Type: Weapon
+    SubType: 1hSword
+    Buy: 100
+    Weight: 500
+    Attack: 25
+    Range: 1
+    Slots: 3
+    WeaponLevel: 1
+    Refineable: true
+    View: 2
+    Jobs:
+      Swordman: true
+      Merchant: true
+      Thief: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1201
+    AegisName: Knife
+    AliasName: Knife_
+    Name: 小刀
+    Type: Weapon
+    SubType: Dagger
+    Buy: 50
+    Weight: 400
+    Attack: 17
+    Range: 1
+    Slots: 3
+    WeaponLevel: 1
+    Jobs:
+      All: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1204
+    AegisName: Main_Gauche
+    Name: 錐子
+    Type: Weapon
+    SubType: Dagger
+    Buy: 1200
+    Weight: 600
+    Attack: 43
+    Range: 1
+    Slots: 3
+    WeaponLevel: 2
+    Jobs:
+      Swordman: true
+      Mage: true
+      Archer: true
+      Merchant: true
+      Thief: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1301
+    AegisName: Axe
+    Name: 斧
+    Type: Weapon
+    SubType: 1hAxe
+    Buy: 800
+    Weight: 1000
+    Attack: 38
+    Range: 1
+    Slots: 3
+    WeaponLevel: 2
+    Jobs:
+      Swordman: true
+      Merchant: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1401
+    AegisName: Pike
+    Name: 長槍
+    Type: Weapon
+    SubType: 2hSpear
+    Buy: 1500
+    Weight: 1200
+    Attack: 60
+    Range: 2
+    Slots: 4
+    WeaponLevel: 3
+    Jobs:
+      Swordman: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+      Left_Hand: true
+  - Id: 1501
+    AegisName: Mace
+    Name: 釘錘
+    Type: Weapon
+    SubType: Mace
+    Buy: 600
+    Weight: 800
+    Attack: 37
+    Range: 1
+    Slots: 3
+    WeaponLevel: 2
+    Jobs:
+      Swordman: true
+      Acolyte: true
+      Merchant: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1601
+    AegisName: Rod
+    Name: 權杖
+    Type: Weapon
+    SubType: Staff
+    Buy: 200
+    Weight: 400
+    Attack: 15
+    MagicAttack: 30
+    Range: 1
+    Slots: 3
+    WeaponLevel: 1
+    Jobs:
+      Mage: true
+      Acolyte: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+  - Id: 1701
+    AegisName: Bow
+    Name: 弓
+    Type: Weapon
+    SubType: Bow
+    Buy: 1000
+    Weight: 700
+    Attack: 15
+    Range: 5
+    Slots: 3
+    WeaponLevel: 2
+    Jobs:
+      Archer: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+      Left_Hand: true
+  - Id: 1801
+    AegisName: Waghnakh
+    Name: 拳刃
+    Type: Weapon
+    SubType: Knuckle
+    Buy: 900
+    Weight: 500
+    Attack: 30
+    Range: 1
+    Slots: 3
+    WeaponLevel: 2
+    Jobs:
+      Thief: true
+    Classes:
+      Normal: true
+    Locations:
+      Right_Hand: true
+
+  # ---- 箭矢 ----
+  - Id: 1750
+    AegisName: Arrow
+    Name: 箭矢
+    Type: Ammo
+    SubType: Arrow
+    Buy: 1
+    Weight: 1
+    Attack: 10
+    Jobs:
+      Archer: true
+    Classes:
+      Normal: true
+    Locations:
+      Ammo: true
+  - Id: 1751
+    AegisName: Silver_Arrow
+    Name: 銀箭矢
+    Type: Ammo
+    SubType: Arrow
+    Buy: 3
+    Weight: 1
+    Attack: 10
+    Jobs:
+      Archer: true
+    Classes:
+      Normal: true
+    Locations:
+      Ammo: true
+    EquipScript: |
+      bonus2 bAddRace,RC_Undead,20;
+  # 屬性箭矢：EquipScript bonus bAtkEle 宣告武器屬性，
+  # 普攻/無屬性物理技能經 formula_d 屬性表結算
+  - Id: 1752
+    AegisName: Fire_Arrow
+    Name: 火箭矢
+    Type: Ammo
+    SubType: Arrow
+    Buy: 3
+    Weight: 1
+    Attack: 10
+    Jobs:
+      Archer: true
+    Classes:
+      Normal: true
+    Locations:
+      Ammo: true
+    EquipScript: |
+      bonus bAtkEle,Ele_Fire;
+  - Id: 1753
+    AegisName: Ice_Arrow
+    Name: 冰箭矢
+    Type: Ammo
+    SubType: Arrow
+    Buy: 3
+    Weight: 1
+    Attack: 10
+    Jobs:
+      Archer: true
+    Classes:
+      Normal: true
+    Locations:
+      Ammo: true
+    EquipScript: |
+      bonus bAtkEle,Ele_Water;
+  # 陷阱：HT_ANKLESNARE 定位陷阱的 ItemCost 消耗品
+  - Id: 1065
+    AegisName: Trap
+    Name: 陷阱
+    Type: Etc
+    Buy: 100
+    Weight: 20
+
+  # ---- 防具（各部位）----
+  - Id: 2101
+    AegisName: Guard
+    Name: 圓盾
+    Type: Armor
+    Buy: 500
+    Weight: 600
+    Defense: 3
+    ArmorLevel: 1
+    Locations:
+      Left_Hand: true
+  - Id: 2201
+    AegisName: Sunglasses
+    Name: 太陽眼鏡
+    Type: Armor
+    Buy: 1000
+    Weight: 100
+    Defense: 1
+    ArmorLevel: 1
+    Locations:
+      Head_Mid: true
+  - Id: 2301
+    AegisName: Cotton_Shirt
+    Name: 棉質襯衫
+    Type: Armor
+    Buy: 10
+    Weight: 100
+    Defense: 1
+    ArmorLevel: 1
+    Locations:
+      Armor: true
+  - Id: 2304
+    AegisName: Jacket
+    Name: 夾克
+    Type: Armor
+    Buy: 200
+    Weight: 300
+    Defense: 3
+    ArmorLevel: 1
+    EquipLevelMin: 20
+    Locations:
+      Armor: true
+  - Id: 2401
+    AegisName: Sandals
+    Name: 涼鞋
+    Type: Armor
+    Buy: 100
+    Weight: 200
+    Defense: 1
+    ArmorLevel: 1
+    Locations:
+      Shoes: true
+  - Id: 2501
+    AegisName: Hood
+    Name: 頭巾
+    Type: Armor
+    Buy: 150
+    Weight: 200
+    Defense: 1
+    ArmorLevel: 1
+    Gender: Female
+    Locations:
+      Garment: true
+  - Id: 2601
+    AegisName: Rosary
+    Name: 玫瑰念珠
+    Type: Armor
+    Buy: 15000
+    Weight: 100
+    Defense: 0
+    ArmorLevel: 1
+    Trade:
+      NoSell: true
+    Locations:
+      Right_Accessory: true
+      Left_Accessory: true
+    EquipScript: |
+      bonus bLuk,1;
+      bonus bMdef,5;
+
+  # ---- 卡片（Type: Card + EquipScript bonus 形狀）----
+  - Id: 4001
+    AegisName: Poring_Card
+    Name: 波利卡片
+    Type: Card
+    Buy: 20
+    Weight: 10
+    EquipScript: |
+      bonus bLuk,2;
+      bonus2 bAddItemHealRate,"Red_Potion",50;
+  - Id: 4002
+    AegisName: Fabre_Card
+    Name: 綠棉蟲卡片
+    Type: Card
+    Buy: 20
+    Weight: 10
+    EquipScript: |
+      bonus bVit,1;
+      bonus bMaxHP,100;
+  - Id: 4008
+    AegisName: Drops_Card
+    Name: 小波利卡片
+    Type: Card
+    Buy: 20
+    Weight: 10
+    EquipScript: |
+      bonus bDex,1;
+      bonus bHit,3;
+
+  # Sample consumable with a status-effect script (sc_start shape as in
+  # rAthena food items; the SC name -> bonus mapping is script_d's).
+  - Id: 30001
+    AegisName: Sample_Str_Food
+    Name: 範例力量料理
+    Type: Healing
+    Buy: 100
+    Weight: 10
+    Script: |
+      sc_start SC_FOOD_STR,1800000,10;
+      specialeffect2 568;
+
+  # Sample equipment with EquipScript/UnEquipScript bonus declarations
+  # (bonus/bonus2/bonus3 shapes as in rAthena equip items; aggregation
+  # rules are item_d's, collection is script_d's).
+  - Id: 30002
+    AegisName: Sample_Bonus_Sword
+    Name: 範例加成之劍
+    Type: Weapon
+    SubType: 1hSword
+    Buy: 500
+    Weight: 500
+    Attack: 10
+    Range: 1
+    Slots: 1
+    Locations:
+      Right_Hand: true
+    EquipScript: |
+      bonus bStr,5;
+      bonus bAtk,7;
+      bonus2 bSkillAtk,"SM_BASH",10;
+      bonus2 bAddRace,RC_Plant,20;
+      bonus3 bAutoSpell,"SM_BASH",1,100;
+    UnEquipScript: |
+      heal -5,0;
+  - Id: 30003
+    AegisName: Sample_Bonus_Armor
+    Name: 範例加成之鎧
+    Type: Armor
+    Buy: 400
+    Weight: 300
+    Defense: 2
+    Locations:
+      Armor: true
+    EquipScript: |
+      bonus bVit,4;
+      bonus bMaxHP,20;
+      bonus bMaxSP,10;
+      bonus bHit,3;
+      bonus bFlee,2;
+      bonus bCritical,5;
+    UnEquipScript: |
+      heal 0,-5;
+
+  # ---- 精煉礦石 / 公會 Emperium（AegisName 原文相容，繁中名）----
+  - Id: 1010
+    AegisName: Phracon
+    Name: 鋁
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 1011
+    AegisName: Emveretarcon
+    Name: 鐵礦石
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 984
+    AegisName: Oridecon
+    Name: 神之金屬
+    Type: Etc
+    Buy: 5000
+    Weight: 10
+  - Id: 985
+    AegisName: Elunium
+    Name: 鋁礦石
+    Type: Etc
+    Buy: 5000
+    Weight: 10
+  - Id: 7619
+    AegisName: Enriched_Oridecon
+    Name: 濃縮神之金屬
+    Type: Etc
+    Buy: 20000
+    Weight: 10
+  - Id: 7620
+    AegisName: Enriched_Elunium
+    Name: 濃縮鋁礦石
+    Type: Etc
+    Buy: 20000
+    Weight: 10
+  - Id: 6240
+    AegisName: HD_Oridecon
+    Name: HD神之金屬
+    Type: Etc
+    Buy: 30000
+    Weight: 10
+  - Id: 6241
+    AegisName: HD_Elunium
+    Name: HD鋁礦石
+    Type: Etc
+    Buy: 30000
+    Weight: 10
+  - Id: 30110
+    AegisName: Etherdeocon
+    Name: 乙太神之金屬
+    Type: Etc
+    Buy: 50000
+    Weight: 10
+  - Id: 30111
+    AegisName: Enriched_Etherdeocon
+    Name: 濃縮乙太神之金屬
+    Type: Etc
+    Buy: 80000
+    Weight: 10
+  - Id: 30112
+    AegisName: Ethernium
+    Name: 乙太鋁礦石
+    Type: Etc
+    Buy: 50000
+    Weight: 10
+  - Id: 30113
+    AegisName: Enriched_Ethernium
+    Name: 濃縮乙太鋁礦石
+    Type: Etc
+    Buy: 80000
+    Weight: 10
+  - Id: 714
+    AegisName: Emperium
+    Name: 恩培利姆
+    Type: Etc
+    Buy: 100000
+    Weight: 100
+    Trade:
+      NoSell: true
+
+  # 影子裝備範例（Renewal 形狀：Locations Shadow_Armor、
+  # EquipLevelMin 100、EquipScript bonus 同池彙總）
+  - Id: 30004
+    AegisName: Sample_Shadow_Armor
+    Name: 範例影子鎧甲
+    Type: Armor
+    Buy: 100000
+    Weight: 10
+    Defense: 10
+    Locations:
+      Shadow_Armor: true
+    EquipLevelMin: 100
+    EquipScript: |
+      bonus bStr,3;
+      bonus bVit,3;
+
+  # ---- 寵物/結婚（本批 B 段，pet_d/social_d 形狀）----
+  # 馴服道具（捕捉消耗）、寵物蛋（孵化消耗）、寵物食物
+  # （餵食消耗）與結婚戒指；aegis 對齊 pet_d 定義表，
+  # 繁中顯示名。Type Etc 為骨架形狀（rAthena 寵物蛋另有
+  # 專屬分類，匯入真 db 時以原表為準）。
+  - Id: 619
+    AegisName: Unripe_Apple
+    Name: 未成熟的蘋果
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 620
+    AegisName: Bitter_Herb
+    Name: 苦味草藥
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 621
+    AegisName: Rainbow_Carrot
+    Name: 彩虹胡蘿蔔
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 622
+    AegisName: Earthworm_Peeling
+    Name: 蚯蚓皮
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 623
+    AegisName: Green_Herb
+    Name: 綠色藥草
+    Type: Etc
+    Buy: 30
+    Weight: 10
+  - Id: 624
+    AegisName: Rotten_Fish
+    Name: 腐爛的魚
+    Type: Etc
+    Buy: 200
+    Weight: 10
+  - Id: 643
+    AegisName: Pet_Incubator
+    Name: 寵物孵化器
+    Type: Etc
+    Buy: 500
+    Weight: 10
+  - Id: 9001
+    AegisName: Poring_Egg
+    Name: 波利蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 9002
+    AegisName: Poporing_Egg
+    Name: 波波利蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 9003
+    AegisName: Lunatic_Egg
+    Name: 瘋兔蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 9004
+    AegisName: Picky_Egg
+    Name: 小雞蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 9005
+    AegisName: Fabre_Egg
+    Name: 綠棉蟲蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 9006
+    AegisName: Chonchon_Egg
+    Name: 蒼蠅蛋
+    Type: Etc
+    Buy: 1000
+    Weight: 10
+  - Id: 531
+    AegisName: Apple_Juice
+    Name: 蘋果汁
+    Type: Etc
+    Buy: 100
+    Weight: 10
+  - Id: 532
+    AegisName: Carrot_Juice
+    Name: 胡蘿蔔汁
+    Type: Etc
+    Buy: 100
+    Weight: 10
+  - Id: 507
+    AegisName: Red_Herb
+    Name: 紅色藥草
+    Type: Etc
+    Buy: 18
+    Weight: 10
+  - Id: 537
+    AegisName: Monster_Feed
+    Name: 魔物飼料
+    Type: Etc
+    Buy: 100
+    Weight: 10
+  # 結婚戒指（裝備形狀；結婚流程由 social_d 把關，戒指
+  # 為信物/加成形狀，不強制持有）
+  - Id: 2634
+    AegisName: Wedding_Ring
+    Name: 結婚戒指
+    Type: Armor
+    Buy: 100000
+    Weight: 10
+    Defense: 0
+    ArmorLevel: 1
+    Locations:
+      Right_Accessory: true
+      Left_Accessory: true
+    EquipScript: |
+      bonus bLuk,2;
+      bonus bVit,2;
+  - Id: 2635
+    AegisName: Diamond_Ring
+    Name: 鑽石戒指
+    Type: Armor
+    Buy: 500000
+    Weight: 10
+    Defense: 0
+    ArmorLevel: 1
+    Locations:
+      Right_Accessory: true
+      Left_Accessory: true
+    EquipScript: |
+      bonus bLuk,3;
+      bonus bInt,2;
+
+Footer:
+  Imports:
+  - Path: db/re/item_db.yml
+    Mode: Renewal

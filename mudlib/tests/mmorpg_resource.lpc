@@ -1,0 +1,548 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// LPC 資源層：rAthena 格式範例經
+// resource_d/item_d/mob_d/skill_d/npc_d 匯入、ES2 feature/std mixin。
+void do_tests() {
+    mapping counts = load_object("/adm/daemons/resource_d")
+        ->load_all();
+    ASSERT_EQ(89, counts["items"]);   // 68 YAML + 2 legacy txt（+13 精煉礦石/Emperium、+寵物孵化器）
+    ASSERT_EQ(24, counts["mobs"]);
+    ASSERT_EQ(106, counts["skills"]);
+    ASSERT_EQ(6, counts["quests"]);
+    ASSERT_EQ(28, counts["warps"]);
+    ASSERT_EQ(10, counts["shops"]);
+    ASSERT_EQ(43, counts["spawns"]);
+    ASSERT_EQ(31, counts["scripts"]);
+
+    // 經 resource_d 的遞迴 Imports（root 相對路徑、
+    // Renewal 模式過濾、缺少的可選 import 跳過）
+    object resource_d = load_object("/adm/daemons/resource_d");
+    mapping fix = resource_d->parse_db_yaml_file(
+        "/tests/import_fixtures/root_main.yml");
+    ASSERT_EQ(2, sizeof(fix["body"]));
+    ASSERT_EQ(2, sizeof(fix["files"]));
+    ASSERT_EQ(0, resource_d->parse_db_yaml_file("/no/such/file.yml"));
+
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping potion = item_d->query_item(501);
+    ASSERT_EQ("Red_Potion", potion["aegis"]);
+    ASSERT_EQ(10, potion["buy"]);
+    ASSERT_EQ(5, potion["sell"]);          // rAthena 預設 Buy/2
+    ASSERT_EQ(909, item_d->query_by_aegis("Jellopy")["id"]);
+    ASSERT_EQ("紅色藥水", potion["name"]);   // Name 繁中，AegisName 原文
+    ASSERT_EQ("Card", item_d->query_item(4001)["type"]);
+    ASSERT_EQ("波利卡片", item_d->query_item(4001)["name"]);
+    ASSERT_EQ("弓", item_d->query_item(1701)["name"]);
+    ASSERT_EQ(5, item_d->query_item(1701)["range"]);
+    ASSERT_EQ(17, item_d->query_item(1201)["attack"]);
+    // 舊 txt 列
+    ASSERT_EQ(300, item_d->query_item(602)["buy"]);
+
+    object mob_d = load_object("/adm/daemons/mob_d");
+    mapping poring = mob_d->query_mob(1002);
+    ASSERT_EQ(55, poring["hp"]);
+    ASSERT_EQ(150, poring["base_exp"]);
+    ASSERT_EQ(40, poring["job_exp"]);
+    ASSERT_EQ(2, poring["defense"]);
+    ASSERT_EQ(5, sizeof(poring["drops"]));
+    ASSERT_EQ("Jellopy", poring["drops"][0]["item"]);
+    ASSERT_EQ(7000, poring["drops"][0]["rate"]);
+    ASSERT_EQ(136, mob_d->query_by_aegis("SCORPION")["hp"]);
+    ASSERT_EQ("綠棉蟲", mob_d->query_by_aegis("FABRE")["name"]);
+    ASSERT_EQ("瘋兔", mob_d->query_by_aegis("LUNATIC")["name"]);
+
+    object skill_d = load_object("/adm/daemons/skill_d");
+    ASSERT_EQ(9, skill_d->query_by_name("NV_BASIC")["max_level"]);
+    ASSERT_EQ(8, skill_d->query_by_name("SM_BASH")["sp_cost"]);
+    // 自 skill_db 欄位轉出的施法數字：Range -1 -> 近戰距離、
+    // CastTime/Cooldown 純量、Requires.SpCost 逐級清單、
+    // AfterCastActDelay；效果種類為 skill_d LPC 設定
+    mapping bash = skill_d->query_by_name("SM_BASH");
+    ASSERT_EQ("Attack", bash["target_type"]);
+    ASSERT_EQ(5, bash["range"]);
+    ASSERT_EQ(300, bash["cast_time_ms"]);
+    ASSERT_EQ(3000, bash["cooldown_ms"]);
+    ASSERT_EQ("damage", skill_d->query_effect(bash));
+    mapping heal = skill_d->query_by_name("AL_HEAL");
+    ASSERT_EQ(28, heal["id"]);
+    ASSERT_EQ("Support", heal["target_type"]);
+    ASSERT_EQ(13, heal["sp_cost"]);       // Requires.SpCost 等級 1
+    ASSERT_EQ(9, heal["range"]);
+    ASSERT_EQ(500, heal["after_cast_delay_ms"]);
+    ASSERT_EQ("heal", skill_d->query_effect(heal));
+    ASSERT_EQ("none", skill_d->query_effect(
+        skill_d->query_by_name("NV_BASIC")));
+    ASSERT_EQ(1, skill_d->target_type_code("Attack"));
+    ASSERT_EQ(2, skill_d->target_type_code("Support"));
+
+    object npc_d = load_object("/adm/daemons/npc_d");
+    mapping shop = npc_d->query_shop("Tool Dealer");
+    ASSERT_EQ(4, sizeof(shop["items"]));
+    ASSERT_EQ(501, shop["items"][0]["item_id"]);
+    ASSERT_EQ(10, shop["items"][0]["price"]);   // -1 經 item_db 解析
+    ASSERT_EQ(15, shop["items"][2]["price"]);   // 保留明確價格
+    mixed *warps = npc_d->query_warps("prontera");
+    ASSERT_EQ(5, sizeof(warps)); // 四門 + 城堡 warp
+    ASSERT_EQ("prt_fild08", warps[0]["dest_map"]);
+    ASSERT_EQ(2, sizeof(npc_d->query_warps("prt_fild08"))); // 北回城+東往依斯魯得
+    // warp 觸發區：span 為 npc cell 周圍半徑範圍
+    ASSERT_EQ("prt_south", npc_d->warp_at("prontera", 50, 8)["name"]);
+    ASSERT_EQ("prt_south", npc_d->warp_at("prontera", 52, 10)["name"]);
+    ASSERT_EQ(0, npc_d->warp_at("prontera", 53, 8));
+    ASSERT_EQ("fild08_north",
+              npc_d->warp_at("prt_fild08", 50, 88)["name"]);
+    ASSERT_EQ("prontera", npc_d->query_warp("fild08_north")["dest_map"]);
+    ASSERT_EQ(0, npc_d->query_warp("nope"));
+    // shop 項目查詢含解析後價格；未販售 item -> 0
+    ASSERT_EQ(10, npc_d->query_shop_entry("Tool Dealer", 501)["price"]);
+    ASSERT_EQ(15, npc_d->query_shop_entry("Tool Dealer", 512)["price"]);
+    ASSERT_EQ(0, npc_d->query_shop_entry("Tool Dealer", 1201));
+    ASSERT_EQ(0, npc_d->query_shop_entry("Nope", 501));
+    mixed *spawns = npc_d->query_spawns("prontera");
+    ASSERT_EQ(1002, spawns[0]["mob_id"]);
+    ASSERT_EQ(5000, spawns[0]["delay1"]);
+    ASSERT_EQ(2, spawns[1]["amount"]);
+    // script 本體原樣儲存，編譯前標記不支援
+    mixed *scripts = npc_d->query_scripts();
+    ASSERT_EQ("Guide", scripts[0]["name"]);
+    ASSERT_EQ(0, scripts[0]["supported"]);
+    ASSERT(strsrch(scripts[0]["body"], "歡迎來到普隆德拉") >= 0);
+    ASSERT_EQ("Quest Guide", scripts[1]["name"]);
+    ASSERT_EQ("轉職官", scripts[2]["name"]);   // 繁中 NPC 名稱
+    ASSERT(strsrch(scripts[2]["body"], "jobchange 1") >= 0);
+    ASSERT_EQ(10, sizeof(npc_d->query_shop("防具商人")["items"]));
+    ASSERT(strsrch(scripts[1]["body"], "OnTimer2000") >= 0);
+
+    // quest_db 匯入 + 狀態規則（quest_d）：rAthena checkquest
+    // -1/0/1/2、帶目標過濾的擊殺計數、change/erase
+    object quest_d = load_object("/adm/daemons/quest_d");
+    mapping q7001 = quest_d->query_quest(7001);
+    ASSERT_EQ("Poring Trouble", q7001["title"]);
+    ASSERT_EQ(1, sizeof(q7001["targets"]));
+    ASSERT_EQ("PORING", q7001["targets"][0]["mob"]);
+    ASSERT_EQ(2, q7001["targets"][0]["count"]);
+    ASSERT_EQ(300, q7001["rewards"]["base_exp"]);
+    ASSERT_EQ(200, q7001["rewards"]["zeny"]);
+    ASSERT_EQ("Red_Potion", q7001["rewards"]["items"][0]["item"]);
+    ASSERT_EQ(3600, quest_d->query_quest(7002)["time_limit"]);
+    ASSERT_EQ(5000, quest_d->query_quest(7002)["drops"][0]["rate"]);
+    ASSERT_EQ(0, quest_d->query_quest(9999));
+    mapping qstate = ([]);
+    ASSERT_EQ(-1, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(0, quest_d->set_quest(qstate, 9999));   // 未知 quest
+    ASSERT_EQ(1, quest_d->set_quest(qstate, 7001));
+    ASSERT_EQ(0, quest_d->set_quest(qstate, 7001));   // 不靜默重置
+    ASSERT_EQ(0, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(0, quest_d->quest_progress(qstate, 7001));
+    ASSERT_EQ(2, quest_d->quest_goal(7001));
+    // 不符的擊殺不推進它
+    ASSERT_EQ(0, sizeof(quest_d->on_kill(qstate,
+        mob_d->query_mob(1001), "prontera")));
+    ASSERT_EQ(1, sizeof(quest_d->on_kill(qstate, poring, "prontera")));
+    ASSERT_EQ(1, quest_d->quest_progress(qstate, 7001));
+    ASSERT_EQ(0, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(1, sizeof(quest_d->on_kill(qstate, poring, "prontera")));
+    ASSERT_EQ(1, quest_d->check_quest(qstate, 7001));  // 目標達成
+    // 後續擊殺在目標處封頂且不回報進度
+    ASSERT_EQ(0, sizeof(quest_d->on_kill(qstate, poring, "prontera")));
+    ASSERT_EQ(2, quest_d->quest_progress(qstate, 7001));
+    ASSERT_EQ(1, quest_d->complete_quest(qstate, 7001));
+    ASSERT_EQ(2, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(0, quest_d->complete_quest(qstate, 7001));
+    // quest 清單記錄形狀（封包欄位、零安全）
+    mixed *qlist = quest_d->quest_list(qstate);
+    ASSERT_EQ(1, sizeof(qlist));
+    ASSERT_EQ(7001, qlist[0]["quest_id"]);
+    ASSERT_EQ(2, qlist[0]["state"]);
+    ASSERT_EQ(2, qlist[0]["progress"]);
+    ASSERT_EQ("PORING", qlist[0]["target_mob"]);
+    ASSERT_EQ(300, qlist[0]["reward_exp"]);
+    // changequest：原子交換；未知目標不動狀態
+    ASSERT_EQ(0, quest_d->change_quest(qstate, 7001, 9999));
+    ASSERT_EQ(2, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(1, quest_d->change_quest(qstate, 7001, 7002));
+    ASSERT_EQ(-1, quest_d->check_quest(qstate, 7001));
+    ASSERT_EQ(0, quest_d->check_quest(qstate, 7002));
+    // Location 過濾：Scorpion 擊殺只在 prontera 計入
+    ASSERT_EQ(0, sizeof(quest_d->on_kill(qstate,
+        mob_d->query_mob(1001), "prt_fild08")));
+    ASSERT_EQ(1, sizeof(quest_d->on_kill(qstate,
+        mob_d->query_mob(1001), "prontera")));
+    ASSERT_EQ(1, quest_d->check_quest(qstate, 7002));
+    ASSERT_EQ(1, quest_d->erase_quest(qstate, 7002));
+    ASSERT_EQ(-1, quest_d->check_quest(qstate, 7002));
+    ASSERT_EQ(0, quest_d->erase_quest(qstate, 7002));
+    // 僅過濾目標（Race: Plant、無 Mob）符合 Poring，且
+    // MinLevel 目標符合 Scorpion（等級 16）
+    ASSERT_EQ(1, quest_d->set_quest(qstate, 7003));
+    ASSERT_EQ(1, sizeof(quest_d->on_kill(qstate, poring, "prontera")));
+    ASSERT_EQ(1, sizeof(quest_d->on_kill(qstate,
+        mob_d->query_mob(1001), "prontera")));
+    ASSERT_EQ(2, quest_d->quest_progress(qstate, 7003));
+    ASSERT_EQ(4, quest_d->quest_goal(7003));
+
+    // 經 clone/player + clone/mob 的 ES2 mixin
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 1, "name": "T", "hp": 100,
+                          "exp": 0, "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, player->add_item("Jellopy", 1));
+    ASSERT_EQ(2, player->add_item("Jellopy", 1));
+    // 無已存技能 -> skill_d 預設集；SP 池滿開始
+    ASSERT_EQ(1, player->query_skill_level("SM_BASH"));
+    ASSERT_EQ(1, player->query_skill_level("AL_HEAL"));
+    ASSERT_EQ(30, player->query_sp());
+    ASSERT_EQ(30, player->query_max_sp());
+    ASSERT_EQ(1, player->spend_sp(8));
+    ASSERT_EQ(22, player->query_sp());
+    ASSERT_EQ(0, player->spend_sp(23));   // 不足：不扣除
+    ASSERT_EQ(22, player->query_sp());
+    ASSERT_EQ(30, player->restore_sp(99));  // 夾限
+    ASSERT_EQ(30, player->save_fields()["sp"]);
+    ASSERT_EQ(1, player->save_fields()["skills"]["SM_BASH"]);
+    ASSERT_EQ(9, player->learn_skill("NV_BASIC", 99));  // 夾限
+    mapping totals = player->gain_exp(150, 40);
+    ASSERT_EQ(150, totals["base_exp"]);
+    ASSERT_EQ(2, player->save_fields()["inventory"]["Jellopy"]);
+    // zeny：seed 預設、消費/獲得、餘額不足拒絕
+    ASSERT_EQ(1000, player->query_zeny());
+    ASSERT_EQ(1, player->spend_zeny(30));
+    ASSERT_EQ(970, player->query_zeny());
+    ASSERT_EQ(0, player->spend_zeny(971));
+    ASSERT_EQ(970, player->query_zeny());
+    ASSERT_EQ(973, player->gain_zeny(3));
+    ASSERT_EQ(973, player->save_fields()["zeny"]);
+    // quest 狀態搭在角色記錄上（feature/quest）
+    ASSERT_EQ(1, quest_d->set_quest(player->query_quests(), 7001));
+    ASSERT_EQ(0, quest_d->check_quest(
+        player->save_fields()["quests"], 7001));
+    // 背包容量：新堆疊需空 slot、既有永遠放得下
+    player->set_bag_capacity(1);
+    ASSERT_EQ(0, player->can_add_item("Red_Potion", 1));
+    ASSERT_EQ(1, player->can_add_item("Jellopy", 5));
+    player->set_bag_capacity(100);
+    ASSERT_EQ(1, player->can_add_item("Red_Potion", 1));
+
+    // 地面掉落 item instance（clone/item 於 std/item 之上）；aegis
+    // 不在 item_db 中仍以其 aegis 名存在、id 0
+    object gitem = clone_object("/clone/item");
+    gitem->setup_item(item_d->query_by_aegis("Jellopy"), "Jellopy", 1);
+    ASSERT_EQ(909, gitem->query_item_id());
+    ASSERT_EQ("黏稠液體", gitem->query_name());  // zh-TW 顯示 Name
+    ASSERT_EQ(1, gitem->query_amount());
+    object gitem2 = clone_object("/clone/item");
+    gitem2->setup_item(0, "Knife_", 1);
+    ASSERT_EQ(0, gitem2->query_item_id());
+    ASSERT_EQ("Knife_", gitem2->query_name());
+    // drop 模式為 map_d 上的 LPC 設定（預設 ground、bag
+    // 可切換）；還原預設給其他測試/e2e 開機
+    object map_d = load_object("/adm/daemons/map_d");
+    ASSERT_EQ("ground", map_d->query_drop_mode());
+    map_d->set_drop_mode("bag");
+    ASSERT_EQ("bag", map_d->query_drop_mode());
+    map_d->set_drop_mode("ground");
+    ASSERT_EQ(0, map_d->query_ground_count());
+
+    object mob = clone_object("/clone/mob");
+    mob->setup_mob(poring, 2001);
+    ASSERT_EQ(55, mob->query_hp());
+    ASSERT_EQ(2, mob->query_defense());
+    ASSERT_EQ("Poring", mob->query_name());
+
+    // skill 清單封包編碼零值記錄欄位（NV_BASIC
+    // sp_cost/cast/cooldown 為 0）
+    load_object("/adm/protocols")->define_protocols();
+    string wire = mmorpg_proto_encode("map", 0x00a5, ([
+        "count": 1,
+        "skills": ({ ([ "skill_id": 1, "level": 1, "sp_cost": 0,
+                        "range": 5, "cast_ms": 0, "cooldown_ms": 0,
+                        "target_type": 0, "name": "Basic Skill" ]) }),
+    ]));
+    ASSERT_EQ(4 + 1 + 43, sizeof(wire));
+
+    // npc script 本體編譯供執行（script_d）；Guide
+    // 範例只用 handler 支援的指令
+    object script_d = load_object("/adm/daemons/script_d");
+    ASSERT_EQ(31, script_d->compile_all());
+    ASSERT(script_d->query_compiled("Guide") > 0);
+    ASSERT(script_d->query_compiled("Quest Guide") > 0);
+    ASSERT_EQ(1, npc_d->query_scripts()[0]["supported"]);
+    ASSERT_EQ(1, npc_d->query_scripts()[1]["supported"]);
+    // NPC 事件：OnInit 於編譯時執行（問候 + NPC
+    // 變數 store 中的計數器）、timer/touch/login label 已註冊
+    ASSERT_EQ(1, script_d->has_label("Quest Guide", "OnInit"));
+    ASSERT_EQ(1, script_d->has_label("Quest Guide", "OnTimer2000"));
+    ASSERT_EQ(1, script_d->has_label("Quest Guide", "OnTouch"));
+    ASSERT_EQ(1, script_d->has_label("Quest Guide", "OnPCLogin"));
+    ASSERT_EQ(0, script_d->has_label("Guide", "OnInit"));
+    ASSERT(script_d->query_npc_var("Quest Guide", ".init_count") >= 1);
+    ASSERT(strsrch(script_d->query_npc_var("Quest Guide", ".greeting$"),
+                   "波利") >= 0);
+    mixed *timers = script_d->query_timer_labels("Quest Guide");
+    ASSERT_EQ(1, sizeof(timers));
+    ASSERT_EQ(2000, timers[0][0]);
+    ASSERT_EQ("OnTimer2000", timers[0][1]);
+    // OnTouch 冷卻門（per char+npc）
+    ASSERT_EQ(3, script_d->query_touch_radius());
+    ASSERT_EQ(1, script_d->touch_due(424242, "Quest Guide", 1000));
+    ASSERT_EQ(0, script_d->touch_due(424242, "Quest Guide", 1005));
+    ASSERT_EQ(1, script_d->touch_due(424243, "Quest Guide", 1005));
+    ASSERT_EQ(1, script_d->touch_due(424242, "Quest Guide", 1010));
+    // quest 清單封包編碼零進度記錄（state/progress
+    // 0 不可讀回為缺失欄位）
+    string qwire = mmorpg_proto_encode("map", 0x00aa, ([
+        "count": 1,
+        "quests": ({ ([ "quest_id": 7001, "state": 0, "progress": 0,
+                        "goal": 2, "title": "Poring Trouble",
+                        "target_mob": "PORING", "reward_exp": 300,
+                        "reward_zeny": 200 ]) }),
+    ]));
+    ASSERT_EQ(4 + 1 + 73, sizeof(qwire));
+
+    // ---- 二轉轉職（轉職官 script 全流程，conn 0 headless 對話）----
+    // 騎士：劍士 JobLevel 40 申請 -> 收集黏稠液體 x5 -> 守則
+    // 考驗答錯不轉、答對轉職 job 7 並發長槍、試煉變數完成。
+    object sw = clone_object("/clone/player");
+    sw->setup_char(([ "char_id": 910030, "name": "KnightHope",
+                      "hp": 100, "exp": 0, "job": 1, "level": 50,
+                      "job_level": 40, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping swp = ([ "ob": sw, "char_id": 910030,
+                     "account_id": 910030, "name": "KnightHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, swp, "轉職官");        // 申請試煉
+    script_d->respond(0, 0);                 // close
+    ASSERT_EQ(1, sw->query_script_vars()["KnightTrial"]);
+    ASSERT_EQ(1, sw->query_job());
+    script_d->talk(0, swp, "轉職官");        // 收集不足提醒
+    script_d->respond(0, 0);
+    ASSERT_EQ(1, sw->query_job());
+    sw->add_item("Jellopy", 5);
+    script_d->talk(0, swp, "轉職官");        // 考驗：next -> menu
+    script_d->respond(0, 0);
+    script_d->respond(0, 2);                 // 答錯（力量就是一切）
+    script_d->respond(0, 0);                 // close
+    ASSERT_EQ(1, sw->query_job());
+    ASSERT_EQ(5, sw->query_item_count("Jellopy"));  // 未扣除
+    script_d->talk(0, swp, "轉職官");
+    script_d->respond(0, 0);
+    script_d->respond(0, 1);                 // 答對（守護弱者與榮譽）
+    script_d->respond(0, 0);
+    ASSERT_EQ(7, sw->query_job());
+    ASSERT_EQ(2, sw->query_script_vars()["KnightTrial"]);
+    ASSERT_EQ(0, sw->query_item_count("Jellopy"));
+    ASSERT_EQ(1, sw->query_item_count("Pike"));
+    // 祭司：服事 JobLevel 40 -> 四葉幸運草 x3 -> 誓言考驗 -> job 8
+    object ac = clone_object("/clone/player");
+    ac->setup_char(([ "char_id": 910031, "name": "PriestHope",
+                      "hp": 100, "exp": 0, "job": 4, "level": 50,
+                      "job_level": 40, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping acp = ([ "ob": ac, "char_id": 910031,
+                     "account_id": 910031, "name": "PriestHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, acp, "轉職官");
+    script_d->respond(0, 0);
+    ASSERT_EQ(1, ac->query_script_vars()["PriestTrial"]);
+    ac->add_item("Clover", 3);
+    script_d->talk(0, acp, "轉職官");
+    script_d->respond(0, 0);
+    script_d->respond(0, 1);                 // 治癒傷者、撫慰亡者
+    script_d->respond(0, 0);
+    ASSERT_EQ(8, ac->query_job());
+    ASSERT_EQ(0, ac->query_item_count("Clover"));
+    ASSERT_EQ(1, ac->query_item_count("Rosary"));
+    // 條件不足：劍士 JobLevel 39 被拒（不開試煉）
+    object low = clone_object("/clone/player");
+    low->setup_char(([ "char_id": 910032, "name": "LowHope",
+                       "hp": 100, "exp": 0, "job": 1, "level": 50,
+                       "job_level": 39, "inventory": ([]),
+                       "skills": ([]) ]));
+    mapping lowp = ([ "ob": low, "char_id": 910032,
+                      "account_id": 910032, "name": "LowHope",
+                      "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, lowp, "轉職官");
+    script_d->respond(0, 0);
+    ASSERT_EQ(1, low->query_job());
+    ASSERT_EQ(0, low->query_script_vars()["KnightTrial"]);
+    // 其餘二轉：法師 JobLevel 40 確認後轉巫師
+    object mg = clone_object("/clone/player");
+    mg->setup_char(([ "char_id": 910033, "name": "WizardHope",
+                      "hp": 100, "exp": 0, "job": 2, "level": 50,
+                      "job_level": 40, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping mgp = ([ "ob": mg, "char_id": 910033,
+                     "account_id": 910033, "name": "WizardHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, mgp, "轉職官");
+    script_d->respond(0, 0);                 // next
+    script_d->respond(0, 1);                 // 確定轉職
+    script_d->respond(0, 0);                 // close
+    ASSERT_EQ(9, mg->query_job());
+
+    // ---- 三轉轉職（三轉轉職官 script 全流程）----
+    // 盧恩騎士：騎士 99/50 申請 -> 獸人獠牙 x10 -> 誓言考驗
+    object rk = clone_object("/clone/player");
+    rk->setup_char(([ "char_id": 910040, "name": "RuneHope",
+                      "hp": 100, "exp": 0, "job": 7, "level": 99,
+                      "job_level": 50, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping rkp = ([ "ob": rk, "char_id": 910040,
+                     "account_id": 910040, "name": "RuneHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, rkp, "三轉轉職官");
+    script_d->respond(0, 0);
+    ASSERT_EQ(1, rk->query_script_vars()["RuneTrial"]);
+    ASSERT_EQ(7, rk->query_job());
+    rk->add_item("Orcish_Voucher", 10);
+    script_d->talk(0, rkp, "三轉轉職官");
+    script_d->respond(0, 0);
+    script_d->respond(0, 2);                 // 答錯不轉
+    script_d->respond(0, 0);
+    ASSERT_EQ(7, rk->query_job());
+    script_d->talk(0, rkp, "三轉轉職官");
+    script_d->respond(0, 0);
+    script_d->respond(0, 1);                 // 答對
+    script_d->respond(0, 0);
+    ASSERT_EQ(4054, rk->query_job());
+    ASSERT_EQ(2, rk->query_script_vars()["RuneTrial"]);
+    ASSERT_EQ(0, rk->query_item_count("Orcish_Voucher"));
+    // 大主教：祭司 99/50 -> 四葉幸運草 x10 -> 誓言 -> 4057
+    object ab = clone_object("/clone/player");
+    ab->setup_char(([ "char_id": 910041, "name": "ArchHope",
+                      "hp": 100, "exp": 0, "job": 8, "level": 99,
+                      "job_level": 50, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping abp = ([ "ob": ab, "char_id": 910041,
+                     "account_id": 910041, "name": "ArchHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, abp, "三轉轉職官");
+    script_d->respond(0, 0);
+    ASSERT_EQ(1, ab->query_script_vars()["ArchTrial"]);
+    ab->add_item("Clover", 10);
+    script_d->talk(0, abp, "三轉轉職官");
+    script_d->respond(0, 0);
+    script_d->respond(0, 1);
+    script_d->respond(0, 0);
+    ASSERT_EQ(4057, ab->query_job());
+    // 條件不足：巫師 BaseLv 98 被拒；99/50 確認轉術士
+    object wl = clone_object("/clone/player");
+    wl->setup_char(([ "char_id": 910042, "name": "WarlockHope",
+                      "hp": 100, "exp": 0, "job": 9, "level": 98,
+                      "job_level": 50, "inventory": ([]),
+                      "skills": ([]) ]));
+    mapping wlp = ([ "ob": wl, "char_id": 910042,
+                     "account_id": 910042, "name": "WarlockHope",
+                     "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, wlp, "三轉轉職官");
+    script_d->respond(0, 0);
+    ASSERT_EQ(9, wl->query_job());
+    // 三轉技能樹繼承：盧恩含騎士/劍士技能 + 代表技能
+    object skill_d = load_object("/adm/daemons/skill_d");
+    ASSERT(skill_d->query_tree_entry("Rune_Knight",
+                                     "RK_IGNITIONBREAK"));
+    ASSERT(skill_d->query_tree_entry("Rune_Knight", "KN_PIERCE"));
+    ASSERT(skill_d->query_tree_entry("Rune_Knight", "SM_BASH"));
+    ASSERT(skill_d->query_tree_entry("Arch_Bishop",
+                                     "AB_HIGHNESSHEAL"));
+    ASSERT(skill_d->query_tree_entry("Arch_Bishop", "AL_HEAL"));
+    ASSERT(skill_d->query_tree_entry("Royal_Guard",
+                                     "LG_SHIELDPRESS"));
+    ASSERT(skill_d->query_tree_entry("Royal_Guard", "SM_BASH"));
+    ASSERT_EQ("damage", skill_d->query_effect(
+        skill_d->query_by_name("RK_IGNITIONBREAK")));
+    ASSERT_EQ("heal", skill_d->query_effect(
+        skill_d->query_by_name("AB_HIGHNESSHEAL")));
+    ASSERT_EQ("ground", skill_d->query_effect(
+        skill_d->query_by_name("WM_SEVERE_RAINSTORM")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("WA_SWING_DANCE")));
+    ASSERT(skill_d->query_status_effect(
+        skill_d->query_by_name("WA_SWING_DANCE"), 5));
+
+    // ---- 副本守衛 NPC：建立並進入 -> 變數 -> 銷毀送回 ----
+    object inst_d = load_object("/adm/daemons/instance_d");
+    object guard_p = clone_object("/clone/player");
+    guard_p->setup_char(([ "char_id": 910060, "name": "InstHope",
+                           "hp": 100, "exp": 0, "job": 7,
+                           "level": 50, "job_level": 50,
+                           "inventory": ([]), "skills": ([]) ]));
+    mapping gp = ([ "ob": guard_p, "char_id": 910060,
+                    "account_id": 910060, "name": "InstHope",
+                    "map": "prontera", "conn": 0 ]);
+    script_d->talk(0, gp, "副本守衛");
+    script_d->respond(0, 0);                 // next -> menu
+    script_d->respond(0, 1);                 // 建立並進入副本
+    script_d->respond(0, 0);                 // close
+    int inst_id = inst_d->instance_of_char(910060);
+    ASSERT(inst_id > 0);
+    ASSERT(gp["map"] != "prontera");
+    ASSERT_EQ(1, inst_d->query_vars(inst_id)["visits"]);
+    // 銷毀：回普隆德拉、實例消失
+    gp["map"] = "prontera";   // headless 對話需站在守衛圖
+    script_d->talk(0, gp, "副本守衛");
+    script_d->respond(0, 0);
+    script_d->respond(0, 4);                 // 銷毀副本
+    script_d->respond(0, 0);
+    ASSERT_EQ(0, inst_d->instance_of_char(910060));
+    ASSERT_EQ(0, inst_d->query_instance(inst_id));
+
+    // ---- 覆寫分層 pre/main/addon（auriga 形狀）----
+    // merge_overlay_rows 通用合併：後層同 id 取代、新 id 追加、
+    // 無 id 列保留
+    mixed *merged = resource_d->merge_overlay_rows(({
+        ({ ([ "Id": 1, "Buy": 999 ]), ([ "Id": 2, "Buy": 5 ]) }),
+        ({ ([ "Id": 1, "Buy": 10 ]) }),
+        ({ ([ "Id": 1, "Buy": 25 ]), ([ "Id": 3, "Buy": 7 ]),
+           ([ "Name": "noid" ]) }),
+    }), "Id");
+    ASSERT_EQ(4, sizeof(merged));
+    ASSERT_EQ(25, merged[0]["Buy"]);   // addon 勝
+    ASSERT_EQ(5, merged[1]["Buy"]);
+    ASSERT_EQ(3, merged[2]["Id"]);    // addon 新增
+    // set_overlay 驗證：未知 kind/layer 回 0 不改狀態
+    ASSERT_EQ(0, resource_d->set_overlay("bogus", "addon", "/x.yml"));
+    ASSERT_EQ(0, resource_d->set_overlay("item_db", "sideways", "/x.yml"));
+    ASSERT_EQ(0, sizeof(resource_d->query_overlay("item_db")["addon"]));
+    // 真三層載入：pre(501 Buy999) -> 主檔(10) -> addon(25 + 新990001)
+    ASSERT_EQ(1, resource_d->set_overlay("item_db", "pre",
+        "/data/item_db_pre_sample.yml"));
+    ASSERT_EQ(1, resource_d->set_overlay("item_db", "addon",
+        ({ "/data/item_db_addon_sample.yml" })));
+    ASSERT_EQ("/data/item_db_sample.yml",
+              resource_d->query_overlay("item_db")["main"]);
+    // 只載 item_db 三層（load_all 全量太貴，評估額度考量；
+    // load_kind 是 load_all 內部同一條路徑）
+    int layered = resource_d->load_kind("item_db");
+    ASSERT_EQ(25, item_d->query_item(501)["buy"]);       // addon 覆寫
+    ASSERT_EQ("自訂代幣", item_d->query_item(990001)["name"]); // 新增
+    ASSERT(layered > 67);  // 三層筆數加總（主檔 67 + pre 1 + addon 2）
+    // 清除分層 + 重載主檔：回到預設（501 Buy10），不污染後續測試
+    resource_d->clear_overlays();
+    ASSERT_EQ(0, sizeof(resource_d->query_overlay("item_db")["pre"]));
+    resource_d->load_kind("item_db");
+    ASSERT_EQ(10, item_d->query_item(501)["buy"]);
+
+    // ---- conf/import 運維差分（battle_config）----
+    object bcfg = load_object("/adm/battle_config");
+    bcfg->clear_overrides();
+    // 差分檔不存在：不報錯、套用 0 項、完全用預設
+    ASSERT_EQ(0, bcfg->set_import_path("/conf/import/no_such_file.txt"));
+    ASSERT_EQ(100, bcfg->query("base_exp_rate"));
+    // 範例差分生效：經驗 2 倍、掉落 1.5 倍；未寫的維持預設
+    ASSERT_EQ(3, bcfg->set_import_path(
+        "/conf/import/battle_conf_sample.txt"));
+    ASSERT_EQ(200, bcfg->query("base_exp_rate"));
+    ASSERT_EQ(150, bcfg->query("drop_rate"));
+    ASSERT_EQ(1, bcfg->query("death_exp_loss_pct"));
+    ASSERT_EQ(2000, bcfg->apply_rate(1000, "base_exp_rate"));
+    ASSERT_EQ(200, bcfg->query_all()["base_exp_rate"]);
+    // 執行期 override 優先於差分；清除後回差分值
+    bcfg->set_override("base_exp_rate", 300);
+    ASSERT_EQ(300, bcfg->query("base_exp_rate"));
+    bcfg->clear_overrides();
+    ASSERT_EQ(200, bcfg->query("base_exp_rate"));
+    // 還原預設差分路徑（不存在 -> 預設值），不污染後續測試
+    ASSERT_EQ(0, bcfg->set_import_path("/conf/import/battle_conf.txt"));
+    ASSERT_EQ(100, bcfg->query("base_exp_rate"));
+}

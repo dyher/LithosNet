@@ -1,0 +1,546 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 第 3 段：rAthena 對齊內容 + 公式（formula_d 屬性/體型/
+// 命中/迴避/暴擊/防禦/商店折扣、普隆德拉周邊地圖 warp 網、
+// 生態魔物、商店分工、核心技能覆蓋）。數值形狀見
+// docs/FORMULAS.md。
+void do_tests() {
+    mapping counts = load_object("/adm/daemons/resource_d")
+        ->load_all();
+    ASSERT_EQ(89, counts["items"]);   // +寵物孵化器
+    ASSERT_EQ(24, counts["mobs"]);
+    ASSERT_EQ(106, counts["skills"]);
+    ASSERT_EQ(28, counts["warps"]);
+    ASSERT_EQ(10, counts["shops"]);
+    ASSERT_EQ(43, counts["spawns"]);
+    ASSERT_EQ(31, counts["scripts"]);
+
+    object formula_d = load_object("/adm/daemons/formula_d");
+    object skill_d = load_object("/adm/daemons/skill_d");
+    object mob_d = load_object("/adm/daemons/mob_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    object npc_d = load_object("/adm/daemons/npc_d");
+    object map_d = load_object("/adm/daemons/map_d");
+
+    // ---- 屬性表：10 屬性 x 10 防禦 x 4 級完整 ----
+    mixed *eles = formula_d->elements();
+    ASSERT_EQ(10, sizeof(eles));
+    mapping table = formula_d->query_element_table();
+    foreach (mixed atk in eles) {
+        ASSERT_EQ(10, sizeof(table[atk]));
+        foreach (mixed def in eles)
+            ASSERT_EQ(4, sizeof(table[atk][def]));
+    }
+    ASSERT_EQ(150, formula_d->element_factor("Fire", "Earth", 1));
+    ASSERT_EQ(175, formula_d->element_factor("Fire", "Earth", 2));
+    ASSERT_EQ(200, formula_d->element_factor("Fire", "Earth", 4));
+    ASSERT_EQ(90, formula_d->element_factor("Fire", "Water", 1));
+    ASSERT_EQ(70, formula_d->element_factor("Fire", "Water", 3));
+    ASSERT_EQ(150, formula_d->element_factor("Water", "Fire", 1));
+    ASSERT_EQ(150, formula_d->element_factor("Wind", "Water", 1));
+    ASSERT_EQ(150, formula_d->element_factor("Earth", "Wind", 1));
+    ASSERT_EQ(125, formula_d->element_factor("Holy", "Undead", 1));
+    ASSERT_EQ(125, formula_d->element_factor("Dark", "Holy", 1));
+    ASSERT_EQ(90, formula_d->element_factor("Neutral", "Ghost", 1));
+    ASSERT_EQ(25, formula_d->element_factor("Water", "Water", 1));
+    ASSERT_EQ(0, formula_d->element_factor("Water", "Water", 2));
+    ASSERT_EQ(100, formula_d->element_factor("Neutral", "Water", 1));
+    ASSERT_EQ(100, formula_d->element_factor("", "", 1));
+    // 等級 clamp
+    ASSERT_EQ(200, formula_d->element_factor("Fire", "Earth", 9));
+    ASSERT_EQ(150, formula_d->element_factor("Fire", "Earth", 0));
+    // skill_d 查詢入口與 formula_d 同表
+    ASSERT_EQ(150, skill_d->element_factor("Fire", "Earth", 1));
+    // 段C 逐值（attr_fix.yml）：水打毒 150、毒打地 150、
+    // 聖打不死4 200、闇打不死 0（renewal 表無負值格，
+    // raw 與結算同值；夾 0 為防禦形狀）
+    ASSERT_EQ(150, formula_d->element_factor("Water", "Poison", 1));
+    ASSERT_EQ(150, formula_d->element_factor("Poison", "Earth", 1));
+    ASSERT_EQ(200, formula_d->element_factor("Holy", "Undead", 4));
+    ASSERT_EQ(0, formula_d->element_factor("Dark", "Undead", 1));
+    ASSERT_EQ(0, formula_d->element_factor_raw(
+        "Water", "Water", 4));
+    ASSERT_EQ(0, formula_d->element_factor("Water", "Water", 4));
+    // 變動詠唱素質縮短（renewal sqrt）：DEX/INT 10/10
+    // -> 76%、200/130 瞬發、0/0 不縮短
+    ASSERT_EQ(76, formula_d->variable_cast_stat_pct(10, 10));
+    ASSERT_EQ(0, formula_d->variable_cast_stat_pct(200, 130));
+    ASSERT_EQ(100, formula_d->variable_cast_stat_pct(0, 0));
+    ASSERT_EQ(760, formula_d->variable_cast_after_stat(
+        1000, 10, 10));
+    // ASPD renewal 形狀：AGI/DEX 100/100、武器延遲 40
+    // -> sqrt(2000+5000)*0.25+196-40 = 176（截斷）
+    ASSERT_EQ(176, formula_d->aspd_renewal(100, 100, 0, 40, 0, 0));
+    ASSERT_EQ(193, formula_d->aspd_renewal(200, 200, 0, 0, 0, 0));
+    ASSERT_EQ(190, formula_d->aspd_renewal(
+        200, 200, 0, 0, 0, "Baby"));
+    // 逐職武器延遲真表覆蓋 110/112（Baby_Novice/
+    // Baby_Super_Novice 回退近似列）
+    ASSERT_EQ(110, formula_d->aspd_table_coverage()["covered"]);
+    ASSERT_EQ(112, formula_d->aspd_table_coverage()["total"]);
+    ASSERT_EQ(47, formula_d->weapon_delay_for(
+        "Swordman", "1hSword", 0));
+    ASSERT_EQ(52, formula_d->weapon_delay_for(
+        "Swordman", "1hSword", 1));   // +Shield 5
+    ASSERT_EQ(40, formula_d->weapon_delay_for(
+        "Baby_Novice", "Fist", 0));   // 回退 Novice 列
+    ASSERT_EQ(-1, formula_d->weapon_delay_for(
+        "Mage", "Bow", 0));           // 表外武器
+    ASSERT_EQ(-1, formula_d->weapon_delay_for(
+        "NoSuchJob", "Fist", 0));
+    ASSERT_EQ(166, formula_d->aspd_for_job(
+        "Swordman", 50, 50, "Fist", 0, 0, "Normal"));
+    // 硬防百分比進池：DEF 100 倍率 82%、軟防另扣；
+    // ignore 50% 先折硬防至 50（倍率 90%）
+    mapping ad = formula_d->combat_atk_def(1000, 100, 10, 0);
+    ASSERT_EQ(820, ad["atk"]);
+    ASSERT_EQ(10, ad["def"]);
+    ad = formula_d->combat_atk_def(1000, 100, 10, 50);
+    ASSERT_EQ(900, ad["atk"]);
+    ad = formula_d->combat_atk_def(1000, 0, 10, 0);
+    ASSERT_EQ(1000, ad["atk"]);
+    // 經驗/掉落等級差表逐值（level_penalty.yml 對照）
+    ASSERT_EQ(140, formula_d->exp_level_factor(50, 60));
+    ASSERT_EQ(40, formula_d->exp_level_factor(50, 66));
+    ASSERT_EQ(10, formula_d->exp_level_factor(99, 50));
+    ASSERT_EQ(50, formula_d->drop_level_factor(50, 66));
+    ASSERT_EQ(100, formula_d->drop_level_factor(50, 53));
+
+    // ---- 體型修正（武器 x 體型）----
+    ASSERT_EQ(100, formula_d->size_factor("Dagger", "Small"));
+    ASSERT_EQ(75, formula_d->size_factor("Dagger", "Medium"));
+    ASSERT_EQ(50, formula_d->size_factor("Dagger", "Large"));
+    ASSERT_EQ(100, formula_d->size_factor("1hSword", "Medium"));
+    ASSERT_EQ(100, formula_d->size_factor("2hSpear", "Large"));
+    ASSERT_EQ(75, formula_d->size_factor("Bow", "Large"));
+    ASSERT_EQ(50, formula_d->size_factor("1hAxe", "Small"));
+    ASSERT_EQ(100, formula_d->size_factor("", "Large"));   // 空手
+    ASSERT_EQ(100, formula_d->size_factor("Nope", "Small"));
+
+    // ---- 命中/迴避/暴擊 ----
+    ASSERT_EQ(22, formula_d->hit_value(10, 12, 0));
+    ASSERT_EQ(2, formula_d->flee_value(1, 1, 0));
+    ASSERT_EQ(100, formula_d->hit_rate(22, 2));    // clamp 上限
+    ASSERT_EQ(80, formula_d->hit_rate(20, 20));
+    ASSERT_EQ(5, formula_d->hit_rate(0, 200));     // clamp 下限
+    // 確定性擲骰：同 seed 同結果、100 必中、0 必不中
+    ASSERT_EQ(1, formula_d->roll_pct(100, 12345));
+    ASSERT_EQ(0, formula_d->roll_pct(0, 12345));
+    ASSERT_EQ(formula_d->roll_pct(50, 777),
+              formula_d->roll_pct(50, 777));
+    int hits = 0, seed;
+    for (seed = 1; seed <= 100; seed++)
+        hits += formula_d->roll_pct(50, seed * 7919);
+    ASSERT(hits > 25 && hits < 75);
+    ASSERT_EQ(3, formula_d->crit_rate(10, 0, 0));       // LUK/3
+    ASSERT_EQ(8, formula_d->crit_rate(10, 5, 0));
+    ASSERT_EQ(6, formula_d->crit_rate(10, 5, 10));      // 目標 LUK 抵銷
+    ASSERT_EQ(0, formula_d->crit_rate(0, 0, 99));
+    ASSERT_EQ(100, formula_d->crit_rate(99, 99, 0));
+
+    // ---- 防禦減傷（硬防 + 軟防、無視防禦）----
+    ASSERT_EQ(5, formula_d->soft_defense(10));
+    ASSERT_EQ(0, formula_d->soft_defense(1));
+    ASSERT_EQ(21, formula_d->effective_defense(16, 5, 0));
+    ASSERT_EQ(13, formula_d->effective_defense(16, 5, 50));
+    ASSERT_EQ(5, formula_d->effective_defense(16, 5, 100));
+    ASSERT(formula_d->defense_reduction_pct(20, 5, 21) > 80);
+    ASSERT_EQ(0, formula_d->defense_reduction_pct(20, 5, 0));
+
+    // ---- 商人低買/高賣 + 連續攻擊 ----
+    ASSERT_EQ(0, formula_d->discount_pct(0));
+    ASSERT_EQ(7, formula_d->discount_pct(1));
+    ASSERT_EQ(24, formula_d->discount_pct(10));
+    ASSERT_EQ(93, formula_d->buy_price(100, 1));
+    ASSERT_EQ(100, formula_d->buy_price(100, 0));
+    ASSERT_EQ(1, formula_d->buy_price(1, 10));
+    ASSERT_EQ(124, formula_d->sell_price(100, 10));
+    ASSERT_EQ(25, formula_d->double_attack_rate(5));
+    ASSERT_EQ(50, formula_d->double_attack_rate(10));
+
+    // ---- 地圖註冊 + warp 網互通（含回城）----
+    mixed *maps = ({ "prontera", "prt_fild08", "prt_fild00",
+                      "prt_fild01", "prt_fild05", "prt_fild06",
+                      "prt_maze01", "izlude", "prt_fild07",
+                      "geffen", "gef_fild00", "lasagna" });
+    foreach (mixed map in maps) {
+        ASSERT_EQ(1, map_d->known_map(map));
+        ASSERT(member_array(map, map_d->query_maps()) >= 0);
+        // 格子檔存在且 100 列
+        string grid = read_file("/d/" + map + "/" + map + ".txt");
+        ASSERT(grid && sizeof(explode(grid, "\n")) >= 100);
+    }
+    ASSERT_EQ(0, map_d->known_map("prt_nope"));
+    // 每條 warp 目的地都是已註冊地圖；每張野外圖都有回
+    // prontera 或往 prontera 方向的 warp（回城路徑存在）
+    foreach (mixed map in maps)
+        foreach (mixed w in npc_d->query_warps(map))
+            ASSERT_EQ(1, map_d->known_map(w["dest_map"]));
+    ASSERT_EQ("prt_fild01",
+              npc_d->query_warp("prt_north")["dest_map"]);
+    ASSERT_EQ("prontera",
+              npc_d->query_warp("fild01_south")["dest_map"]);
+    ASSERT_EQ("prt_maze01",
+              npc_d->query_warp("fild01_maze")["dest_map"]);
+    ASSERT_EQ("prt_fild01",
+              npc_d->query_warp("maze01_south")["dest_map"]);
+    ASSERT_EQ("prt_fild00",
+              npc_d->query_warp("prt_west")["dest_map"]);
+    ASSERT_EQ("prt_fild06",
+              npc_d->query_warp("prt_east")["dest_map"]);
+    ASSERT_EQ("lasagna",
+              npc_d->query_warp("izlude_lasagna")["dest_map"]);
+    ASSERT_EQ("izlude",
+              npc_d->query_warp("lasagna_izlude")["dest_map"]);
+    ASSERT_EQ("prt_fild05",
+              npc_d->query_warp("fild06_north")["dest_map"]);
+    ASSERT_EQ("prt_fild06",
+              npc_d->query_warp("fild05_southeast")["dest_map"]);
+    // 依斯魯得/吉芬 warp 網接回普隆德拉方向
+    ASSERT_EQ("izlude",
+              npc_d->query_warp("fild08_izlude")["dest_map"]);
+    ASSERT_EQ("prt_fild08",
+              npc_d->query_warp("izlude_west")["dest_map"]);
+    ASSERT_EQ("prt_fild07",
+              npc_d->query_warp("izlude_east")["dest_map"]);
+    ASSERT_EQ("izlude",
+              npc_d->query_warp("fild07_west")["dest_map"]);
+    ASSERT_EQ("geffen",
+              npc_d->query_warp("fild00_geffen")["dest_map"]);
+    ASSERT_EQ("prt_fild00",
+              npc_d->query_warp("geffen_east")["dest_map"]);
+    ASSERT_EQ("gef_fild00",
+              npc_d->query_warp("geffen_west")["dest_map"]);
+    ASSERT_EQ("geffen",
+              npc_d->query_warp("gef_fild00_east")["dest_map"]);
+    // 城鎮商店/NPC/spawn 形狀
+    int iz_shops = 0, gef_shops = 0;
+    foreach (mixed shop in npc_d->query_shops()) {
+        if (shop["map"] == "izlude") iz_shops++;
+        if (shop["map"] == "geffen") gef_shops++;
+    }
+    ASSERT_EQ(2, iz_shops);
+    ASSERT_EQ(2, gef_shops);
+    ASSERT(sizeof(npc_d->query_spawns("prt_fild07")) >= 4);
+    ASSERT(sizeof(npc_d->query_spawns("gef_fild00")) >= 5);
+
+    // node 分圖相容：新地圖可被 node 子集載入路由
+    object node_d = load_object("/adm/daemons/node_d");
+    node_d->configure(([ "role": "coordinator", "name": "coord",
+                         "maps": ({ "prontera", "prt_maze01" }),
+                         "map_port": 15122, "secret": "s" ]));
+    ASSERT_EQ(1, node_d->route_for_map("prt_maze01")["local"]);
+    ASSERT_EQ(1, node_d->owns_map("prt_maze01"));
+    node_d->configure(([ "role": "single", "name": "single",
+                         "maps": ({ "prontera", "prt_fild08" }),
+                         "map_port": 15121 ]));
+
+    // ---- 生態魔物：>=20、繁中名、掉落物可解析、spawn 分佈 ----
+    ASSERT(mob_d->query_count() >= 20);
+    ASSERT_EQ("盜蟲", mob_d->query_by_aegis("THIEF_BUG")["name"]);
+    ASSERT_EQ("蒼蠅", mob_d->query_by_aegis("CHONCHON")["name"]);
+    ASSERT_EQ("大嘴鳥", mob_d->query_by_aegis("PECOPECO")["name"]);
+    ASSERT_EQ("Large", mob_d->query_by_aegis("PECOPECO")["size"]);
+    ASSERT_EQ("搖滾蝗蟲", mob_d->query_by_aegis("ROCKER")["name"]);
+    ASSERT_EQ("蘑菇", mob_d->query_by_aegis("SPORE")["name"]);
+    ASSERT_EQ("毒魔菇", mob_d->query_by_aegis("POPORING")["name"]);
+    ASSERT_EQ("Poison", mob_d->query_by_aegis("POPORING")["element"]);
+    ASSERT_EQ("馬林", mob_d->query_by_aegis("MARIN")["name"]);
+    ASSERT_EQ(2, mob_d->query_by_aegis("MARIN")["element_level"]);
+    foreach (mixed aegis in ({ "PICKY", "PUPA", "MANDRAGORA",
+                               "HORNET", "ANDRE", "ORC_WARRIOR",
+                               "POISON_SPORE", "FAMILIAR", "ZOMBIE" })) {
+        mapping mob = mob_d->query_by_aegis(aegis);
+        ASSERT(mob && mob["hp"] > 0 && sizeof(mob["drops"]) > 0);
+        foreach (mixed drop in mob["drops"])
+            ASSERT(item_d->query_by_aegis(drop["item"]));
+    }
+    // 主動怪模式（獸人/盜蟲/殭屍 Ai 04）
+    ASSERT(mob_d->query_by_aegis("ORC_WARRIOR")["modes"]["aggressive"]);
+    ASSERT(mob_d->query_by_aegis("ZOMBIE")["modes"]["aggressive"]);
+    // boss 範例黃金蟲：Class Boss + Modes Detector（段B
+    // 偵破隱匿的資料形狀，結算在 map_d/sc_expand 驗證）
+    mapping gtb = mob_d->query_by_aegis("GOLDEN_THIEF_BUG");
+    ASSERT_EQ("黃金蟲", gtb["name"]);
+    ASSERT_EQ("Boss", gtb["class"]);
+    ASSERT_EQ(1, gtb["modes"]["detector"]);
+    ASSERT_EQ(1, gtb["modes"]["aggressive"]);
+    // 每張新圖都有 spawn、spawn 的 mob 都在 mob_db
+    foreach (mixed map in maps) {
+        if (member_array(map, ({ "prontera", "izlude", "geffen", "lasagna" })) >= 0)
+            continue;   // 城鎮圖 spawn 少/無
+        mixed *spawns = npc_d->query_spawns(map);
+        ASSERT(sizeof(spawns) >= 2);
+        foreach (mixed spawn in spawns)
+            ASSERT(mob_d->query_mob(spawn["mob_id"]));
+    }
+    // 入口守衛 script 存在（繁中名）
+    mapping guard_names = ([]);
+    foreach (mixed sc in npc_d->query_scripts())
+        guard_names[sc["name"]] = 1;
+    foreach (mixed name in ({ "西原野守衛", "北原野守衛",
+                              "東北原野守衛", "東原野守衛",
+                              "迷宮守衛", "依斯魯得嚮導", "吉芬嚮導",
+                              "依斯魯得原野守衛", "吉芬原野守衛" }))
+        ASSERT(guard_names[name]);
+
+    // ---- 商店分工：武器/防具/道具/箭矢 ----
+    mapping arrow_shop = npc_d->query_shop("箭矢商人");
+    ASSERT(arrow_shop);
+    ASSERT_EQ(1, npc_d->query_shop_entry("箭矢商人", 1750)["price"]);
+    ASSERT(npc_d->query_shop_entry("箭矢商人", 1752));  // 火箭矢
+    ASSERT(npc_d->query_shop_entry("箭矢商人", 1065));  // 陷阱
+    ASSERT(npc_d->query_shop_entry("雜貨商人", 501));
+    ASSERT(npc_d->query_shop_entry("雜貨商人", 505));
+    ASSERT_EQ(0, npc_d->query_shop_entry("防具商人", 501));
+    ASSERT_EQ(0, npc_d->query_shop_entry("Weapon Dealer", 1750));
+    ASSERT(npc_d->query_shop_entry("Weapon Dealer", 1701));  // 弓
+    ASSERT(npc_d->query_shop_entry("防具商人", 2301));
+
+    // 武器屬性聚合：火箭矢 EquipScript bAtkEle -> Fire
+    object archer = clone_object("/clone/player");
+    archer->setup_char(([ "char_id": 910040, "name": "ArrowTester",
+                          "hp": 100, "exp": 0, "job": 3,
+                          "inventory": ([]), "skills": ([]) ]));
+    archer->add_item("Fire_Arrow", 10);
+    mapping ap = ([ "ob": archer, "char_id": 910040,
+                    "account_id": 910040, "name": "ArrowTester",
+                    "map": "prontera", "conn": 0 ]);
+    ASSERT_EQ(1, item_d->equip(archer, "Fire_Arrow", ap)["ok"]);
+    ASSERT_EQ("Fire", archer->query_equip_bonus()["atk_element"]);
+    // 火箭打地屬性搖滾蝗蟲 150、打水屬性馬林（水2）80
+    ASSERT_EQ(150, formula_d->element_factor(
+        archer->query_equip_bonus()["atk_element"], "Earth", 1));
+    ASSERT_EQ(80, formula_d->element_factor(
+        archer->query_equip_bonus()["atk_element"], "Water", 2));
+
+    // ---- 核心技能覆蓋（>=40）----
+    ASSERT(skill_d->query_count() >= 40);
+    ASSERT_EQ("heal", skill_d->query_effect(
+        skill_d->query_by_name("NV_FIRSTAID")));
+    ASSERT_EQ("急救術",
+              skill_d->query_by_name("NV_FIRSTAID")["description"]);
+    ASSERT_EQ("damage", skill_d->query_effect(
+        skill_d->query_by_name("SM_BASH")));       // 狂擊
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("SM_ENDURE")));     // 霸體
+    foreach (mixed name in ({ "MG_FIREBOLT", "MG_COLDBOLT",
+                              "MG_LIGHTNINGBOLT", "MG_NAPALMBEAT",
+                              "AC_DOUBLE", "AC_SHOWER" }))
+        ASSERT_EQ("damage", skill_d->query_effect(
+            skill_d->query_by_name(name)));
+    ASSERT_EQ("Ghost",
+              skill_d->query_by_name("MG_NAPALMBEAT")["element"]);
+    ASSERT_EQ("Fire",
+              skill_d->query_by_name("SM_MAGNUM")["element"]);
+    ASSERT_EQ("trap", skill_d->query_target_kind(
+        skill_d->query_by_name("HT_ANKLESNARE")));
+    ASSERT_EQ("ground", skill_d->query_effect(
+        skill_d->query_by_name("HT_ANKLESNARE")));
+    // 陷阱 ItemCost 形狀
+    mapping trap_def = skill_d->query_by_name("HT_ANKLESNARE");
+    ASSERT_EQ(1, sizeof(trap_def["requires"]["item_cost"]));
+    ASSERT_EQ("Trap", trap_def["requires"]["item_cost"][0]["item"]);
+    // 被動技能施放拒絕形狀（effect none / passive）
+    foreach (mixed name in ({ "MC_DISCOUNT", "MC_OVERCHARGE",
+                              "MC_VENDING", "TF_DOUBLE", "AC_OWL",
+                              "AC_VULTURE", "SM_RECOVERY" })) {
+        mapping def = skill_d->query_by_name(name);
+        ASSERT_EQ("passive", skill_d->query_target_kind(def));
+        ASSERT_EQ("none", skill_d->query_effect(def));
+    }
+    // 狀態技能結算對映
+    mapping angelus = skill_d->query_status_effect(
+        skill_d->query_by_name("AL_ANGELUS"), 5);
+    ASSERT_EQ("SC_ANGELUS", angelus["sc"]);
+    ASSERT_EQ(5, angelus["bonus"]["defense"]);
+    mapping conc = skill_d->query_status_effect(
+        skill_d->query_by_name("AC_CONCENTRATION"), 5);
+    ASSERT_EQ("SC_CONCENTRATE", conc["sc"]);
+    ASSERT_EQ(10, conc["bonus"]["hit"]);
+    mapping hiding = skill_d->query_status_effect(
+        skill_d->query_by_name("TF_HIDING"), 5);
+    ASSERT_EQ("SC_HIDING", hiding["sc"]);
+    ASSERT_EQ(10, hiding["bonus"]["flee"]);
+    mapping cart = skill_d->query_status_effect(
+        skill_d->query_by_name("MC_PUSHCART"), 3);
+    ASSERT_EQ("SC_PUSHCART", cart["sc"]);
+    ASSERT_EQ("OPTION_CART", cart["option"]);
+    // 移速懲罰官方公式 -(50-5*等級)：等級 3 = -35
+    ASSERT_EQ(-35, cart["bonus"]["speed_rate"]);
+    mapping detox = skill_d->query_status_effect(
+        skill_d->query_by_name("TF_DETOXIFY"), 1);
+    ASSERT(member_array("SC_POISON", detox["remove"]) >= 0);
+    ASSERT_EQ("heal", skill_d->query_effect(
+        skill_d->query_by_name("AL_HEAL")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("AL_INCAGI")));
+    ASSERT_EQ("status", skill_d->query_effect(
+        skill_d->query_by_name("AL_BLESSING")));
+
+    // map_d 衍生值：被動梟鷹/禿鷹進 hit 計算
+    object hunter = clone_object("/clone/player");
+    hunter->setup_char(([ "char_id": 910041, "name": "HitTester",
+                          "hp": 100, "exp": 0, "job": 3, "level": 10,
+                          "inventory": ([]), "skills": ([]) ]));
+    mapping hp_rec = ([ "ob": hunter, "char_id": 910041,
+                        "name": "HitTester", "map": "prontera" ]);
+    int hit_before = map_d->player_hit(hp_rec);
+    hunter->learn_skill("AC_OWL", 5);
+    hunter->learn_skill("AC_VULTURE", 5);
+    ASSERT_EQ(hit_before + 10, map_d->player_hit(hp_rec));
+    ASSERT(map_d->player_flee(hp_rec) > 10);
+    ASSERT_EQ(2, map_d->mob_flee(mob_d->query_mob(1002)));
+
+    // ---- Renewal 等級差經驗/掉落修正 ----
+    ASSERT_EQ(100, formula_d->exp_level_factor(50, 50));
+    ASSERT_EQ(105, formula_d->exp_level_factor(50, 53));
+    ASSERT_EQ(140, formula_d->exp_level_factor(50, 60));
+    ASSERT_EQ(115, formula_d->exp_level_factor(50, 65));
+    ASSERT_EQ(40, formula_d->exp_level_factor(50, 66));
+    ASSERT_EQ(40, formula_d->exp_level_factor(50, 99));
+    ASSERT_EQ(100, formula_d->exp_level_factor(50, 45));
+    ASSERT_EQ(95, formula_d->exp_level_factor(50, 44));
+    ASSERT_EQ(85, formula_d->exp_level_factor(50, 34));
+    ASSERT_EQ(10, formula_d->exp_level_factor(99, 1));
+    ASSERT_EQ(100, formula_d->drop_level_factor(50, 50));
+    ASSERT_EQ(90, formula_d->drop_level_factor(50, 54));
+    ASSERT_EQ(50, formula_d->drop_level_factor(50, 66));
+    ASSERT_EQ(90, formula_d->drop_level_factor(50, 46));
+    ASSERT_EQ(50, formula_d->drop_level_factor(99, 1));
+    // ---- Renewal 素質公式形狀 ----
+    ASSERT_EQ(25 + 100 + 10 + 10,
+              formula_d->status_atk(100, 100, 50, 30, 0));
+    ASSERT_EQ(25 + 100 + 10 + 10,
+              formula_d->status_atk(100, 50, 100, 30, 1));
+    ASSERT_EQ(25 + 100 + 10 + 10,
+              formula_d->status_matk(100, 100, 50, 30));
+    ASSERT_EQ(50 + 10 + 50,
+              formula_d->soft_defense_renewal(100, 100, 50));
+    ASSERT_EQ(50 + 10 + 25,
+              formula_d->soft_magic_defense_renewal(100, 100, 50));
+    ASSERT_EQ(100, formula_d->hard_defense_factor_pct(0));
+    ASSERT_EQ(82, formula_d->hard_defense_factor_pct(100));
+    ASSERT(formula_d->hard_defense_factor_pct(500) <
+           formula_d->hard_defense_factor_pct(100));
+    // ---- 影子裝備欄位：與一般裝備同時穿、加成同池 ----
+    mapping shadow = item_d->query_by_aegis("Sample_Shadow_Armor");
+    ASSERT(shadow);
+    ASSERT_EQ("Shadow_Armor", item_d->equip_slot(shadow));
+    ASSERT_EQ(100, shadow["equip_level_min"]);
+    object rk2 = clone_object("/clone/player");
+    rk2->setup_char(([ "char_id": 910050, "name": "ShadowTester",
+                       "hp": 100, "exp": 0, "job": 4054,
+                       "level": 100, "job_level": 1,
+                       "inventory": ([ "Sample_Shadow_Armor": 1,
+                                       "Sample_Bonus_Armor": 1 ]),
+                       "skills": ([]) ]));
+    mapping rk2p = ([ "ob": rk2, "char_id": 910050,
+                      "account_id": 910050, "name": "ShadowTester",
+                      "map": "prontera", "conn": 0 ]);
+    int str_before = rk2->query_stat("str");
+    mapping eq = item_d->equip(rk2, "Sample_Shadow_Armor", rk2p);
+    ASSERT_EQ(1, eq["ok"]);
+    ASSERT_EQ("Shadow_Armor", eq["slot"]);
+    ASSERT_EQ(str_before + 3, rk2->query_stat("str"));
+    // 一般鎧甲另欄位同時穿，不互相取代
+    eq = item_d->equip(rk2, "Sample_Bonus_Armor", rk2p);
+    ASSERT_EQ(1, eq["ok"]);
+    ASSERT_EQ("Armor", eq["slot"]);
+    ASSERT_EQ("Sample_Shadow_Armor",
+              rk2->query_equipped("Shadow_Armor"));
+    // 等級不足拒穿影子裝備（EquipLevelMin 100）
+    object low2 = clone_object("/clone/player");
+    low2->setup_char(([ "char_id": 910051, "name": "LowShadow",
+                        "hp": 100, "exp": 0, "job": 7, "level": 99,
+                        "job_level": 50,
+                        "inventory": ([ "Sample_Shadow_Armor": 1 ]),
+                        "skills": ([]) ]));
+    mapping low2p = ([ "ob": low2, "char_id": 910051,
+                       "account_id": 910051, "name": "LowShadow",
+                       "map": "prontera", "conn": 0 ]);
+    ASSERT_EQ(0, item_d->equip(low2, "Sample_Shadow_Armor",
+                               low2p)["ok"]);
+
+    // ---- 公式逐值校準深化：特性/HIT·FLEE·ASPD/硬軟防 ----
+    // 特性新形狀鍵（P.ATK/S.MATK/RES/MRES/C.RATE）滿值量級，
+    // 既有值不變（pow 10 -> attack_pct 5）
+    ASSERT_EQ(5, formula_d->trait_value_at("pow", 10,
+                                           "attack_pct"));
+    ASSERT_EQ(20, formula_d->trait_value_at("pow", 100, "p_atk"));
+    ASSERT_EQ(20, formula_d->trait_value_at("spl", 100,
+                                            "s_matk"));
+    ASSERT_EQ(20, formula_d->trait_value_at("sta", 100, "res"));
+    ASSERT_EQ(20, formula_d->trait_value_at("wis", 100, "mres"));
+    ASSERT_EQ(10, formula_d->trait_value_at("con", 100,
+                                            "aspd_pct"));
+    ASSERT_EQ(33, formula_d->trait_value_at("crt", 100,
+                                            "c_rate"));
+    mapping trait_all = formula_d->trait_effects(([
+        "pow": 100, "sta": 100, "wis": 100, "spl": 100,
+        "con": 100, "crt": 100 ]));
+    ASSERT_EQ(20, trait_all["p_atk"]);
+    ASSERT_EQ(20, trait_all["res"]);
+    ASSERT_EQ(33, trait_all["c_rate"]);
+    // 里程碑/逐點差分/形狀中繼資料（誠實近似標記）
+    mixed *miles = formula_d->trait_milestones("pow",
+                                               "attack_pct");
+    ASSERT_EQ(11, sizeof(miles));
+    ASSERT_EQ(0, miles[0]["value"]);
+    ASSERT_EQ(25, miles[5]["value"]);       // 50 點
+    ASSERT_EQ(50, miles[10]["value"]);      // 100 點
+    ASSERT_EQ(1, formula_d->trait_delta_at("pow", 10,
+                                           "attack_pct"));
+    ASSERT_EQ(0, formula_d->trait_delta_at("pow", 1,
+                                           "attack_pct"));
+    ASSERT_EQ(0, formula_d->trait_table_shape()["calibrated"]);
+    ASSERT_EQ("formula_approx",
+              formula_d->trait_table_shape()["source"]);
+    // Renewal HIT/FLEE（含 LUK 成分）+ 完全迴避 + 分解表
+    ASSERT_EQ(215, formula_d->hit_value_renewal(100, 100, 30, 5));
+    ASSERT_EQ(215, formula_d->flee_value_renewal(100, 100, 50, 5));
+    ASSERT_EQ(10, formula_d->perfect_dodge_rate(100, 0));
+    ASSERT_EQ(100, formula_d->perfect_dodge_rate(100, 95));
+    ASSERT_EQ(0, formula_d->perfect_dodge_rate(0, 0));
+    mapping hf = formula_d->hit_flee_breakdown(100, 100, 100,
+                                               30, 5, 5);
+    ASSERT_EQ(10, hf["hit_luk_part"]);
+    ASSERT_EQ(6, hf["flee_luk_part"]);
+    ASSERT_EQ(215, hf["hit"]);
+    ASSERT_EQ(211, hf["flee"]);
+    ASSERT_EQ(80, formula_d->hit_rate_bounds()["base"]);
+    // ASPD 換算：150 -> 1000ms/1.00 次、193 -> 140ms/7.14 次
+    ASSERT_EQ(1000, formula_d->aspd_delay_ms(150));
+    ASSERT_EQ(140, formula_d->aspd_delay_ms(193));
+    ASSERT_EQ(100, formula_d->aspd_attacks_per_sec_x100(150));
+    ASSERT_EQ(714, formula_d->aspd_attacks_per_sec_x100(193));
+    ASSERT_EQ(193, formula_d->aspd_cap_for("Normal"));
+    ASSERT_EQ(190, formula_d->aspd_cap_for("Baby"));
+    mixed *aspd_rows = formula_d->aspd_table();
+    ASSERT_EQ(7, sizeof(aspd_rows));
+    ASSERT_EQ(140, aspd_rows[6]["delay_ms"]);
+    // 硬防/軟防 Renewal 形狀：倍率減傷後扣軟防、至少 1
+    ASSERT_EQ(770, formula_d->renewal_damage_after_defense(
+        1000, 100, 50, 0));                 // 1000*82% - 50
+    ASSERT_EQ(950, formula_d->renewal_damage_after_defense(
+        1000, 100, 50, 100));               // 全無視硬防
+    ASSERT_EQ(1, formula_d->renewal_damage_after_defense(
+        10, 500, 50, 0));
+    ASSERT_EQ(0, formula_d->renewal_damage_after_defense(
+        0, 100, 50, 0));
+    mixed *def_rows = formula_d->hard_defense_table();
+    ASSERT_EQ(7, sizeof(def_rows));
+    ASSERT_EQ(100, def_rows[0]["factor_pct"]);
+    ASSERT_EQ(82, def_rows[2]["factor_pct"]);   // DEF 100
+    ASSERT_EQ(18, def_rows[2]["reduction_pct"]);
+    ASSERT(def_rows[6]["factor_pct"] < def_rows[2]["factor_pct"]);
+    mapping soft = formula_d->soft_defense_breakdown(
+        100, 100, 50, 100);
+    ASSERT_EQ(50, soft["physical"]["vit_part"]);
+    ASSERT_EQ(10, soft["physical"]["agi_part"]);
+    ASSERT_EQ(110, soft["physical"]["total"]);
+    ASSERT_EQ(95, soft["magical"]["total"]);
+    ASSERT_EQ(formula_d->soft_defense_renewal(100, 100, 50),
+              soft["physical"]["total"]);
+}

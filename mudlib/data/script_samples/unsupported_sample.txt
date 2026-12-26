@@ -1,0 +1,16 @@
+// Deliberately uses commands outside the current handler subset:
+// these parse fine but report as unsupported commands (honest list),
+// and error at runtime instead of silently doing nothing. (Quest
+// commands used to be the example here; they are supported now.)
+
+prontera,68,60,4	script	Storage Keeper	104,{
+	mes "[Storage Keeper]";
+	if (getskilllv(1) > 0) {
+		mes "Let me open your storage.";
+		openstorage;
+	} else {
+		mes "Learn Basic Skill first.";
+	}
+	close;
+	end;
+}

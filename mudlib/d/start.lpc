@@ -1,0 +1,15 @@
+// 一個簡單的 room 物件。
+
+void create() { }
+
+void describe(object who) {
+    string desc = "A plain room, empty but for you.\n";
+    write("\n" + desc);
+    object *inv = all_inventory(this_object());
+    if (sizeof(inv)) {
+        write("You see:\n");
+        foreach (object o in inv) write("  " + file_name(o) + "\n");
+    }
+}
+
+void init() { }

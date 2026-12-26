@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeolithSharp 頁遊</title>
+<style>
+body{font-family:system-ui,"Noto Sans TC",sans-serif;background:#17202a;color:#eef;margin:0;padding:16px}
+main{max-width:980px;margin:auto} .card{background:#223140;border-radius:12px;padding:16px;margin:12px 0}
+input,button{font-size:16px;padding:8px;border-radius:8px;border:1px solid #567} button{background:#2e86c1;color:white;cursor:pointer}
+#game{display:none;gap:16px;flex-wrap:wrap} canvas{background:#7fb069;border:2px solid #dfe;border-radius:8px;max-width:100%}
+#log{height:180px;overflow:auto;background:#111a22;padding:10px;border-radius:8px;white-space:pre-wrap}
+.char{margin:6px 6px 0 0}.hint{color:#bcd}
+h3{margin:14px 0 6px}.row{margin:8px 0}.opt{margin:4px 4px 0 0}
+.item{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}
+.item input{width:56px}
+.bar{height:14px;background:#111a22;border-radius:7px;overflow:hidden;margin:4px 0}
+.bar>div{height:100%;transition:width .2s}
+#hpFill{background:#e53935}#spFill{background:#1e88e5}
+#hotbar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.slot{width:64px;min-height:52px;background:#223140;border:1px solid #567;border-radius:8px;
+ padding:4px;text-align:center;cursor:pointer;position:relative;font-size:12px}
+.slot .key{position:absolute;top:2px;left:5px;color:#bcd}
+.slot .cd{color:#ffeb3b;font-weight:bold}
+.slot.empty{opacity:.45;cursor:default}
+.slot button{font-size:11px;padding:1px 5px}
+</style>
+</head>
+<body><main>
+<h1>NeolithSharp 頁遊</h1>
+<p class="hint">免安裝：瀏覽器開啟本頁即可。示範帳號 hero / secret、mage / secret。地圖點空地移動、點實體選目標。</p>
+<section id="loginCard" class="card">
+<label>帳號 <input id="account" value="hero"></label>
+<label>密碼 <input id="password" type="password" value="secret"></label>
+<button id="loginBtn">登入</button>
+<div id="chars"></div><p id="status">尚未連線</p>
+</section>
+<section id="game">
+<div class="card"><canvas id="map" width="600" height="600"></canvas></div>
+<div class="card" style="flex:1;min-width:280px">
+<div id="me"></div>
+<div class="bar"><div id="hpFill" style="width:100%"></div></div>
+<div class="bar"><div id="spFill" style="width:100%"></div></div>
+<p class="row"><span id="target">目標：無（點地圖上的實體選取）</span>
+<button id="attackBtn">攻擊</button>
+<button id="respawnBtn" style="display:none">重生</button></p>
+<h3>技能欄（數字鍵 1-9、0 施放）</h3>
+<div id="hotbar"></div>
+<div id="log"></div>
+<p><input id="chat" placeholder="輸入聊天內容" style="width:70%"> <button id="sendBtn">送出</button></p>
+<h3>NPC 對話</h3>
+<p class="row"><input id="npcName" value="Guide"> <button id="talkBtn">對話</button></p>
+<div id="npcOpts"></div>
+<h3>商店</h3>
+<p class="row"><input id="shopName" value="Tool Dealer"> <button id="shopBtn">商店</button></p>
+<div id="shopList"></div>
+<p class="row">出售物品編號 <input id="sellId" type="number" value="501" style="width:80px">
+數量 <input id="sellCount" type="number" value="1" style="width:56px">
+<button id="sellBtn">出售</button></p>
+<h3>SPR/ACT 實體渲染（資源自備，本機讀取不上傳）</h3>
+<p class="row"><input type="file" id="sprFile" accept=".spr"> <input type="file" id="actFile" accept=".act">
+<button id="sprBtn">載入並套用到實體</button></p>
+<p class="row"><label><input type="checkbox" id="sprAll" checked> 套用到全部實體（取消只套自己）</label>
+<label>縮放 <input id="sprScale" type="number" value="0.5" min="0.1" max="2" step="0.1" style="width:56px"></label></p>
+<p class="row hint" id="sprStatus">尚未載入資源：實體以色塊繪製。選 SPR（可加 ACT）後實體改以 sprite 繪製（方向/動作 frame）。</p>
+<canvas id="sprCanvas" width="200" height="200" style="background:#223"></canvas>
+<h3>技能</h3>
+<p class="row"><button id="skillBtn">技能</button>
+學習技能編號 <input id="learnId" type="number" style="width:72px">
+<button id="learnBtn">學習</button></p>
+<div id="skillList"></div>
+<h3>背包</h3>
+<p class="row"><button id="bagBtn">重新整理背包</button>
+使用物品編號 <input id="useId" type="number" value="501" style="width:72px">
+<button id="useBtn">使用</button></p>
+<div id="bagCounts"></div>
+<div id="bagList"></div>
+<h3>裝備</h3>
+<div id="equipList"></div>
+<p class="row" id="equipStats">穿脫裝備後顯示加成與素質。</p>
+<h3>組隊</h3>
+<p class="row">隊伍名 <input id="partyName" value="測試隊" style="width:110px">
+<button id="partyCreateBtn">建立</button>
+<button id="partyListBtn">列表</button>
+<button id="partyLeaveBtn">離開</button>
+<button id="partyDisbandBtn">解散</button></p>
+<p class="row">邀請角色名 <input id="partyInviteName" style="width:110px">
+<button id="partyInviteBtn">邀請</button>
+<button id="partyAcceptBtn">接受邀請</button>
+<button id="partyDeclineBtn">拒絕邀請</button></p>
+<p class="row"><label><input type="checkbox" id="partyExpShare"> 經驗分享</label></p>
+<div id="partyList"></div>
+<h3>任務</h3>
+<p class="row"><button id="questBtn">任務</button></p>
+<div id="questList"></div>
+<h3>傳送點</h3>
+<p class="row"><button id="warpBtn">傳送點</button></p>
+<div id="warpList"></div>
+<h3>倉庫</h3>
+<p class="row"><button id="storageOpenBtn">開個人倉庫</button>
+<button id="guildStorageOpenBtn">開公會倉庫</button>
+<button id="storageCloseBtn">關倉</button></p>
+<p class="row">存入物品編號 <input id="storageItemId" type="number" value="501" style="width:72px">
+數量 <input id="storageCount" type="number" value="1" style="width:56px">
+<button id="storageDepositBtn">存入</button></p>
+<div id="storageList"></div>
+<h3>公會</h3>
+<p class="row">公會名 <input id="guildName" style="width:110px">
+<button id="guildCreateBtn">建立（需 Emperium）</button>
+<button id="guildListBtn">列表</button>
+<button id="guildLeaveBtn">離開</button>
+<button id="guildDisbandBtn">解散</button></p>
+<p class="row">邀請角色名 <input id="guildInviteName" style="width:110px">
+<button id="guildInviteBtn">邀請</button>
+<button id="guildAcceptBtn">接受邀請</button>
+<button id="guildDeclineBtn">拒絕邀請</button></p>
+<p class="row"><input id="guildChat" placeholder="公會聊天內容" style="width:70%">
+<button id="guildChatBtn">公會聊天</button></p>
+<div id="guildList"></div>
+<h3>交易</h3>
+<p class="row">對象角色名 <input id="tradeTarget" style="width:110px">
+<button id="tradeInviteBtn">邀請交易</button>
+<button id="tradeAcceptBtn">接受</button>
+<button id="tradeDeclineBtn">拒絕</button>
+<button id="tradeStateBtn">狀態</button></p>
+<p class="row">放物品編號 <input id="tradeItemId" type="number" value="501" style="width:72px">
+數量 <input id="tradeCount" type="number" value="1" style="width:56px">
+<button id="tradeAddBtn">放入</button>
+zeny <input id="tradeZeny" type="number" value="0" style="width:80px">
+<button id="tradeZenyBtn">設定 zeny</button></p>
+<p class="row"><button id="tradeLockBtn">確認鎖定</button>
+<button id="tradeCancelBtn">取消交易</button></p>
+<div id="tradeList"></div>
+<h3>郵件</h3>
+<p class="row"><button id="mailInboxBtn">收件匣</button></p>
+<p class="row">收件人 <input id="mailTarget" style="width:100px">
+標題 <input id="mailTitle" style="width:140px"></p>
+<p class="row">內容 <input id="mailBody" style="width:60%"></p>
+<p class="row">附件物品編號 <input id="mailItemId" type="number" value="0" style="width:72px">
+數量 <input id="mailCount" type="number" value="1" style="width:56px">
+zeny <input id="mailZeny" type="number" value="0" style="width:80px">
+<button id="mailSendBtn">寄送</button></p>
+<div id="mailList"></div>
+<div id="mailDetail"></div>
+<h3>拍賣</h3>
+<p class="row"><button id="auctionListBtn">拍賣列表</button></p>
+<p class="row">上架物品編號 <input id="auctionItemId" type="number" value="501" style="width:72px">
+數量 <input id="auctionCount" type="number" value="1" style="width:56px">
+起標價 <input id="auctionStart" type="number" value="100" style="width:80px">
+一口價 <input id="auctionBuyout" type="number" value="0" style="width:80px">
+<button id="auctionCreateBtn">上架</button></p>
+<div id="auctionList"></div>
+</div></section>
+</main>
+<script src="spr.js"></script>
+<script>
+"use strict";
+const q=new URLSearchParams(location.search);
+const WS_PORT=q.get("ws")||"5999";
+const TARGET={login:q.get("login")||"127.0.0.1:16900",char:q.get("char")||"127.0.0.1:16121",map:q.get("map")||"127.0.0.1:15121"};
+const $=id=>document.getElementById(id), enc=new TextEncoder(), dec=new TextDecoder();
+let auth,accountId,login2,sex,charId,mapWs,entities=new Map(),selfPos={x:50,y:50};
+let targetId=0,targetName="",curShop="";
+// 玩法 UI 狀態：技能表/技能欄/冷卻、已知物品數量（交易/狀態/
+// 使用/獎勵/拾取封包追蹤；背包無全量清單封包，裝備實例走
+// 0x00c5/0x00c6）、地面物品、任務表。
+let skillsById=new Map(),cooldownUntil=new Map(),instances=[];
+let bagCounts=new Map(),groundItems=new Map(),quests=new Map();
+let hotbar=Array(10).fill(0);
+let storageKind="storage"; // 段C：目前倉庫種類（清單共用封包）
+try{const saved=JSON.parse(localStorage.getItem("neolith-hotbar")||"[]");
+ if(Array.isArray(saved))hotbar=saved.slice(0,10).concat(Array(10).fill(0)).slice(0,10);}catch(e){}
+function saveHotbar(){try{localStorage.setItem("neolith-hotbar",JSON.stringify(hotbar))}catch(e){}}
+function noteItem(itemId,count,name){
+ if(!itemId)return;const old=bagCounts.get(itemId);
+ bagCounts.set(itemId,{count,name:name||old?.name||("物品#"+itemId)});
+ renderBagCounts();}
+function renderBagCounts(){const box=$("bagCounts");box.innerHTML="";
+ if(!bagCounts.size){box.appendChild(el("p","已知物品數量：尚無（購買/拾取/對話取得後顯示）"));return;}
+ for(const [itemId,it] of [...bagCounts.entries()].sort((a,b)=>a[0]-b[0])){
+  if(it.count<=0)continue;
+  const row=el("div",null,"item"),b=el("button","使用");
+  b.onclick=()=>useItem(itemId);
+  row.append(el("span",`${it.name}（${itemId}）x${it.count}`),b);box.appendChild(row);}}
+async function useItem(itemId){if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(4);new DataView(p.buffer).setUint32(0,itemId,true);
+ await mapWs.send(0x00ac,p);}
+async function equipItem(itemId,equip,uid){if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(9),v=new DataView(p.buffer);
+ v.setUint32(0,itemId,true);v.setUint8(4,equip);v.setUint32(5,uid||0,true);
+ await mapWs.send(0x00ae,p);}
+function renderInstances(){const bag=$("bagList"),eq=$("equipList");
+ bag.innerHTML="";eq.innerHTML="";
+ const worn=instances.filter(i=>i.equipped),held=instances.filter(i=>!i.equipped);
+ if(!held.length)bag.appendChild(el("p","背包裝備實例：無（按重新整理背包查詢）"));
+ for(const it of held){const row=el("div",null,"item"),b=el("button","穿上");
+  b.onclick=()=>equipItem(it.itemId,1,it.uid);
+  row.append(el("span",instanceLabel(it)),b);bag.appendChild(row);}
+ if(!worn.length)eq.appendChild(el("p","目前未穿著裝備。"));
+ for(const it of worn){const row=el("div",null,"item"),b=el("button","卸下");
+  b.onclick=()=>equipItem(it.itemId,0,it.uid);
+  row.append(el("span",instanceLabel(it)),b);eq.appendChild(row);}}
+function instanceLabel(it){
+ const bound=["","帳號綁定","角色綁定"][it.bound]||"";
+ return `${it.name}（${it.itemId}）${it.refine?" +"+it.refine:""}`+
+  `${it.cards?" 卡片x"+it.cards:""}${it.broken?" 已損壞":""}${bound?" "+bound:""} uid ${it.uid}`;}
+async function castSkill(skillId){const s=skillsById.get(skillId);
+ if(!mapWs)return log("尚未進圖");
+ if(!s)return log("技能欄技能不在已學清單，先按「技能」重新整理");
+ const q=new Uint8Array(14),v=new DataView(q.buffer);
+ v.setUint32(0,skillId,true);v.setUint16(4,s.level,true);
+ v.setUint32(6,targetId,true);
+ v.setUint16(10,selfPos.x,true);v.setUint16(12,selfPos.y,true);
+ await mapWs.send(0x00a6,q);}
+function renderHotbar(){const box=$("hotbar");box.innerHTML="";
+ const now=performance.now();
+ hotbar.forEach((skillId,i)=>{
+  const s=skillId?skillsById.get(skillId):null;
+  const slot=el("div",null,"slot"+(skillId?"":" empty"));
+  slot.appendChild(el("span",String((i+1)%10),"key"));
+  slot.appendChild(el("div",skillId?(s?s.name:("技能#"+skillId)):"空"));
+  const left=skillId?Math.max(0,(cooldownUntil.get(skillId)||0)-now):0;
+  if(left>0)slot.appendChild(el("div",(left/1000).toFixed(1)+"s","cd"));
+  if(skillId){const x=el("button","清除");
+   x.onclick=e=>{e.stopPropagation();hotbar[i]=0;saveHotbar();renderHotbar();};
+   slot.appendChild(x);slot.title="點擊施放";
+   slot.onclick=()=>castSkill(skillId);}
+  box.appendChild(slot);});}
+setInterval(()=>{if(mapWs&&[...cooldownUntil.values()].some(t=>t>performance.now()))renderHotbar();},250);
+document.addEventListener("keydown",e=>{
+ if(!mapWs||/INPUT|TEXTAREA/.test(document.activeElement?.tagName||""))return;
+ const n=parseInt(e.key);if(isNaN(n))return;
+ const skillId=hotbar[(n+9)%10];if(skillId)castSkill(skillId);});
+function setBars(hp,maxHp,sp,maxSp){
+ $("hpFill").style.width=(maxHp?Math.max(0,Math.min(100,hp/maxHp*100)):0)+"%";
+ $("spFill").style.width=(maxSp?Math.max(0,Math.min(100,sp/maxSp*100)):0)+"%";
+ $("me").textContent=`HP ${hp}/${maxHp}　SP ${sp}/${maxSp}　位置 ${selfPos.x},${selfPos.y}`;}
+// 使用者本機 SPR/ACT 資源（不上傳）；null = 色塊模式。
+// 一組資源套全部實體或只套自己（sprAll），per-class 資源表未做。
+let entitySprite=null,animTimer=0,previewTimer=0;
+function log(s){$("log").textContent+=s+"\n";$("log").scrollTop=1e9}
+function status(s){$("status").textContent=s}
+function fixed(s,n){const b=new Uint8Array(n);b.set(enc.encode(s).slice(0,n));return b}
+function readFixed(v,o,n){let b=new Uint8Array(v.buffer,v.byteOffset+o,n),e=b.indexOf(0);return dec.decode(b.slice(0,e<0?n:e))}
+function frame(cmd,payload=new Uint8Array()){const b=new Uint8Array(4+payload.length),v=new DataView(b.buffer);v.setUint16(0,cmd,true);v.setUint16(2,b.length,true);b.set(payload,4);return b}
+// p2：u16 長度前綴 + utf8（對話輸入 0x009f、聊天 0x008c 共用形狀）
+function p2(t){const b=enc.encode(t),p=new Uint8Array(2+b.length);new DataView(p.buffer).setUint16(0,b.length,true);p.set(b,2);return p}
+// 商店買/賣 payload：name s24 + item_id I + count H（0x0096/0x0097）
+function tradePayload(name,itemId,count){const p=new Uint8Array(30),v=new DataView(p.buffer);
+ p.set(fixed(name,24));v.setUint32(24,itemId,true);v.setUint16(28,count,true);return p}
+function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+class Lcg{constructor(){this.s=305419896;this.adv();this.adv()}adv(){this.s=(Math.imul(this.s,1103515245)+12345)>>>0}apply(c){const w=c^((this.s>>>16)&0x7fff);this.adv();return w}}
+class Link{
+ constructor(kind,obfuscate=false){this.kind=kind;this.buf=new Uint8Array();this.out=obfuscate?new Lcg():null;this.inL=obfuscate?new Lcg():null;this.handlers={};
+  const proto=location.protocol==="https:"?"wss:":"ws:";
+  this.ws=new WebSocket(`${proto}//${location.hostname||"127.0.0.1"}:${WS_PORT}/${TARGET[kind]}`);this.ws.binaryType="arraybuffer";
+  this.ready=new Promise((res,rej)=>{this.ws.onopen=res;this.ws.onerror=rej});
+  this.ws.onmessage=e=>this.feed(new Uint8Array(e.data));this.ws.onclose=()=>log(kind+" 連線關閉");}
+ on(cmd,fn){this.handlers[cmd]=fn}
+ async send(cmd,payload){await this.ready;const c=this.out?this.out.apply(cmd):cmd;this.ws.send(frame(c,payload))}
+ feed(chunk){const b=new Uint8Array(this.buf.length+chunk.length);b.set(this.buf);b.set(chunk,this.buf.length);this.buf=b;
+  while(this.buf.length>=4){const v=new DataView(this.buf.buffer,this.buf.byteOffset);let cmd=v.getUint16(0,true);const len=v.getUint16(2,true);
+   if(len<4||this.buf.length<len)break;const raw=this.buf.slice(0,len);this.buf=this.buf.slice(len);
+   if(this.inL)cmd=this.inL.apply(cmd);const p=new DataView(raw.buffer,raw.byteOffset+4,raw.length-4);
+   if(this.handlers[cmd])this.handlers[cmd](p,raw.slice(4));else log("未處理封包 0x"+cmd.toString(16));}}
+}
+$("loginBtn").onclick=async()=>{
+ status("連線登入伺服器…");const link=new Link("login");
+ link.on(0x006a,()=>status("登入失敗：帳號或密碼錯誤"));
+ link.on(0x0069,p=>{auth=p.getUint32(0,true);accountId=p.getUint32(4,true);login2=p.getUint32(8,true);sex=p.getUint8(14);link.ws.close();charList();});
+ const payload=new Uint8Array(52),v=new DataView(payload.buffer);v.setUint32(0,20240001,true);
+ payload.set(fixed($("account").value,24),4);payload.set(fixed($("password").value,24),28);
+ await link.send(0x0064,payload);
+};
+async function charList(){
+ status("讀取角色…");const link=new Link("char");
+ link.on(0x006b,p=>{const n=p.getUint8(0);$("chars").innerHTML="<h3>選擇角色</h3>";
+  for(let i=0;i<n;i++){const o=1+i*53,slot=p.getUint8(o+4),name=readFixed(p,o+5,24),lv=p.getUint16(o+31,true),map=readFixed(p,o+33,16);
+   const b=document.createElement("button");b.className="char";b.textContent=`${name} Lv.${lv}（${map}）`;b.onclick=()=>selectChar(link,slot);$("chars").appendChild(b);}
+  status("請選擇角色");});
+ link.on(0x0071,p=>{charId=p.getUint32(0,true);const map=readFixed(p,4,16),x=p.getUint16(22,true),y=p.getUint16(24,true),token=readFixed(p,26,32);
+  link.ws.close();enterMap(map,x,y,token);});
+ const payload=new Uint8Array(13),v=new DataView(payload.buffer);
+ v.setUint32(0,accountId,true);v.setUint32(4,auth,true);v.setUint32(8,login2,true);v.setUint8(12,sex);
+ await link.send(0x0065,payload);
+}
+async function selectChar(link,slot){await link.send(0x0066,new Uint8Array([slot]))}
+function entityMotion(e,now){ // 動作狀態：受擊/攻擊短暫優先，其次移動中 walk，否則 idle
+ if(e.hurtUntil>now)return"hurt";if(e.attackUntil>now)return"attack";
+ if(e.walkUntil>now)return"walk";return"idle";}
+function draw(){const c=$("map").getContext("2d"),now=performance.now();
+ c.fillStyle="#7fb069";c.fillRect(0,0,600,600);
+ c.strokeStyle="#ffffff33";for(let i=0;i<=600;i+=60){c.beginPath();c.moveTo(i,0);c.lineTo(i,600);c.stroke();c.beginPath();c.moveTo(0,i);c.lineTo(600,i);c.stroke();}
+ const scale=Math.min(2,Math.max(0.1,parseFloat($("sprScale").value)||0.5));
+ // 地面物品（0x00a1）：黃色菱形 + 名稱，點近處拾取
+ for(const g of groundItems.values()){const px=g.x*6,py=600-g.y*6;
+  c.fillStyle="#f9a825";c.beginPath();c.moveTo(px,py-7);c.lineTo(px+7,py);
+  c.lineTo(px,py+7);c.lineTo(px-7,py);c.closePath();c.fill();
+  c.fillStyle="#123";c.font="12px sans-serif";c.textAlign="center";
+  c.fillText(g.count>1?`${g.name} x${g.count}`:g.name,px,py-11);}
+ // 依 y 由北到南畫（南邊實體在前），sprite 錨點為腳底
+ for(const e of[...entities.values()].sort((a,b)=>b.y-a.y)){
+  const px=e.x*6,py=600-e.y*6;
+  const useSprite=entitySprite&&($("sprAll").checked||e.id===charId);
+  const drawn=useSprite?NeolithSpr.drawEntitySprite(c,entitySprite.spr,
+   entitySprite.act,px,py,{dir:e.dir||0,motion:entityMotion(e,now),
+   time:now,scale}):0;
+  if(!drawn){c.fillStyle=e.id===charId?"#ffeb3b":"#fff";
+   c.beginPath();c.arc(px,py,9,0,7);c.fill();}
+  if(e.id===targetId){c.strokeStyle="#e53935";c.lineWidth=3;
+   c.beginPath();c.arc(px,py,13,0,7);c.stroke();}
+  c.fillStyle="#123";c.font="13px sans-serif";c.textAlign="center";
+  c.fillText(e.name,px,py-(drawn?34:15));}}
+async function enterMap(map,x,y,token){
+ $("loginCard").style.display="none";$("game").style.display="flex";selfPos={x,y};
+ $("me").textContent=`地圖 ${map}，位置 ${x},${y}`;log("進入 "+map);
+ mapWs=new Link("map",true);
+ mapWs.on(0x0073,p=>{selfPos={x:p.getUint16(4,true),y:p.getUint16(6,true)};log(`進圖成功 ${selfPos.x},${selfPos.y}`);draw();});
+ mapWs.on(0x00a8,p=>setBars(p.getUint16(0,true),p.getUint16(2,true),p.getUint16(4,true),p.getUint16(6,true)));
+ mapWs.on(0x0078,p=>{const id=p.getUint32(0,true);
+  entities.set(id,{id,x:p.getUint16(4,true),y:p.getUint16(6,true),
+   name:readFixed(p,8,24),dir:0,walkUntil:0,attackUntil:0,hurtUntil:0});draw();});
+ mapWs.on(0x0080,p=>{const id=p.getUint32(0,true);entities.delete(id);
+  if(id===targetId){targetId=0;targetName="";$("target").textContent="目標：無（點地圖上的實體選取）";}draw();});
+ mapWs.on(0x0086,p=>{const id=p.getUint32(0,true),e=entities.get(id),
+   nx=p.getUint16(4,true),ny=p.getUint16(6,true);
+  if(e){if(nx!==e.x||ny!==e.y){e.dir=NeolithSpr.dirFromDelta(nx-e.x,ny-e.y);
+    e.walkUntil=performance.now()+700;}e.x=nx;e.y=ny;}
+  if(id===charId)selfPos={x:nx,y:ny};draw();});
+ mapWs.on(0x008d,p=>{const id=p.getUint32(0,true),n=p.getUint16(4,true),t=dec.decode(new Uint8Array(p.buffer,p.byteOffset+6,n));
+  log((entities.get(id)?.name||id)+"："+t);});
+ // 戰鬥結果 0x008a：attacker I/target I/damage H/target_hp H/dead B
+ mapWs.on(0x008a,p=>{const a=p.getUint32(0,true),t=p.getUint32(4,true),
+   now=performance.now(),ae=entities.get(a),te=entities.get(t);
+  if(ae){ae.attackUntil=now+450;
+   if(te)ae.dir=NeolithSpr.dirFromDelta(te.x-ae.x,te.y-ae.y);}
+  if(te&&p.getUint16(8,true)>0)te.hurtUntil=now+350;
+  draw();
+  log(`${ae?.name||a} 攻擊 ${te?.name||t}，傷害 ${p.getUint16(8,true)}，目標 HP ${p.getUint16(10,true)}${p.getUint8(12)?"（已倒下）":""}`);});
+ // NPC 對話：0x009a npc s24 + text p2
+ mapWs.on(0x009a,p=>{const n=p.getUint16(24,true);
+  log(`【${readFixed(p,0,24)}】`+dec.decode(new Uint8Array(p.buffer,p.byteOffset+26,n)));});
+ // 0x009b prompt：kind B/count B/options s48×count
+ // kind 1 繼續、2 關閉（choice 0）、3 選單（choice 1..n）、4 輸入（0x009f）
+ mapWs.on(0x009b,p=>{const kind=p.getUint8(0),count=p.getUint8(1),box=$("npcOpts");box.innerHTML="";
+  const answer=async choice=>{box.innerHTML="";await mapWs.send(0x009c,new Uint8Array([choice]));};
+  if(kind===4){const input=el("input");input.placeholder="輸入回覆";
+   const send=async()=>{const t=input.value;box.innerHTML="";await mapWs.send(0x009f,p2(t));};
+   const b=el("button","送出","opt");b.onclick=send;input.onkeydown=e=>{if(e.key==="Enter")send()};
+   box.append(input,b);input.focus();return;}
+  if(kind===3){for(let i=0;i<count;i++){const b=el("button",readFixed(p,2+i*48,48),"opt");
+    b.onclick=()=>answer(i+1);box.appendChild(b);}return;}
+  const b=el("button",kind===2?"關閉":"繼續","opt");b.onclick=()=>answer(0);box.appendChild(b);});
+ // 0x009d 對話結束：code B（0 結束、1 錯誤/無此 NPC）
+ mapWs.on(0x009d,p=>{$("npcOpts").innerHTML="";
+  log(p.getUint8(0)?"對話結束（錯誤或無此 NPC）":"對話結束");});
+ // 0x009e 對話狀態更新：item_id I/count H/zeny I/hp H/max_hp H/job H
+ mapWs.on(0x009e,p=>{noteItem(p.getUint32(0,true),p.getUint16(4,true));
+  log(`狀態更新：物品 ${p.getUint32(0,true)} 背包 x${p.getUint16(4,true)}，zeny ${p.getUint32(6,true)}，HP ${p.getUint16(10,true)}/${p.getUint16(12,true)}`);});
+ // 商店清單 0x0091：count B + items{item_id I,price I,name s24}（32B/項）
+ mapWs.on(0x0091,p=>{const count=p.getUint8(0),box=$("shopList");box.innerHTML="";
+  if(!count){box.appendChild(el("p","此商店無商品（名稱可能錯誤）"));return;}
+  for(let i=0;i<count;i++){const o=1+i*32,itemId=p.getUint32(o,true),price=p.getUint32(o+4,true);
+   const row=el("div",null,"item"),qty=el("input");qty.type="number";qty.value=1;qty.min=1;
+   const b=el("button","購買");
+   b.onclick=async()=>await mapWs.send(0x0096,
+    tradePayload(curShop||$("shopName").value.trim(),itemId,Math.max(1,parseInt(qty.value)||1)));
+   row.append(el("span",`${readFixed(p,o+8,24)}（${itemId}）${price} zeny`),qty,b);box.appendChild(row);}});
+ // 交易結果 0x0098：ok B/code B/item_id I/count H/zeny I[/uid I]
+ mapWs.on(0x0098,p=>{const codes=["成功","此商店未販售","zeny 不足","背包已滿","物品不足","未知商店或物品"];
+  const uid=p.byteLength>=16?p.getUint32(12,true):0;
+  if(p.getUint8(0))noteItem(p.getUint32(2,true),p.getUint16(6,true));
+  log(`交易${p.getUint8(0)?"成功":"失敗"}（${codes[p.getUint8(1)]||"code "+p.getUint8(1)}）：物品 ${p.getUint32(2,true)} 背包 x${p.getUint16(6,true)}，zeny ${p.getUint32(8,true)}${uid?"，uid "+uid:""}`);});
+ // 技能清單 0x00a5：count B + skills{skill_id I,level H,sp_cost H,
+ // range H,cast_ms I,cooldown_ms I,target_type B,name s24}（43B/項）
+ mapWs.on(0x00a5,p=>{const count=p.getUint8(0),box=$("skillList");box.innerHTML="";
+  skillsById.clear();
+  const types=["被動","攻擊","支援","地面","自己","陷阱"];
+  if(!count){box.appendChild(el("p","尚未學會任何技能"));return;}
+  for(let i=0;i<count;i++){const o=1+i*43,skillId=p.getUint32(o,true),level=p.getUint16(o+4,true);
+   skillsById.set(skillId,{level,name:readFixed(p,o+19,24)});
+   const row=el("div",null,"item"),b=el("button","施放"),hb=el("button","放技能欄");
+   hb.onclick=()=>{const at=hotbar.indexOf(0);
+    if(hotbar.includes(skillId))return log("已在技能欄");
+    if(at<0)return log("技能欄已滿，先清除一格");
+    hotbar[at]=skillId;saveHotbar();renderHotbar();log(`已放入技能欄第 ${(at+1)%10} 格`);};
+   // 0x00a6：skill_id I/level H/target_id I/x H/y H（目標或 0，座標用自己位置）
+   b.onclick=async()=>{const q=new Uint8Array(14),v=new DataView(q.buffer);
+    v.setUint32(0,skillId,true);v.setUint16(4,level,true);v.setUint32(6,targetId,true);
+    v.setUint16(10,selfPos.x,true);v.setUint16(12,selfPos.y,true);await mapWs.send(0x00a6,q);};
+   row.append(el("span",`${readFixed(p,o+19,24)} Lv.${level}（SP ${p.getUint16(o+6,true)}，距離 ${p.getUint16(o+8,true)}，詠唱 ${p.getUint32(o+10,true)}ms，冷卻 ${p.getUint32(o+14,true)}ms，${types[p.getUint8(o+18)]||"類型"+p.getUint8(o+18)}）`),b,hb);
+   box.appendChild(row);}
+  renderHotbar();});
+ // 施放結果 0x00a7：ok B/code B/skill_id I/target_id I/amount I/
+ // target_hp H/hp H/max_hp H/sp H/max_sp H/cooldown_ms I
+ mapWs.on(0x00a7,p=>{const codes=["成功","未學會或等級不足","SP 不足","冷卻中","目標無效","距離太遠","詠唱中","不支援的效果或目標類型"];
+  log(`施放${p.getUint8(0)?"成功":"失敗"}（${codes[p.getUint8(1)]||"code "+p.getUint8(1)}）：技能 ${p.getUint32(2,true)}，效果量 ${p.getInt32(10,true)}，目標 HP ${p.getUint16(14,true)}，冷卻 ${p.getUint32(24,true)}ms`);
+  if(p.getUint32(24,true)>0)cooldownUntil.set(p.getUint32(2,true),
+   performance.now()+p.getUint32(24,true));
+  renderHotbar();
+  setBars(p.getUint16(16,true),p.getUint16(18,true),p.getUint16(20,true),p.getUint16(22,true));});
+ // 裝備實例清單 0x00c6：count B + 42B/項（uid/item_id/refine/
+ // cards/bound/broken/options/expire/equipped/name s24）
+ mapWs.on(0x00c6,p=>{const count=p.getUint8(0);instances=[];
+  for(let i=0;i<count;i++){const o=1+i*42;
+   instances.push({uid:p.getUint32(o,true),itemId:p.getUint32(o+4,true),
+    refine:p.getUint8(o+8),cards:p.getUint8(o+9),bound:p.getUint8(o+10),
+    broken:p.getUint8(o+11),equipped:p.getUint8(o+17),
+    name:readFixed(p,o+18,24)});}
+  renderInstances();log(`背包/裝備實例 ${count} 件`);});
+ // 使用結果 0x00ad：ok/code/item_id/count/hp/max_hp/sp/max_sp/zeny
+ mapWs.on(0x00ad,p=>{const codes=["成功","未知物品","背包沒有","無法使用或腳本錯誤"];
+  if(p.getUint8(0))noteItem(p.getUint32(2,true),p.getUint16(6,true));
+  setBars(p.getUint16(8,true),p.getUint16(10,true),p.getUint16(12,true),p.getUint16(14,true));
+  log(`使用${p.getUint8(0)?"成功":"失敗"}（${codes[p.getUint8(1)]||"code "+p.getUint8(1)}）：物品 ${p.getUint32(2,true)} 背包 x${p.getUint16(6,true)}，zeny ${p.getUint32(16,true)}`);});
+ // 穿脫結果 0x00af：ok/code/item_id + 15x i16 加成/素質 + uid/refine/broken
+ mapWs.on(0x00af,p=>{const codes=["成功","未知物品","規則拒絕（不可裝備/不在背包/未穿著）"];
+  const names=["攻擊","防禦","MaxHP加成","MaxSP加成","魔攻","魔防","命中","迴避","暴擊","STR","AGI","VIT","INT","DEX","LUK"];
+  const vals=names.map((n,i)=>`${n} ${p.getInt16(6+i*2,true)}`).join("　");
+  $("equipStats").textContent=`穿脫${p.getUint8(0)?"成功":"失敗"}（${codes[p.getUint8(1)]||"code "+p.getUint8(1)}）物品 ${p.getUint32(2,true)}：${vals}`;
+  log($("equipStats").textContent);
+  mapWs.send(0x00c5,new Uint8Array());});
+ // 組隊結果 0x00bc：ok/code/op/party_id；隊員列表 0x00bd
+ mapWs.on(0x00bc,p=>{const ops=["","建立","邀請","接受","拒絕","離開","解散","列表","經驗分享"];
+  log(`組隊${ops[p.getUint8(2)]||"op"+p.getUint8(2)}${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}，party_id ${p.getUint32(3,true)}`);});
+ mapWs.on(0x00bd,p=>{const partyId=p.getUint32(0,true),box=$("partyList");box.innerHTML="";
+  if(!partyId){box.appendChild(el("p","目前不在隊伍中。"));return;}
+  box.appendChild(el("p",`隊伍「${readFixed(p,4,24)}」隊長 ${readFixed(p,28,24)}，經驗分享 ${p.getUint8(52)?"開":"關"}`));
+  $("partyExpShare").checked=!!p.getUint8(52);
+  const count=p.getUint8(53);
+  for(let i=0;i<count;i++){const o=54+i*47;
+   box.appendChild(el("div",`${readFixed(p,o+4,24)} Lv.${p.getUint16(o+28,true)}（${readFixed(p,o+30,16)}）${p.getUint8(o+46)?"線上":"離線"}`,"item"));}});
+ // 地面物品 0x00a1 出現 / 0x00a2 消失 / 0x00a3 拾取結果
+ mapWs.on(0x00a1,p=>{const id=p.getUint32(0,true);
+  groundItems.set(id,{id,itemId:p.getUint32(4,true),count:p.getUint16(8,true),
+   x:p.getUint16(10,true),y:p.getUint16(12,true),name:readFixed(p,14,24)});draw();});
+ mapWs.on(0x00a2,p=>{groundItems.delete(p.getUint32(0,true));draw();});
+ mapWs.on(0x00a3,p=>{const codes=["成功","已消失","距離太遠","背包已滿","擊殺者保護中","綁定不可拾取"];
+  if(p.getUint8(0))noteItem(p.getUint32(6,true),p.getUint16(10,true));
+  log(`拾取${p.getUint8(0)?"成功":"失敗"}（${codes[p.getUint8(1)]||"code "+p.getUint8(1)}）：物品 ${p.getUint32(6,true)} 背包 x${p.getUint16(10,true)}`);});
+ // 擊殺獎勵 0x008b：base_exp/job_exp/total/item_id/count/name
+ mapWs.on(0x008b,p=>{const itemId=p.getUint32(12,true);
+  if(itemId)noteItem(itemId,p.getUint16(16,true),readFixed(p,18,24));
+  log(`獎勵：Base EXP +${p.getUint32(0,true)}，Job EXP +${p.getUint32(4,true)}（累計 ${p.getUint32(8,true)}）${itemId?`，物品 ${readFixed(p,18,24)} 背包 x${p.getUint16(16,true)}`:""}`);});
+ // 死亡 0x00b3 / 重生結果 0x00b4
+ mapWs.on(0x00b3,p=>{const id=p.getUint32(0,true);
+  log(`${entities.get(id)?.name||id} 已倒下，經驗損失 ${p.getUint32(8,true)}`);
+  if(id===charId){$("respawnBtn").style.display="";
+   log(`你已死亡，可在 ${readFixed(p,12,16)} ${p.getUint16(28,true)},${p.getUint16(30,true)} 重生`);}
+  entities.delete(id);draw();});
+ mapWs.on(0x00b4,p=>{if(p.getUint8(0)){$("respawnBtn").style.display="none";
+   selfPos={x:p.getUint16(18,true),y:p.getUint16(20,true)};groundItems.clear();}
+  log(`重生${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}：${readFixed(p,2,16)} ${p.getUint16(18,true)},${p.getUint16(20,true)} HP ${p.getUint16(22,true)}/${p.getUint16(24,true)}`);
+  draw();});
+ // 任務清單 0x00aa / 更新 0x00ab（73B 紀錄）
+ const questRecord=(p,o)=>({id:p.getUint32(o,true),state:p.getUint8(o+4),
+  progress:p.getUint16(o+5,true),goal:p.getUint16(o+7,true),
+  title:readFixed(p,o+9,32),mob:readFixed(p,o+41,24),
+  exp:p.getUint32(o+65,true),zeny:p.getUint32(o+69,true)});
+ const renderQuests=()=>{const box=$("questList");box.innerHTML="";
+  const states=["進行中","目標完成","已完成","已移除"];
+  if(!quests.size){box.appendChild(el("p","尚無任務。"));return;}
+  for(const q of quests.values())
+   box.appendChild(el("div",`${q.title||("任務#"+q.id)}（${states[q.state]||q.state}）進度 ${q.progress}/${q.goal}${q.mob?" 目標 "+q.mob:""} 獎勵 EXP ${q.exp} / ${q.zeny} zeny`,"item"));};
+ mapWs.on(0x00aa,p=>{quests.clear();const count=p.getUint8(0);
+  for(let i=0;i<count;i++){const q=questRecord(p,1+i*73);quests.set(q.id,q);}
+  renderQuests();});
+ mapWs.on(0x00ab,p=>{const q=questRecord(p,0);
+  if(q.state===3)quests.delete(q.id);else quests.set(q.id,q);
+  renderQuests();log(`任務更新：${q.title||q.id} 進度 ${q.progress}/${q.goal}`);});
+ // 傳送點清單 0x0093（48B/項）/ 傳送結果 0x0095
+ mapWs.on(0x0093,p=>{const count=p.getUint8(0),box=$("warpList");box.innerHTML="";
+  if(!count){box.appendChild(el("p","此地圖無傳送點。"));return;}
+  for(let i=0;i<count;i++){const o=1+i*48,name=readFixed(p,o,24);
+   const row=el("div",null,"item"),b=el("button","傳送");
+   b.onclick=async()=>await mapWs.send(0x0094,fixed(name,24));
+   row.append(el("span",`${name}（${p.getUint16(o+24,true)},${p.getUint16(o+26,true)} → ${readFixed(p,o+28,16)} ${p.getUint16(o+44,true)},${p.getUint16(o+46,true)}）`),b);
+   box.appendChild(row);}});
+ mapWs.on(0x0095,p=>{if(p.getUint8(20)){selfPos={x:p.getUint16(16,true),y:p.getUint16(18,true)};
+   entities.clear();groundItems.clear();
+   log(`傳送至 ${readFixed(p,0,16)} ${selfPos.x},${selfPos.y}${p.getUint16(21,true)?"（跨 process 傳送需重新連線，本頁未自動重連）":""}`);}
+  else log("傳送被拒絕（需站在傳送點範圍內）");draw();});
+ // 學習結果 0x00b1：ok/code/skill_id/level/points
+ mapWs.on(0x00b1,p=>{log(`學習技能 ${p.getUint32(2,true)} ${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}：等級 ${p.getUint16(6,true)}，剩餘技能點 ${p.getUint16(8,true)}`);
+  if(p.getUint8(0))mapWs.send(0x00a4,new Uint8Array());});
+
+ // ---- 段C：倉庫/公會/交易/郵件/拍賣（demo 封包）----
+ // 倉庫清單 0x00c2 + 實例 0x00c4；結果 0x00c3
+ mapWs.on(0x00c2,p=>{const count=p.getUint8(2),box=$("storageList");
+  box.innerHTML="";box.appendChild(el("p",
+   `${storageKind==="guild"?"公會":"個人"}倉庫（容量 ${p.getUint16(0,true)}，${count} 種）`));
+  if(!count)box.appendChild(el("p","倉庫是空的。"));
+  for(let i=0;i<count;i++){const o=3+i*30,itemId=p.getUint32(o,true);
+   const row=el("div",null,"item"),qty=el("input");
+   qty.type="number";qty.value=1;qty.min=1;
+   const b=el("button","領出");
+   b.onclick=()=>storageOp(storageKind==="guild"?7:3,itemId,
+    Math.max(1,parseInt(qty.value)||1),0);
+   row.append(el("span",`${readFixed(p,o+6,24)}（${itemId}）x${p.getUint16(o+4,true)}`),qty,b);
+   box.appendChild(row);}});
+ mapWs.on(0x00c4,p=>{const count=p.getUint8(0),box=$("storageList");
+  for(let i=0;i<count;i++){const o=1+i*42;
+   const it={uid:p.getUint32(o,true),itemId:p.getUint32(o+4,true),
+    refine:p.getUint8(o+8),cards:p.getUint8(o+9),
+    bound:p.getUint8(o+10),broken:p.getUint8(o+11),
+    equipped:0,name:readFixed(p,o+18,24)};
+   const row=el("div",null,"item"),b=el("button","領出實例");
+   b.onclick=()=>storageOp(storageKind==="guild"?7:3,it.itemId,1,it.uid);
+   row.append(el("span",instanceLabel(it)),b);box.appendChild(row);}});
+ mapWs.on(0x00c3,p=>{log(`倉庫 op${p.getUint8(2)} ${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}：物品 ${p.getUint32(3,true)} 背包 x${p.getUint16(7,true)} 倉庫 x${p.getUint16(9,true)}，zeny ${p.getUint32(11,true)}`);});
+ // 公會結果 0x00bf / 資訊 0x00c0
+ mapWs.on(0x00bf,p=>{const ops=["","建立","邀請","接受","拒絕","離開","解散","列表"];
+  log(`公會${ops[p.getUint8(2)]||"op"+p.getUint8(2)}${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}，guild_id ${p.getUint32(3,true)}`);});
+ mapWs.on(0x00c0,p=>{const box=$("guildList");box.innerHTML="";
+  const gid=p.getUint32(0,true);
+  if(!gid){box.appendChild(el("p","目前不在公會中。"));return;}
+  const count=p.getUint8(54);
+  box.appendChild(el("p",`公會「${readFixed(p,4,24)}」Lv.${p.getUint16(52,true)} 會長 ${readFixed(p,28,24)}，成員 ${count}`));
+  let o=55;
+  for(let i=0;i<count;i++,o+=46)
+   box.appendChild(el("div",`${readFixed(p,o+4,24)}（${readFixed(p,o+29,16)}）${p.getUint8(o+45)?"線上":"離線"}`,"item"));
+  const notice=readFixed(p,o,64);o+=64;
+  if(notice)box.appendChild(el("p","公告："+notice));
+  const allies=p.getUint8(o);o+=1;
+  for(let i=0;i<allies;i++,o+=24)
+   box.appendChild(el("div","同盟："+readFixed(p,o,24),"item"));
+  const enemies=p.getUint8(o);o+=1;
+  for(let i=0;i<enemies;i++,o+=24)
+   box.appendChild(el("div","敵對："+readFixed(p,o,24),"item"));});
+ // 交易結果 0x00c8 / 狀態 0x00c9
+ mapWs.on(0x00c8,p=>{log(`交易 op${p.getUint8(2)} ${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}，對象 ${readFixed(p,7,24)}，zeny ${p.getUint32(3,true)}`);});
+ mapWs.on(0x00c9,p=>{const box=$("tradeList");box.innerHTML="";
+  const partner=readFixed(p,0,24);
+  if(!partner){box.appendChild(el("p","目前無交易進行中。"));return;}
+  box.appendChild(el("p",`與 ${partner} 交易：我方 zeny ${p.getUint32(24,true)}${p.getUint8(32)?"（已鎖定）":""}，對方 zeny ${p.getUint32(28,true)}${p.getUint8(33)?"（已鎖定）":""}`));
+  const count=p.getUint8(34);
+  for(let i=0;i<count;i++){const o=35+i*36;
+   box.appendChild(el("div",`${p.getUint8(o)?"對方":"我方"}：${readFixed(p,o+12,24)}（${p.getUint32(o+1,true)}）x${p.getUint16(o+5,true)}${p.getUint8(o+11)?" +"+p.getUint8(o+11):""}`,"item"));}});
+ // 郵件結果 0x00cf / 收件匣 0x00d0 / 內容 0x00d1
+ mapWs.on(0x00cf,p=>{log(`郵件 op${p.getUint8(2)} ${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}，mail_id ${p.getUint32(3,true)}，zeny ${p.getUint32(7,true)}`);});
+ mapWs.on(0x00d0,p=>{const count=p.getUint8(0),box=$("mailList");
+  box.innerHTML="";
+  if(!count){box.appendChild(el("p","收件匣是空的。"));return;}
+  for(let i=0;i<count;i++){const o=1+i*74,mailId=p.getUint32(o,true);
+   const row=el("div",null,"item"),b=el("button","讀信"),
+    claim=el("button","領附件"),ret=el("button","退信");
+   b.onclick=()=>mailOp(3,mailId);claim.onclick=()=>mailOp(4,mailId);
+   ret.onclick=()=>mailOp(5,mailId);
+   row.append(el("span",`${p.getUint8(o+65)?"":"[未讀] "}${readFixed(p,o+28,32)}（寄件人 ${readFixed(p,o+4,24)}，zeny ${p.getUint32(o+60,true)}，附件 ${p.getUint8(o+64)} 件）`),b,claim,ret);
+   box.appendChild(row);}});
+ mapWs.on(0x00d1,p=>{const box=$("mailDetail");box.innerHTML="";
+  box.appendChild(el("p",`標題：${readFixed(p,28,32)}（寄件人 ${readFixed(p,4,24)}，zeny ${p.getUint32(124,true)}）`));
+  box.appendChild(el("p",readFixed(p,60,64)));
+  const count=p.getUint8(128);
+  for(let i=0;i<count;i++){const o=129+i*35;
+   box.appendChild(el("div",`附件：${readFixed(p,o+11,24)}（${p.getUint32(o,true)}）x${p.getUint16(o+4,true)}`,"item"));}});
+ // 拍賣結果 0x00d9 / 清單 0x00da
+ mapWs.on(0x00d9,p=>{log(`拍賣 op${p.getUint8(2)} ${p.getUint8(0)?"成功":"失敗（code "+p.getUint8(1)+"）"}，auction_id ${p.getUint32(3,true)}，value ${p.getUint32(7,true)}，zeny ${p.getUint32(11,true)}`);});
+ mapWs.on(0x00da,p=>{const count=p.getUint8(0),box=$("auctionList");
+  box.innerHTML="";
+  if(!count){box.appendChild(el("p","目前無拍賣品。"));return;}
+  for(let i=0;i<count;i++){const o=1+i*82,aid=p.getUint32(o,true);
+   const row=el("div",null,"item"),qty=el("input");
+   qty.type="number";qty.value=p.getUint32(o+42,true)+1;
+   const bid=el("button","出價"),buy=el("button","一口價"),
+    cancel=el("button","取消");
+   bid.onclick=()=>auctionOp(2,aid,0,0,parseInt(qty.value)||0,0);
+   buy.onclick=()=>auctionOp(3,aid,0,0,0,0);
+   cancel.onclick=()=>auctionOp(4,aid,0,0,0,0);
+   row.append(el("span",`#${aid} ${readFixed(p,o+58,24)}（${p.getUint32(o+32,true)}）x${p.getUint16(o+36,true)} 賣家 ${readFixed(p,o+8,24)} 目前價 ${p.getUint32(o+42,true)}${p.getUint32(o+46,true)?" 一口價 "+p.getUint32(o+46,true):""} 到期 ${new Date(p.getUint32(o+54,true)*1000).toLocaleString()}`),qty,bid,buy,cancel);
+   box.appendChild(row);}});
+ const payload=new Uint8Array(49),v=new DataView(payload.buffer);
+ v.setUint32(0,accountId,true);v.setUint32(4,charId,true);v.setUint32(8,auth,true);v.setUint32(12,12345,true);v.setUint8(16,sex);
+ payload.set(fixed(token||"",32),17);await mapWs.send(0x0072,payload);draw();
+ renderHotbar();renderBagCounts();renderInstances();
+ // 進圖自動刷新技能清單/背包裝備實例/組隊列表
+ await mapWs.send(0x00a4,new Uint8Array());
+ await mapWs.send(0x00c5,new Uint8Array());
+ const pp=new Uint8Array(49);pp[0]=7;await mapWs.send(0x00bb,pp);
+ // sprite 動畫時鐘：有資源時定期重繪推進 frame（無資源不空轉）
+ if(!animTimer)animTimer=setInterval(()=>{if(entitySprite)draw();},120);
+}
+$("map").onclick=async e=>{if(!mapWs)return;const r=$("map").getBoundingClientRect();
+ const x=Math.max(0,Math.min(99,Math.round((e.clientX-r.left)/r.width*100)));
+ const y=Math.max(0,Math.min(99,Math.round((1-(e.clientY-r.top)/r.height)*100)));
+ // 點近實體（2 格內、非自己）選目標；點空地移動
+ let best=null,bestD=5;
+ for(const ent of entities.values()){if(ent.id===charId)continue;
+  const d=(ent.x-x)**2+(ent.y-y)**2;if(d<bestD){bestD=d;best=ent;}}
+ if(best){targetId=best.id;targetName=best.name;
+  $("target").textContent=`目標：${best.name}（${best.id}）位置 ${best.x},${best.y}`;draw();return;}
+ // 點近地面物品（2 格內）拾取 0x00a0
+ let gbest=null,gbestD=5;
+ for(const g of groundItems.values()){
+  const d=(g.x-x)**2+(g.y-y)**2;if(d<gbestD){gbestD=d;gbest=g;}}
+ if(gbest){const p=new Uint8Array(4);
+  new DataView(p.buffer).setUint32(0,gbest.id,true);
+  await mapWs.send(0x00a0,p);log(`拾取 ${gbest.name}`);return;}
+ const p=new Uint8Array(4),v=new DataView(p.buffer);v.setUint16(0,x,true);v.setUint16(2,y,true);await mapWs.send(0x0085,p);};
+// 攻擊 0x0089：target_id I
+$("attackBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");
+ if(!targetId)return log("請先點地圖上的實體選目標");
+ const p=new Uint8Array(4);new DataView(p.buffer).setUint32(0,targetId,true);await mapWs.send(0x0089,p);};
+// NPC 對話 0x0099：name s24
+$("talkBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");
+ $("npcOpts").innerHTML="";await mapWs.send(0x0099,fixed($("npcName").value.trim()||"Guide",24));};
+// 商店查詢 0x0090：name s24
+$("shopBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");
+ curShop=$("shopName").value.trim()||"Tool Dealer";await mapWs.send(0x0090,fixed(curShop,24));};
+// 出售 0x0097：name s24 + item_id I + count H
+$("sellBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");
+ const itemId=parseInt($("sellId").value),count=parseInt($("sellCount").value);
+ if(!(itemId>0&&count>0))return log("出售的物品編號與數量需為正整數");
+ await mapWs.send(0x0097,tradePayload($("shopName").value.trim()||"Tool Dealer",itemId,count));};
+// 技能清單 0x00a4：無 payload
+$("skillBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");await mapWs.send(0x00a4,new Uint8Array());};
+// 學習技能 0x00b0：skill_id I
+$("learnBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");
+ const id=parseInt($("learnId").value);if(!(id>0))return log("請輸入技能編號");
+ const p=new Uint8Array(4);new DataView(p.buffer).setUint32(0,id,true);
+ await mapWs.send(0x00b0,p);};
+// 背包實例 0x00c5 / 使用物品 0x00ac
+$("bagBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");await mapWs.send(0x00c5,new Uint8Array());};
+$("useBtn").onclick=async()=>{const id=parseInt($("useId").value);
+ if(!(id>0))return log("請輸入物品編號");await useItem(id);};
+// 重生 0x00b2：choice 0 儲存點
+$("respawnBtn").onclick=async()=>{if(!mapWs)return;
+ await mapWs.send(0x00b2,new Uint8Array([0]));};
+// 組隊 0x00bb：op B + name s24 + target s24
+async function partyOp(op,name="",target=""){if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(49);p[0]=op;p.set(fixed(name,24),1);p.set(fixed(target,24),25);
+ await mapWs.send(0x00bb,p);}
+$("partyCreateBtn").onclick=()=>partyOp(1,$("partyName").value.trim()||"測試隊");
+$("partyInviteBtn").onclick=()=>{const t=$("partyInviteName").value.trim();
+ if(!t)return log("請輸入邀請角色名");partyOp(2,"",t);};
+$("partyAcceptBtn").onclick=()=>partyOp(3);
+$("partyDeclineBtn").onclick=()=>partyOp(4);
+$("partyLeaveBtn").onclick=()=>partyOp(5);
+$("partyDisbandBtn").onclick=()=>partyOp(6);
+$("partyListBtn").onclick=()=>partyOp(7);
+$("partyExpShare").onchange=e=>partyOp(8,e.target.checked?"1":"0");
+// 任務 0x00a9 / 傳送點 0x0092：無 payload
+$("questBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");await mapWs.send(0x00a9,new Uint8Array());};
+$("warpBtn").onclick=async()=>{if(!mapWs)return log("尚未進圖");await mapWs.send(0x0092,new Uint8Array());};
+async function sendChat(){const t=$("chat").value.trim();if(!t||!mapWs)return;$("chat").value="";
+ const b=enc.encode(t),p=new Uint8Array(2+b.length);new DataView(p.buffer).setUint16(0,b.length,true);p.set(b,2);await mapWs.send(0x008c,p);}
+$("sendBtn").onclick=sendChat;$("chat").onkeydown=e=>{if(e.key==="Enter")sendChat()};
+
+
+// ---- 段C 按鈕：倉庫/公會/交易/郵件/拍賣 demo 封包 ----
+async function storageOp(op,itemId=0,count=0,uid=0){
+ if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(11),v=new DataView(p.buffer);
+ p[0]=op;v.setUint32(1,itemId,true);v.setUint16(5,count,true);
+ v.setUint32(7,uid,true);await mapWs.send(0x00c1,p);}
+$("storageOpenBtn").onclick=()=>{storageKind="storage";storageOp(1);};
+$("guildStorageOpenBtn").onclick=()=>{storageKind="guild";storageOp(5);};
+$("storageCloseBtn").onclick=()=>storageOp(storageKind==="guild"?8:4);
+$("storageDepositBtn").onclick=()=>storageOp(
+ storageKind==="guild"?6:2,parseInt($("storageItemId").value)||0,
+ Math.max(1,parseInt($("storageCount").value)||1),0);
+async function guildOp(op,name="",target=""){
+ if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(49);p[0]=op;
+ p.set(fixed(name,24),1);p.set(fixed(target,24),25);
+ await mapWs.send(0x00be,p);}
+$("guildCreateBtn").onclick=()=>guildOp(1,$("guildName").value.trim());
+$("guildListBtn").onclick=()=>guildOp(7);
+$("guildLeaveBtn").onclick=()=>guildOp(5);
+$("guildDisbandBtn").onclick=()=>guildOp(6);
+$("guildInviteBtn").onclick=()=>guildOp(2,"",$("guildInviteName").value.trim());
+$("guildAcceptBtn").onclick=()=>guildOp(3);
+$("guildDeclineBtn").onclick=()=>guildOp(4);
+async function sendGuildChat(){const t=$("guildChat").value.trim();
+ if(!t||!mapWs)return;$("guildChat").value="";
+ // op18：name+target 串接（各 24 bytes，長訊息截斷）
+ const b=enc.encode(t);
+ await guildOp(18,dec.decode(b.slice(0,24)),dec.decode(b.slice(24,48)));}
+$("guildChatBtn").onclick=sendGuildChat;
+$("guildChat").onkeydown=e=>{if(e.key==="Enter")sendGuildChat()};
+async function tradeOp(op,target="",itemId=0,count=0,uid=0,zeny=0){
+ if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(39),v=new DataView(p.buffer);
+ p[0]=op;p.set(fixed(target,24),1);v.setUint32(25,itemId,true);
+ v.setUint16(29,count,true);v.setUint32(31,uid,true);
+ v.setUint32(35,zeny,true);await mapWs.send(0x00c7,p);}
+$("tradeInviteBtn").onclick=()=>tradeOp(1,$("tradeTarget").value.trim());
+$("tradeAcceptBtn").onclick=()=>tradeOp(2);
+$("tradeDeclineBtn").onclick=()=>tradeOp(3);
+$("tradeAddBtn").onclick=()=>tradeOp(4,"",
+ parseInt($("tradeItemId").value)||0,
+ Math.max(1,parseInt($("tradeCount").value)||1),0,0);
+$("tradeZenyBtn").onclick=()=>tradeOp(5,"",0,0,0,
+ Math.max(0,parseInt($("tradeZeny").value)||0));
+$("tradeLockBtn").onclick=()=>tradeOp(7);
+$("tradeCancelBtn").onclick=()=>tradeOp(8);
+$("tradeStateBtn").onclick=()=>tradeOp(9);
+async function mailOp(op,mailId=0){
+ if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(139),v=new DataView(p.buffer);
+ p[0]=op;v.setUint32(1,mailId,true);
+ if(op===1){p.set(fixed($("mailTarget").value.trim(),24),5);
+  p.set(fixed($("mailTitle").value.trim(),32),29);
+  p.set(fixed($("mailBody").value.trim(),64),61);
+  v.setUint32(125,parseInt($("mailItemId").value)||0,true);
+  v.setUint16(129,Math.max(0,parseInt($("mailCount").value)||0),true);
+  v.setUint32(135,Math.max(0,parseInt($("mailZeny").value)||0),true);}
+ await mapWs.send(0x00ce,p);}
+$("mailInboxBtn").onclick=()=>mailOp(2);
+$("mailSendBtn").onclick=()=>mailOp(1);
+async function auctionOp(op,auctionId=0,itemId=0,count=0,arg=0,arg2=0){
+ if(!mapWs)return log("尚未進圖");
+ const p=new Uint8Array(23),v=new DataView(p.buffer);
+ p[0]=op;v.setUint32(1,auctionId,true);v.setUint32(5,itemId,true);
+ v.setUint16(9,count,true);v.setUint32(15,arg,true);
+ v.setUint32(19,arg2,true);await mapWs.send(0x00d8,p);}
+$("auctionListBtn").onclick=()=>auctionOp(5);
+$("auctionCreateBtn").onclick=()=>auctionOp(1,0,
+ parseInt($("auctionItemId").value)||0,
+ Math.max(1,parseInt($("auctionCount").value)||1),
+ Math.max(0,parseInt($("auctionStart").value)||0),
+ Math.max(0,parseInt($("auctionBuyout").value)||0));
+
+$("sprBtn").onclick=async()=>{try{
+ const sf=$("sprFile").files[0],af=$("actFile").files[0];
+ if(!sf){log("請先選 .spr 檔");return}
+ // 本機讀取解析，不上傳；載入後地圖 entity 改以 sprite 繪製
+ const spr=NeolithSpr.parseSpr(await sf.arrayBuffer());
+ const act=af?NeolithSpr.parseAct(await af.arrayBuffer()):null;
+ entitySprite={spr,act,name:sf.name};
+ const msg=`已載入 ${sf.name}：SPR 圖幀 ${spr.frames.length}`+
+  (act?`，ACT 動作 ${act.actions.length}（方向/動作 frame）`
+      :"，無 ACT（靜態第 0 幀）")+"；實體以 sprite 繪製";
+ $("sprStatus").textContent=msg;log(msg);draw();
+ const ctx=$("sprCanvas").getContext("2d");
+ clearInterval(previewTimer);
+ const tick=()=>{ctx.clearRect(0,0,200,200);
+  NeolithSpr.drawEntitySprite(ctx,spr,act,100,150,
+   {dir:0,motion:"idle",time:performance.now(),scale:1});};
+ tick();previewTimer=setInterval(tick,150);
+}catch(e){entitySprite=null;draw();
+ $("sprStatus").textContent="SPR/ACT 解析失敗，實體退回色塊："+e.message;
+ log("SPR/ACT 解析失敗："+e.message)}};
+$("sprAll").onchange=draw;$("sprScale").onchange=draw;
+</script></body></html>

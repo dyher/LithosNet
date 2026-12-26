@@ -1,0 +1,38 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+int counter = 0;
+
+void helper() { counter++; }
+
+void do_tests() {
+    counter = 0;
+    for (int i = 0; i < 5; i++) helper();
+    ASSERT_EQ(5, counter);
+
+    int sum = 0;
+    foreach (int x in ({ 1, 2, 3, 4 })) sum += x;
+    ASSERT_EQ(10, sum);
+
+    mapping m = ([ "x" : 10, "y" : 20 ]);
+    int total = 0;
+    foreach (string k, int v in m) total += v;
+    ASSERT_EQ(30, total);
+
+    int n = 0;
+    while (n < 3) n++;
+    ASSERT_EQ(3, n);
+
+    switch (n) {
+    case 1: n = 100; break;
+    case 3: n = 300; break;
+    default: n = -1;
+    }
+    ASSERT_EQ(300, n);
+
+    string s = catch(error("boom"));
+    ASSERT_EQ(1, strsrch(s, "boom") >= 0);
+
+    mixed c = catch(1 / 0);
+    ASSERT_EQ(1, stringp(c));
+}

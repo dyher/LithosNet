@@ -1,0 +1,1679 @@
+// Sample NPC script file in rAthena npc script format (subset).
+// The reference clone used for development has no npc/ directory, so these
+// lines follow the well-known rAthena npc syntax by hand:
+//   map,x,y,dir<TAB>warp<TAB>Name<TAB>spanx,spany,map,x,y
+//   map,x,y,dir<TAB>shop<TAB>Name<TAB>sprite,itemid:price,...
+//   map,x,y,dir<TAB>script<TAB>Name<TAB>sprite,{ ...body... }
+//   map,x,y,spanx,spany<TAB>monster<TAB>Name<TAB>mobid,amount,delay1,delay2
+// Header lines are parsed (warp/shop/monster/script identity) and
+// script bodies execute through script_d (see adm/daemons/script_d.lpc).
+// Coordinates are scaled to this skeleton's 100x100 demo prontera.
+
+// Warps: 普隆德拉四門 <-> 周邊原野，北原野再通迷宮入口與
+// 東北原野，東原野與東北原野互通（warp 網互通含回城；
+// 未載入地圖的 warp 仍優雅失敗，node 分圖時跨 process 路由）。
+prontera,50,8,0	warp	prt_south	2,2,prt_fild08,50,90
+prt_fild08,50,88,0	warp	fild08_north	2,2,prontera,50,10
+prontera,50,92,0	warp	prt_north	2,2,prt_fild01,50,10
+prt_fild01,50,8,0	warp	fild01_south	2,2,prontera,50,90
+prontera,8,50,0	warp	prt_west	2,2,prt_fild00,88,50
+prt_fild00,92,50,0	warp	fild00_east	2,2,prontera,10,50
+prontera,92,50,0	warp	prt_east	2,2,prt_fild06,12,50
+prt_fild06,8,50,0	warp	fild06_west	2,2,prontera,90,50
+prt_fild01,50,88,0	warp	fild01_maze	2,2,prt_maze01,50,10
+prt_maze01,50,8,0	warp	maze01_south	2,2,prt_fild01,50,86
+prt_fild01,72,60,0	warp	fild01_northeast	2,2,prt_fild05,50,10
+prt_fild05,50,8,0	warp	fild05_south	2,2,prt_fild01,68,60
+prt_fild05,65,55,0	warp	fild05_southeast	2,2,prt_fild06,50,85
+prt_fild06,50,88,0	warp	fild06_north	2,2,prt_fild05,63,55
+
+// Tool dealer shop near spawn: Red Potion / Fly Wing / Apple.
+// Price -1 means "use item_db Buy price" (rAthena convention).
+prontera,47,55,4	shop	Tool Dealer	83,501:-1,601:-1,512:15,1101:-1
+
+// 商店分工（第 3 段）：武器/防具/道具/箭矢各一家，價格
+// -1 = item_db Buy，少數明碼價示形狀。商人低買/高賣技能
+// 在 map_d 結算折扣/加成，不改此表。
+// Weapon shop（各職武器；Tool Dealer 庫存維持原樣，e2e 斷言）.
+prontera,54,47,4	shop	Weapon Dealer	85,1201:-1,1101:-1,30002:-1,30003:-1,1204:-1,1301:-1,1401:-1,1501:-1,1601:-1,1701:-1,1801:-1,1010:-1,1011:-1,984:-1,7619:-1,6240:-1
+
+// 防具商人（繁中 NPC 名稱；UTF-8 名稱經 npc_d tab 切分原樣保存）.
+prontera,54,52,4	shop	防具商人	83,2301:-1,2304:-1,2101:-1,2401:-1,2501:-1,2201:-1,2601:-1,985:-1,7620:-1,6241:-1
+
+// 雜貨商人（道具：藥水/翅膀/蘋果/萬能藥）.
+prontera,46,47,4	shop	雜貨商人	83,501:-1,502:-1,503:-1,504:-1,505:-1,506:-1,512:15,525:-1,601:-1,602:-1,4001:-1,4002:-1,4008:-1
+
+// 箭矢商人（箭矢/屬性箭矢/陷阱；弓在武器店）.
+prontera,56,47,4	shop	箭矢商人	85,1750:1,1751:-1,1752:-1,1753:-1,1065:-1
+
+// 嚮導（NPC 識別名保留 Guide 供 script/e2e 穩定引用，顯示繁中）：
+// body 經 script_d 執行。角色永久變數（GuideVisits、GuidePotion）
+// 持久化在帳號紀錄，重啟後保留。
+prontera,50,58,4	script	Guide	105,{
+	mes "[嚮導]";
+	mes "歡迎來到普隆德拉，" + strcharinfo(0) + "！";
+	set GuideVisits, GuideVisits + 1;
+	mes "這是你第 " + GuideVisits + " 次來找我。";
+	next;
+	menu "免費藥水",L_potion,"幫我回復",L_heal,"傳送到原野",L_warp,"再見",L_bye;
+L_potion:
+	if (GuidePotion) {
+		mes "[嚮導]";
+		mes "你已經領過藥水了。";
+		close;
+		end;
+	}
+	set GuidePotion, 1;
+	getitem 501, 1;
+	mes "[嚮導]";
+	mes "這瓶紅色藥水送你。你現在有 x" + countitem(501) + "。";
+	close;
+	end;
+L_heal:
+	percentheal 100, 0;
+	mes "[嚮導]";
+	mes "回復好了。HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[嚮導]";
+	mes "送你去 prt_fild08 原野。";
+	close2;
+	warp "prt_fild08", 50, 90;
+	end;
+L_bye:
+	mes "[嚮導]";
+	mes "下次見，路上小心。";
+	close;
+	end;
+}
+
+// 委託嚮導（識別名保留 Quest Guide，顯示繁中）+ 事件 NPC：
+// 委託 7001（data/quest_db_sample.yml，獵 2 隻波利）經
+// setquest/checkquest/completequest，獎勵由 script 發放
+// （getitem/getexp/set Zeny，rAthena 慣例）。事件：OnInit 設
+// .greeting 並啟動計時、OnTimer2000 廣播公告並 re-arm、OnTouch
+// 向附近玩家打招呼（冷卻在 script_d）、OnPCLogin 計登入。
+// NPC 變數（.name）持久化在 script_d 存檔，計數重啟保留。
+prontera,48,58,4	script	Quest Guide	105,{
+	mes "[委託嚮導]";
+	mes .greeting$;
+	mes "啟動 #" + .init_count + "，計時 " + .ticks +
+	    "，登入 " + .logins + "，觸碰 " + .touch_count + "。";
+	.@q = checkquest(7001);
+	if (.@q == -1) {
+		mes "波利在原野上氾濫成災。幫忙獵 2 隻好嗎？";
+		next;
+		if (select("接受:婉拒") == 2) {
+			mes "準備好了再來找我。";
+			close;
+			end;
+		}
+		setquest 7001;
+		mes "委託接受：Poring Trouble（0/2）。祝好運！";
+		close;
+		end;
+	}
+	if (.@q == 0) {
+		mes "Poring Trouble：" + questprogress(7001) + "/" +
+		    questgoal(7001) + " 已獵。繼續加油！";
+		close;
+		end;
+	}
+	if (.@q == 1) {
+		completequest 7001;
+		getitem 501, 2;
+		getexp 300, 80;
+		set Zeny, Zeny + 200;
+		mes "做得好！獎勵：紅色藥水 x2、經驗 300、200 zeny。";
+		close;
+		end;
+	}
+	mes "謝謝你先前清掉了那些波利。";
+	close;
+	end;
+OnInit:
+	.greeting$ = "波利之亂正在醞釀，旅人。";
+	.init_count = .init_count + 1;
+	initnpctimer;
+	end;
+OnTimer2000:
+	.ticks = .ticks + 1;
+	announce "[公告] 委託嚮導計時 " + .ticks +
+	    "：小心波利！";
+	initnpctimer;
+	end;
+OnTouch:
+	.touch_count = .touch_count + 1;
+	mes "[委託嚮導]";
+	mes "小心波利，" + strcharinfo(0) + "！（觸碰 #" +
+	    .touch_count + "）";
+	end;
+OnPCLogin:
+	.logins = .logins + 1;
+	end;
+}
+
+// ---- 普隆德拉繁中 NPC 群 ----
+// 轉職官：初心者（Class == 0）可選六職一轉轉職並發放入門武器；
+// 一轉 JobLevel 40 起可申請二轉（條件表在 job_d
+// second_job_requirements，本 script 以相同數字執行）：
+//   騎士（劍士）：完整試煉——收集黏稠液體 x5 + 騎士守則對話考驗
+//   祭司（服事）：完整試煉——收集四葉幸運草 x3 + 祭司誓言對話考驗
+//   巫師/鐵匠/獵人/刺客：條件檢查 + 確認後轉職（試煉待補）
+// 試煉階段存角色永久變數 KnightTrial/PriestTrial（0 未申請、
+// 1 收集/考驗中、2 完成），中斷後可續。JobLevel 由 script_d
+// 同步角色真值。
+prontera,52,58,4	script	轉職官	56,{
+	mes "[轉職官]";
+	if (Class == 24 || Class == 25 || Class == 4046 || Class == 4047 || Class == 4048 || Class == 4211 || Class == 4212 || Class == 4215) {
+		mes "你是擴充職業，轉職請找廣場的擴充職業導師。";
+		close;
+		end;
+	}
+	if (Class == 4001) {
+		if (JobLevel < 10) {
+			mes "進階初心者轉職進階一轉，JobLevel 需達 10，你現在是 " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "轉生歸來，歡迎。" + strcharinfo(0) + "，選一個進階一轉職業吧。";
+		next;
+		menu "進階劍士",L_high_sword,"進階法師",L_high_mage,"進階弓箭手",L_high_archer,"進階服事",L_high_acolyte,"進階商人",L_high_merchant,"進階盜賊",L_high_thief,"再想想",L_bye;
+	L_high_sword:
+		jobchange 4002;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階劍士！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	L_high_mage:
+		jobchange 4003;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階法師！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	L_high_archer:
+		jobchange 4004;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階弓箭手！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	L_high_acolyte:
+		jobchange 4005;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階服事！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	L_high_merchant:
+		jobchange 4006;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階商人！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	L_high_thief:
+		jobchange 4007;
+		mes "[轉職官]";
+		mes "恭喜轉職為進階盜賊！JobLv 40 後可轉進階二轉。";
+		close;
+		end;
+	}
+	if (Class >= 4002 && Class <= 4007) {
+		if (JobLevel < 40) {
+			mes "進階二轉需 JobLevel 達 40，你現在是 " + JobLevel + "。條件不足，練好了再來。";
+			close;
+			end;
+		}
+		mes "你的 JobLevel 已達進階二轉門檻。想走哪條路？";
+		next;
+		if (Class == 4002) { menu "騎士領主",L_trans_4008,"聖殿十字軍",L_trans_4015,"再想想",L_bye; }
+		if (Class == 4005) { menu "神官",L_trans_4009,"武術宗師",L_trans_4016,"再想想",L_bye; }
+		if (Class == 4003) { menu "超魔導師",L_trans_4010,"智者",L_trans_4017,"再想想",L_bye; }
+		if (Class == 4006) { menu "神工匠",L_trans_4011,"創造者",L_trans_4019,"再想想",L_bye; }
+		if (Class == 4004) { menu "神射手",L_trans_4012,"搞笑藝人",L_trans_4020,"冷豔舞姬",L_trans_4021,"再想想",L_bye; }
+		menu "十字刺客",L_trans_4013,"神行太保",L_trans_4018,"再想想",L_bye;
+	L_trans_4008:
+		jobchange 4008; mes "[轉職官]"; mes "恭喜轉職為騎士領主！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4015:
+		jobchange 4015; mes "[轉職官]"; mes "恭喜轉職為聖殿十字軍！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4009:
+		jobchange 4009; mes "[轉職官]"; mes "恭喜轉職為神官！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4016:
+		jobchange 4016; mes "[轉職官]"; mes "恭喜轉職為武術宗師！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4010:
+		jobchange 4010; mes "[轉職官]"; mes "恭喜轉職為超魔導師！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4017:
+		jobchange 4017; mes "[轉職官]"; mes "恭喜轉職為智者！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4011:
+		jobchange 4011; mes "[轉職官]"; mes "恭喜轉職為神工匠！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4019:
+		jobchange 4019; mes "[轉職官]"; mes "恭喜轉職為創造者！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4012:
+		jobchange 4012; mes "[轉職官]"; mes "恭喜轉職為神射手！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4020:
+		jobchange 4020; mes "[轉職官]"; mes "恭喜轉職為搞笑藝人！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4021:
+		jobchange 4021; mes "[轉職官]"; mes "恭喜轉職為冷豔舞姬！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4013:
+		jobchange 4013; mes "[轉職官]"; mes "恭喜轉職為十字刺客！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	L_trans_4018:
+		jobchange 4018; mes "[轉職官]"; mes "恭喜轉職為神行太保！JobLv 上限 70，BaseLv 99/JobLv 50 後可申請三轉。"; close; end;
+	}
+	if (Upper == 1) {
+		mes "你已經是進階二轉職業了。BaseLv 99、JobLv 50 後，找廣場旁的三轉轉職官申請三轉吧。";
+		close;
+		end;
+	}
+	if (Class == 4023) {
+		if (JobLevel < 10) {
+			mes "養子初心者轉職養子一轉，JobLevel 需達 10，你現在是 " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "小小冒險者 " + strcharinfo(0) + "，選一個養子一轉職業吧。養子素質上限 80，要想清楚喔。";
+		next;
+		menu "養子劍士",L_baby_sword,"養子法師",L_baby_mage,"養子弓箭手",L_baby_archer,"養子服事",L_baby_acolyte,"養子商人",L_baby_merchant,"養子盜賊",L_baby_thief,"再想想",L_bye;
+	L_baby_sword:
+		jobchange 4024; mes "[轉職官]"; mes "恭喜轉職為養子劍士！"; close; end;
+	L_baby_mage:
+		jobchange 4025; mes "[轉職官]"; mes "恭喜轉職為養子法師！"; close; end;
+	L_baby_archer:
+		jobchange 4026; mes "[轉職官]"; mes "恭喜轉職為養子弓箭手！"; close; end;
+	L_baby_acolyte:
+		jobchange 4027; mes "[轉職官]"; mes "恭喜轉職為養子服事！"; close; end;
+	L_baby_merchant:
+		jobchange 4028; mes "[轉職官]"; mes "恭喜轉職為養子商人！"; close; end;
+	L_baby_thief:
+		jobchange 4029; mes "[轉職官]"; mes "恭喜轉職為養子盜賊！"; close; end;
+	}
+	if (Class >= 4024 && Class <= 4029) {
+		if (JobLevel < 40) {
+			mes "養子二轉需 JobLevel 達 40，你現在是 " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "你的 JobLevel 已達養子二轉門檻。確定要轉職嗎？";
+		next;
+		menu "確定轉職",L_baby_second,"再想想",L_bye;
+	L_baby_second:
+		if (Class == 4024) { jobchange 4030; mes "[轉職官]"; mes "恭喜轉職為養子騎士！"; close; end; }
+		if (Class == 4027) { jobchange 4031; mes "[轉職官]"; mes "恭喜轉職為養子祭司！"; close; end; }
+		if (Class == 4025) { jobchange 4032; mes "[轉職官]"; mes "恭喜轉職為養子巫師！"; close; end; }
+		if (Class == 4026) { jobchange 4034; mes "[轉職官]"; mes "恭喜轉職為養子獵人！"; close; end; }
+		if (Class == 4028) { jobchange 4033; mes "[轉職官]"; mes "恭喜轉職為養子鐵匠！"; close; end; }
+		jobchange 4035; mes "[轉職官]"; mes "恭喜轉職為養子刺客！"; close; end;
+	}
+	if (Upper == 2) {
+		mes "你已經是養子二轉職業了，素質上限 80。養子三轉尚未開放，專心磨練技藝吧。";
+		close;
+		end;
+	}
+	if (Class >= 4054) {
+		mes "你已經是三轉職業了，專心磨練技藝吧，" + strcharinfo(0) + "。";
+		close;
+		end;
+	}
+	if (Class >= 7) {
+		mes "你已經是二轉職業了。BaseLv 99、JobLv 50 後，可找三轉轉職官申請三轉，或找轉生使者轉生為進階初心者。";
+		close;
+		end;
+	}
+	if (Class == 1) {
+		if (JobLevel < 40) {
+			mes "劍士想轉職騎士，JobLevel 需達 40，你現在是 " + JobLevel + "。條件不足，練好了再來。";
+			close;
+			end;
+		}
+		if (KnightTrial == 0) {
+			set KnightTrial, 1;
+			mes "騎士試煉開始：收集黏稠液體 x5（波利掉落）回來，再接受騎士守則考驗。";
+			close;
+			end;
+		}
+		if (countitem(909) < 5) {
+			mes "騎士試煉進行中：黏稠液體 " + countitem(909) + "/5，集滿再來。";
+			close;
+			end;
+		}
+		mes "收集完成。最後考驗：騎士守則最重要的是什麼？";
+		next;
+		menu "守護弱者與榮譽",L_knight_pass,"力量就是一切",L_knight_fail,"財富與地位",L_knight_fail;
+	L_knight_fail:
+		mes "[轉職官]";
+		mes "答錯了。騎士之道不在力量與財富，想清楚再來。";
+		close;
+		end;
+	L_knight_pass:
+		delitem 909, 5;
+		set KnightTrial, 2;
+		jobchange 7;
+		getitem 1401, 1;
+		mes "[轉職官]";
+		mes "恭喜轉職為騎士！這把長槍送你，願你守護普隆德拉。";
+		close;
+		end;
+	}
+	if (Class == 4) {
+		if (JobLevel < 40) {
+			mes "服事想轉職祭司，JobLevel 需達 40，你現在是 " + JobLevel + "。條件不足，練好了再來。";
+			close;
+			end;
+		}
+		if (PriestTrial == 0) {
+			set PriestTrial, 1;
+			mes "祭司試煉開始：收集四葉幸運草 x3 作為供品回來，再接受祭司誓言考驗。";
+			close;
+			end;
+		}
+		if (countitem(705) < 3) {
+			mes "祭司試煉進行中：四葉幸運草 " + countitem(705) + "/3，集滿再來。";
+			close;
+			end;
+		}
+		mes "供品備齊。最後考驗：祭司的誓言是什麼？";
+		next;
+		menu "治癒傷者、撫慰亡者",L_priest_pass,"以神之名征服大地",L_priest_fail,"累積財富供奉神殿",L_priest_fail;
+	L_priest_fail:
+		mes "[轉職官]";
+		mes "答錯了。祭司之道在慈悲與治癒，靜下心再來。";
+		close;
+		end;
+	L_priest_pass:
+		delitem 705, 3;
+		set PriestTrial, 2;
+		jobchange 8;
+		getitem 2601, 1;
+		mes "[轉職官]";
+		mes "恭喜轉職為祭司！這串玫瑰念珠送你，願神明保佑你。";
+		close;
+		end;
+	}
+	if (Class >= 2 && Class <= 6) {
+		if (JobLevel < 40) {
+			mes "二轉需 JobLevel 達 40，你現在是 " + JobLevel + "。條件不足，練好了再來。";
+			close;
+			end;
+		}
+		mes "你的 JobLevel 已達二轉門檻。確定要轉職嗎？";
+		next;
+		menu "確定轉職",L_second_yes,"再想想",L_bye;
+	L_second_yes:
+		if (Class == 2) {
+			jobchange 9;
+			mes "[轉職官]";
+			mes "恭喜轉職為巫師！願元素與你同在。";
+			close;
+			end;
+		}
+		if (Class == 3) {
+			jobchange 11;
+			mes "[轉職官]";
+			mes "恭喜轉職為獵人！願你的箭無虛發。";
+			close;
+			end;
+		}
+		if (Class == 5) {
+			jobchange 10;
+			mes "[轉職官]";
+			mes "恭喜轉職為鐵匠！願你的錘鍊出神兵。";
+			close;
+			end;
+		}
+		jobchange 12;
+		mes "[轉職官]";
+		mes "恭喜轉職為刺客！來無影去無蹤。";
+		close;
+		end;
+	}
+	mes "歡迎來到普隆德拉，初心者 " + strcharinfo(0) + "。";
+	mes "想好要走哪條路了嗎？選一個職業吧。";
+	next;
+	menu "劍士",L_sword,"法師",L_mage,"弓箭手",L_archer,"服事",L_acolyte,"商人",L_merchant,"盜賊",L_thief,"再想想",L_bye;
+L_sword:
+	jobchange 1;
+	getitem 1101, 1;
+	mes "[轉職官]";
+	mes "恭喜轉職為劍士！這把短劍送你，願你劍術精進。";
+	close;
+	end;
+L_mage:
+	jobchange 2;
+	getitem 1601, 1;
+	mes "[轉職官]";
+	mes "恭喜轉職為法師！權杖收好，魔力與你同在。";
+	close;
+	end;
+L_archer:
+	jobchange 3;
+	getitem 1701, 1;
+	getitem 1750, 100;
+	mes "[轉職官]";
+	mes "恭喜轉職為弓箭手！弓與箭矢都給你，百步穿楊。";
+	close;
+	end;
+L_acolyte:
+	jobchange 4;
+	getitem 1501, 1;
+	mes "[轉職官]";
+	mes "恭喜轉職為服事！釘錘收好，願神明保佑你。";
+	close;
+	end;
+L_merchant:
+	jobchange 5;
+	getitem 1301, 1;
+	mes "[轉職官]";
+	mes "恭喜轉職為商人！斧頭拿著，祝你生意興隆。";
+	close;
+	end;
+L_thief:
+	jobchange 6;
+	getitem 1201, 1;
+	mes "[轉職官]";
+	mes "恭喜轉職為盜賊！小刀收好，來無影去無蹤。";
+	close;
+	end;
+L_bye:
+	mes "[轉職官]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+// 村民閒聊／問路。
+prontera,45,52,4	script	村民阿婆	105,{
+	mes "[村民阿婆]";
+	mes "哎呀，是新來的冒險者呀。普隆德拉最近波利變多了，";
+	mes "出城往南的原野要小心些。";
+	next;
+	menu "哪裡可以轉職？",L_job,"哪裡買藥水？",L_shop,"謝謝阿婆",L_bye;
+L_job:
+	mes "[村民阿婆]";
+	mes "轉職官就在廣場東邊，穿制服的那位，找他就對了。";
+	close;
+	end;
+L_shop:
+	mes "[村民阿婆]";
+	mes "道具商人在廣場西邊，武器與防具在東南邊，";
+	mes "紅色藥水一瓶只要 10 zeny，別被坑了。";
+	close;
+	end;
+L_bye:
+	mes "[村民阿婆]";
+	mes "路上小心，常回來看看呀。";
+	close;
+	end;
+}
+
+// 委託員：發放繁中委託 7004（清剿綠棉蟲，prt_fild08 擊殺 3 隻），
+// 獎勵由 script 發放（getitem/getexp/Zeny，rAthena 慣例）。
+prontera,46,58,4	script	委託員	105,{
+	mes "[委託員]";
+	.@q = checkquest(7004);
+	if (.@q == -1) {
+		mes "南邊原野的綠棉蟲啃壞了農作物，能幫忙清剿 3 隻嗎？";
+		next;
+		if (select("接受委託:再想想") == 2) {
+			mes "沒關係，準備好了再來。";
+			close;
+			end;
+		}
+		setquest 7004;
+		mes "委託接受：清剿綠棉蟲（0/3）。原野在南門外。";
+		close;
+		end;
+	}
+	if (.@q == 0) {
+		mes "清剿綠棉蟲：" + questprogress(7004) + "/" +
+		    questgoal(7004) + "，加油！";
+		close;
+		end;
+	}
+	if (.@q == 1) {
+		completequest 7004;
+		getitem 502, 2;
+		getexp 450, 120;
+		set Zeny, Zeny + 250;
+		mes "辛苦了！獎勵：橘色藥水 x2、經驗 450、250 zeny。";
+		close;
+		end;
+	}
+	mes "農作物保住了，多虧你呀。";
+	close;
+	end;
+}
+
+// 野外 NPC（prt_fild08）：休息回復／回城。
+prt_fild08,48,84,4	script	野外獵人	105,{
+	mes "[野外獵人]";
+	mes "原野上綠棉蟲、瘋兔和羅達蛙不少，";
+	mes "累了就坐下歇歇，我這兒安全。";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[野外獵人]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "，精神多了吧。";
+	close;
+	end;
+L_warp:
+	mes "[野外獵人]";
+	mes "好，送你回普隆德拉。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[野外獵人]";
+	mes "狩獵愉快，別逞強。";
+	close;
+	end;
+}
+
+// Monster spawns (the resident Poring comes from this line + mob_db).
+prontera,53,54,3,3	monster	Poring	1002,1,5000,0
+prontera,30,30,5,5	monster	Scorpion	1001,2,30000,0
+prt_fild08,45,85,3,3	monster	Poring	1002,2,5000,0
+// 原野代表怪（繁中 spawn 名；Ai 01 被動，避開傳送落點 50,90）。
+prt_fild08,40,80,3,3	monster	綠棉蟲	1007,2,5000,0
+prt_fild08,60,80,3,3	monster	瘋兔	1063,2,5000,0
+prt_fild08,55,75,3,3	monster	羅達蛙	1012,1,8000,0
+
+// ---- 周邊地圖入口守衛（繁中；回城/休息/警告）----
+prt_fild00,86,52,4	script	西原野守衛	105,{
+	mes "[西原野守衛]";
+	mes "這裡是普隆德拉西原野，小雞和蒼蠅不少，";
+	mes "綠棉蟲、瘋兔也常在草叢裡。累了就回城休息。";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[西原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[西原野守衛]";
+	mes "好，送你回普隆德拉西門。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[西原野守衛]";
+	mes "路上小心，東邊傳送點也能回城。";
+	close;
+	end;
+}
+
+prt_fild01,52,14,4	script	北原野守衛	105,{
+	mes "[北原野守衛]";
+	mes "北原野有波利、搖滾蝗蟲和大嘴鳥，";
+	mes "再往北是迷宮森林入口，東北邊通往岩壁原野。";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[北原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[北原野守衛]";
+	mes "好，送你回普隆德拉。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[北原野守衛]";
+	mes "大嘴鳥跑得快，別被圍住了。";
+	close;
+	end;
+}
+
+prt_fild05,52,14,4	script	東北原野守衛	105,{
+	mes "[東北原野守衛]";
+	mes "這片岩壁原野有獸人戰士出沒，他們會主動攻擊，";
+	mes "虎蠅和螞蟻也不少。沒把握就先回城補給。";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[東北原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[東北原野守衛]";
+	mes "好，送你回普隆德拉。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[東北原野守衛]";
+	mes "小心獸人戰士，祝你平安。";
+	close;
+	end;
+}
+
+prt_fild06,14,52,4	script	東原野守衛	105,{
+	mes "[東原野守衛]";
+	mes "東原野水池邊有羅達蛙和馬林，";
+	mes "蘑菇、毒蘑菇、毒魔菇也很多，小心中毒。";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[東原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[東原野守衛]";
+	mes "好，送你回普隆德拉。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[東原野守衛]";
+	mes "帶瓶綠色藥水再深入比較保險。";
+	close;
+	end;
+}
+
+// 迷宮守衛同時是封印試煉場（模板 prt_maze01）的 instance
+// NPC 複製範例：副本建立時 clone 進實例地圖（名
+// "<id>@迷宮守衛"），OnInit 在實例內重跑（.ready 為 clone
+// 獨立作用域、'guard_ready 落實例變數），對話可完成試煉
+// 結算獎勵與冷卻（instance_complete）。
+prt_maze01,52,14,4	script	迷宮守衛	105,{
+	.talks = .talks + 1;
+	mes "[迷宮守衛]";
+	mes "前面是迷宮森林，盜蟲、蝙蝠和殭屍都會主動攻擊，";
+	mes "岩壁錯綜複雜，記好回來的路。";
+	if (instance_id() > 0)
+		mes "（副本實例守衛 " + instance_npcname("迷宮守衛") + "，就緒 " + 'guard_ready + "）";
+	next;
+	menu "休息回復",L_heal,"回普隆德拉",L_warp,"繼續冒險",L_bye,"完成試煉",L_complete;
+L_heal:
+	percentheal 100, 100;
+	mes "[迷宮守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[迷宮守衛]";
+	mes "好，送你回普隆德拉。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_bye:
+	mes "[迷宮守衛]";
+	mes "南邊傳送點回北原野，別迷路了。";
+	close;
+	end;
+L_complete:
+	mes "[迷宮守衛]";
+	if (instance_complete())
+		mes "試煉完成，獎勵已結算。冷卻期間不能重建此副本。";
+	else
+		mes "你不在進行中的副本裡，或試煉已經完成。";
+	close;
+	end;
+OnInit:
+	.ready = 1;
+	'guard_ready = 1;
+	end;
+}
+
+// ---- 周邊生態 spawn 分佈（繁中 spawn 名）----
+prt_fild08,30,60,3,3	monster	蟲蛹	1008,2,8000,0
+prt_fild08,70,60,3,3	monster	蘑菇	1014,2,8000,0
+prt_fild00,30,30,3,3	monster	小雞	1049,2,5000,0
+prt_fild00,60,70,3,3	monster	蒼蠅	1011,2,5000,0
+prt_fild00,45,45,3,3	monster	綠棉蟲	1007,2,5000,0
+prt_fild00,70,25,3,3	monster	瘋兔	1063,1,8000,0
+prt_fild01,50,50,3,3	monster	波利	1002,2,5000,0
+prt_fild01,30,60,3,3	monster	小波利	1113,2,5000,0
+prt_fild01,25,30,3,3	monster	搖滾蝗蟲	1025,2,8000,0
+prt_fild01,75,30,3,3	monster	大嘴鳥	1019,1,10000,0
+prt_fild01,70,60,2,2	monster	曼陀羅魔花	1020,1,10000,0
+prt_fild05,35,55,3,3	monster	獸人戰士	1023,2,15000,0
+prt_fild05,50,70,3,3	monster	搖滾蝗蟲	1025,2,8000,0
+prt_fild05,30,30,3,3	monster	虎蠅	1004,2,8000,0
+prt_fild05,50,88,3,3	monster	安德烈蟲	1111,2,10000,0
+prt_fild06,40,40,3,3	monster	蘑菇	1014,2,8000,0
+prt_fild06,42,40,3,3	monster	馬林	1242,1,10000,0
+prt_fild06,65,65,3,3	monster	毒蘑菇	1077,2,10000,0
+prt_fild06,55,30,3,3	monster	毒魔菇	1031,1,12000,0
+prt_fild06,30,70,3,3	monster	樹精	1010,1,10000,0
+prt_fild06,75,40,3,3	monster	羅達蛙	1012,1,8000,0
+prt_maze01,35,45,3,3	monster	盜蟲	1051,2,10000,0
+prt_maze01,65,45,3,3	monster	蝙蝠	1005,2,10000,0
+prt_maze01,50,70,3,3	monster	殭屍	1015,2,15000,0
+prt_maze01,30,75,3,3	monster	毒魔菇	1031,1,12000,0
+prt_maze01,70,75,3,3	monster	盜蟲	1051,1,10000,0
+
+// 鐵匠：精煉說明（實際精煉走封包 0x00b5，規則 item_d
+// refine_config）；對話以 getequiprefinerycnt 顯示目前武器
+// 精煉值，繁中原創內容。
+prontera,56,54,4	script	鐵匠	85,{
+	mes "[鐵匠]";
+	mes "要精煉裝備嗎？武器依等級用鋁、鐵礦石或神之金屬，";
+	mes "防具用鋁礦石。安全值內必定成功，超過就看運氣了。";
+	next;
+	menu "安全值是多少？",L_safe,"濃縮礦與 HD 礦？",L_ore,"看看我的武器",L_check,"改天再來",L_bye;
+L_safe:
+	mes "[鐵匠]";
+	mes "武器等級 1 安全到 +7、等級 2 到 +6、等級 3 到 +5、";
+	mes "等級 4 到 +4；防具安全到 +4。超過安全值失敗，";
+	mes "一般礦與濃縮礦會讓裝備破壞消失，可要想清楚。";
+	close;
+	end;
+L_ore:
+	mes "[鐵匠]";
+	mes "濃縮礦成功率比一般礦高三成，但失敗一樣破壞。";
+	mes "HD 礦成功率與一般礦相同，失敗只降一級、不破壞，";
+	mes "適合衝高精煉時保命。礦石在武器店與防具店有賣。";
+	close;
+	end;
+L_check:
+	.@r = getequiprefinerycnt(EQI_HAND_R);
+	if (getequipisequiped(EQI_HAND_R) == 0) {
+		mes "[鐵匠]";
+		mes "你手上沒拿武器呀，先裝備好再來吧。";
+	} else {
+		mes "[鐵匠]";
+		mes "你的武器目前精煉 +" + .@r + "。";
+		mes "準備好礦石與費用，就可以開始精煉了。";
+	}
+	close;
+	end;
+L_bye:
+	mes "[鐵匠]";
+	mes "隨時歡迎，別把好裝備敲碎了呀。";
+	close;
+	end;
+}
+
+// 卡普拉職員：倉庫說明（實際存取走封包 0x00c1，帳號共享，
+// 規則 social_d）；繁中原創內容。
+prontera,44,54,4	script	卡普拉職員	105,{
+	mes "[卡普拉職員]";
+	mes "歡迎使用卡普拉倉庫！同帳號的角色都能共用，";
+	mes "開倉一次 50 zeny，容量 600 種物品。";
+	next;
+	menu "倉庫怎麼用？",L_how,"謝謝",L_bye;
+L_how:
+	mes "[卡普拉職員]";
+	mes "開啟倉庫後就能存入與領出物品，關閉或離線後";
+	mes "再開會再收一次費用。貴重物品放倉庫最安心。";
+	close;
+	end;
+L_bye:
+	mes "[卡普拉職員]";
+	mes "祝您旅途愉快！";
+	close;
+	end;
+}
+
+// 卡片師：鑲卡/卸卡說明（實際操作走封包 0x00b7/0x00b9，
+// 規則 item_d card_config）；繁中原創內容。
+prontera,58,52,4	script	卡片師	105,{
+	mes "[卡片師]";
+	mes "魔物卡片可以鑲進有洞的裝備，獲得卡片的能力。";
+	mes "鑲嵌會消耗卡片；卸卡收費 10000 zeny，";
+	mes "九成成功，失敗卡片會消失、裝備無損。";
+	close;
+	end;
+}
+
+// 三轉轉職官：二轉 BaseLv 99 + JobLv 50 可申請三轉（條件表在
+// job_d third_job_requirements，本 script 以相同數字執行）：
+//   盧恩騎士（騎士）：完整試煉——獸人獠牙 x10 + 盧恩誓言考驗
+//   大主教（祭司）：完整試煉——四葉幸運草 x10 + 大主教誓言考驗
+//   其餘三轉：條件檢查 + 確認後轉職（試煉待補）
+// 試煉階段存角色永久變數 RuneTrial/ArchTrial。
+prontera,44,58,4	script	三轉轉職官	56,{
+	mes "[三轉轉職官]";
+	if (Class == 24 || Class == 25 || Class == 4046 || Class == 4047 || Class == 4048 || Class == 4211 || Class == 4212 || Class == 4215) {
+		mes "擴充職業沒有三轉，轉職請找擴充職業導師。";
+		close;
+		end;
+	}
+	if (Upper == 2) {
+		mes "養子三轉尚未開放。養子職業素質上限 80，先磨練技藝吧。";
+		close;
+		end;
+	}
+	if (Class == 4001 || (Class >= 4002 && Class <= 4007)) {
+		mes "三轉是二轉與進階二轉的道路。先完成進階二轉，BaseLv 99、JobLv 50 再來找我。";
+		close;
+		end;
+	}
+	if (Class >= 4054) {
+		mes "你已經是三轉以上職業了，願你的道路通往 275 級的巔峰。四轉請找四轉轉職官。";
+		close;
+		end;
+	}
+	if (Class < 7) {
+		mes "三轉是二轉職業的道路。先完成二轉，BaseLv 99、JobLv 50 再來找我。";
+		close;
+		end;
+	}
+	if (BaseLevel < 99) {
+		mes "三轉需 BaseLv 達 99，你現在是 " + BaseLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	if (JobLevel < 50) {
+		mes "三轉需 JobLv 達 50，你現在是 " + JobLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	if (Class == 7) {
+		if (RuneTrial == 0) {
+			set RuneTrial, 1;
+			mes "盧恩騎士試煉開始：收集獸人獠牙 x10（獸人戰士掉落）回來，再接受盧恩誓言考驗。";
+			close;
+			end;
+		}
+		if (countitem(931) < 10) {
+			mes "盧恩騎士試煉進行中：獸人獠牙 " + countitem(931) + "/10，集滿再來。";
+			close;
+			end;
+		}
+		mes "收集完成。最後考驗：盧恩之力應為何而用？";
+		next;
+		menu "守護王國與人民",L_rune_pass,"征服一切敵人",L_rune_fail,"彰顯個人榮耀",L_rune_fail;
+	L_rune_fail:
+		mes "[三轉轉職官]";
+		mes "答錯了。盧恩騎士的力量為守護而存在，想清楚再來。";
+		close;
+		end;
+	L_rune_pass:
+		delitem 931, 10;
+		set RuneTrial, 2;
+		jobchange 4054;
+		mes "[三轉轉職官]";
+		mes "恭喜轉職為盧恩騎士！BaseLv 上限提升至 200，願盧恩與你同在。";
+		close;
+		end;
+	}
+	if (Class == 8) {
+		if (ArchTrial == 0) {
+			set ArchTrial, 1;
+			mes "大主教試煉開始：收集四葉幸運草 x10 作為供品回來，再接受大主教誓言考驗。";
+			close;
+			end;
+		}
+		if (countitem(705) < 10) {
+			mes "大主教試煉進行中：四葉幸運草 " + countitem(705) + "/10，集滿再來。";
+			close;
+			end;
+		}
+		mes "供品備齊。最後考驗：大主教的誓言是什麼？";
+		next;
+		menu "引導信徒、治癒眾生",L_arch_pass,"以神之名統治大地",L_arch_fail,"累積財富供奉神殿",L_arch_fail;
+	L_arch_fail:
+		mes "[三轉轉職官]";
+		mes "答錯了。大主教之道在引導與治癒，靜下心再來。";
+		close;
+		end;
+	L_arch_pass:
+		delitem 705, 10;
+		set ArchTrial, 2;
+		jobchange 4057;
+		mes "[三轉轉職官]";
+		mes "恭喜轉職為大主教！BaseLv 上限提升至 200，願神明保佑你。";
+		close;
+		end;
+	}
+	mes "你的條件已達三轉門檻。確定要轉職嗎？";
+	next;
+	menu "確定轉職",L_third_yes,"再想想",L_third_bye;
+L_third_yes:
+	if (Class == 4008) { jobchange 4054; mes "[三轉轉職官]"; mes "恭喜轉職為盧恩騎士！BaseLv 上限提升至 200，願盧恩與你同在。"; close; end; }
+	if (Class == 4009) { jobchange 4057; mes "[三轉轉職官]"; mes "恭喜轉職為大主教！BaseLv 上限提升至 200，願神明保佑你。"; close; end; }
+	if (Class == 4010) { jobchange 4055; mes "[三轉轉職官]"; mes "恭喜轉職為術士！願元素與你同在。"; close; end; }
+	if (Class == 4012) { jobchange 4056; mes "[三轉轉職官]"; mes "恭喜轉職為遊俠！願你的箭無虛發。"; close; end; }
+	if (Class == 4011) { jobchange 4058; mes "[三轉轉職官]"; mes "恭喜轉職為機械工匠！願你的機械無堅不摧。"; close; end; }
+	if (Class == 4013) { jobchange 4059; mes "[三轉轉職官]"; mes "恭喜轉職為十字切割者！來無影去無蹤。"; close; end; }
+	if (Class == 4015) { jobchange 4066; mes "[三轉轉職官]"; mes "恭喜轉職為皇家禁衛！願你守護王室榮光。"; close; end; }
+	if (Class == 4017) { jobchange 4067; mes "[三轉轉職官]"; mes "恭喜轉職為元素使！願精靈與你同行。"; close; end; }
+	if (Class == 4020) { jobchange 4068; mes "[三轉轉職官]"; mes "恭喜轉職為樂師！願你的樂聲傳遍大地。"; close; end; }
+	if (Class == 4021) { jobchange 4069; mes "[三轉轉職官]"; mes "恭喜轉職為舞孃！願你的舞步傾倒眾生。"; close; end; }
+	if (Class == 4016) { jobchange 4070; mes "[三轉轉職官]"; mes "恭喜轉職為修羅！願你以拳證道。"; close; end; }
+	if (Class == 4019) { jobchange 4071; mes "[三轉轉職官]"; mes "恭喜轉職為基因學者！願你的研究造福世人。"; close; end; }
+	if (Class == 4018) { jobchange 4072; mes "[三轉轉職官]"; mes "恭喜轉職為影武者！影隨心動，無跡可尋。"; close; end; }
+	if (Class == 9) { jobchange 4055; mes "[三轉轉職官]"; mes "恭喜轉職為術士！願元素與你同在。"; close; end; }
+	if (Class == 11) { jobchange 4056; mes "[三轉轉職官]"; mes "恭喜轉職為遊俠！願你的箭無虛發。"; close; end; }
+	if (Class == 10) { jobchange 4058; mes "[三轉轉職官]"; mes "恭喜轉職為機械工匠！願你的機械無堅不摧。"; close; end; }
+	if (Class == 12) { jobchange 4059; mes "[三轉轉職官]"; mes "恭喜轉職為十字切割者！來無影去無蹤。"; close; end; }
+	if (Class == 14) { jobchange 4066; mes "[三轉轉職官]"; mes "恭喜轉職為皇家禁衛！願你守護王室榮光。"; close; end; }
+	if (Class == 16) { jobchange 4067; mes "[三轉轉職官]"; mes "恭喜轉職為元素使！願精靈與你同行。"; close; end; }
+	if (Class == 19) { jobchange 4068; mes "[三轉轉職官]"; mes "恭喜轉職為樂師！願你的樂聲傳遍大地。"; close; end; }
+	if (Class == 20) { jobchange 4069; mes "[三轉轉職官]"; mes "恭喜轉職為舞孃！願你的舞步傾倒眾生。"; close; end; }
+	if (Class == 15) { jobchange 4070; mes "[三轉轉職官]"; mes "恭喜轉職為修羅！願你以拳證道。"; close; end; }
+	if (Class == 18) { jobchange 4071; mes "[三轉轉職官]"; mes "恭喜轉職為基因學者！願你的研究造福世人。"; close; end; }
+	jobchange 4072;
+	mes "[三轉轉職官]";
+	mes "恭喜轉職為影武者！影隨心動，無跡可尋。";
+	close;
+	end;
+L_third_bye:
+	mes "[三轉轉職官]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 依斯魯得（izlude）/ 吉芬（geffen）區域 ----
+// warp 網：prt_fild08 東 <-> izlude 西、izlude 東 <-> prt_fild07；
+// prt_fild00 西 <-> geffen 東、geffen 西 <-> gef_fild00。
+// 形狀比照 rAthena 城鎮連通，座標為本骨架 100x100 格子。
+prt_fild08,88,50,0	warp	fild08_izlude	2,2,izlude,12,50
+izlude,8,50,0	warp	izlude_west	2,2,prt_fild08,86,50
+izlude,92,50,0	warp	izlude_east	2,2,prt_fild07,12,50
+prt_fild07,8,50,0	warp	fild07_west	2,2,izlude,90,50
+prt_fild00,8,50,0	warp	fild00_geffen	2,2,geffen,90,50
+geffen,92,50,0	warp	geffen_east	2,2,prt_fild00,10,50
+geffen,8,50,0	warp	geffen_west	2,2,gef_fild00,88,50
+gef_fild00,92,50,0	warp	gef_fild00_east	2,2,geffen,10,50
+
+// 依斯魯得商店：道具/武器（新手衛星城形狀）。
+izlude,47,47,4	shop	依斯魯得道具商人	83,501:-1,502:-1,512:15,601:-1,602:-1
+izlude,54,47,4	shop	依斯魯得武器商人	85,1101:-1,1201:-1,1401:-1,1701:-1,1750:1
+// 吉芬商店：魔法道具/法杖（魔法城市形狀）。
+geffen,47,47,4	shop	吉芬道具商人	83,501:-1,505:-1,506:-1,525:-1,601:-1
+geffen,54,47,4	shop	吉芬法杖商人	85,1601:-1,1501:-1,2601:-1,2301:-1
+
+izlude,50,55,4	script	依斯魯得嚮導	105,{
+	mes "[依斯魯得嚮導]";
+	mes "歡迎來到依斯魯得，普隆德拉的衛星城市！" + strcharinfo(0) + "，競技場與新手訓練都在這兒。";
+	next;
+	menu "幫我回復",L_heal,"回普隆德拉",L_prontera,"去東原野",L_field,"再見",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[依斯魯得嚮導]";
+	mes "回復好了。HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_prontera:
+	mes "[依斯魯得嚮導]";
+	mes "送你回普隆德拉廣場。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_field:
+	mes "[依斯魯得嚮導]";
+	mes "東原野有波利與綠棉蟲，適合練手。送你過去。";
+	close2;
+	warp "prt_fild07", 12, 50;
+	end;
+L_bye:
+	mes "[依斯魯得嚮導]";
+	mes "下次見，路上小心。";
+	close;
+	end;
+}
+
+geffen,50,55,4	script	吉芬嚮導	105,{
+	mes "[吉芬嚮導]";
+	mes "歡迎來到吉芬，魔法之都。" + strcharinfo(0) + "，法師塔就在城中心，別在城裡亂放火球術喔。";
+	next;
+	menu "幫我回復",L_heal,"回普隆德拉",L_prontera,"去西原野",L_field,"再見",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[吉芬嚮導]";
+	mes "回復好了。HP " + Hp + "/" + MaxHp + "，魔力也滿了。";
+	close;
+	end;
+L_prontera:
+	mes "[吉芬嚮導]";
+	mes "送你回普隆德拉廣場。";
+	close2;
+	warp "prontera", 50, 55;
+	end;
+L_field:
+	mes "[吉芬嚮導]";
+	mes "西原野有樹精與蘑菇，小心毒蘑菇。送你過去。";
+	close2;
+	warp "gef_fild00", 88, 50;
+	end;
+L_bye:
+	mes "[吉芬嚮導]";
+	mes "願魔力與你同在。";
+	close;
+	end;
+}
+
+prt_fild07,14,52,4	script	依斯魯得原野守衛	105,{
+	mes "[依斯魯得原野守衛]";
+	mes "這裡是依斯魯得東原野，波利、綠棉蟲和瘋兔不少，池邊有羅達蛙。";
+	next;
+	menu "休息回復",L_heal,"回依斯魯得",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[依斯魯得原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[依斯魯得原野守衛]";
+	mes "好，送你回依斯魯得。";
+	close2;
+	warp "izlude", 50, 55;
+	end;
+L_bye:
+	mes "[依斯魯得原野守衛]";
+	mes "西邊傳送點回城，別走太遠。";
+	close;
+	end;
+}
+
+gef_fild00,86,52,4	script	吉芬原野守衛	105,{
+	mes "[吉芬原野守衛]";
+	mes "吉芬西原野有樹精、蘑菇和曼陀羅魔花，虎蠅會主動攻擊，法師們小心詠唱被打斷。";
+	next;
+	menu "休息回復",L_heal,"回吉芬",L_warp,"繼續冒險",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[吉芬原野守衛]";
+	mes "好了，HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_warp:
+	mes "[吉芬原野守衛]";
+	mes "好，送你回吉芬。";
+	close2;
+	warp "geffen", 50, 55;
+	end;
+L_bye:
+	mes "[吉芬原野守衛]";
+	mes "東邊傳送點回城，帶瓶綠色藥水再深入。";
+	close;
+	end;
+}
+
+// 城鎮/原野 spawn（繁中名；避開 warp 落點與 NPC）。
+izlude,50,30,3,3	monster	波利	1002,1,5000,0
+prt_fild07,40,40,3,3	monster	波利	1002,2,5000,0
+prt_fild07,60,60,3,3	monster	綠棉蟲	1007,2,5000,0
+prt_fild07,50,30,3,3	monster	瘋兔	1063,2,5000,0
+prt_fild07,70,35,3,3	monster	羅達蛙	1012,1,8000,0
+gef_fild00,40,40,3,3	monster	樹精	1010,2,8000,0
+gef_fild00,60,65,3,3	monster	蘑菇	1014,2,8000,0
+gef_fild00,35,65,3,3	monster	毒蘑菇	1077,1,10000,0
+gef_fild00,65,35,3,3	monster	曼陀羅魔花	1020,1,10000,0
+gef_fild00,50,50,3,3	monster	虎蠅	1004,1,8000,0
+
+// 副本守衛：封印試煉場 instance 範例（建立/進入/重置/銷毀，
+// instance 變數 'visits 記錄進入次數；規則 instance_d）。
+prontera,42,52,4	script	副本守衛	105,{
+	mes "[副本守衛]";
+	mes "封印試煉場是獨立的副本空間，魔物與進度只屬於你的隊伍。時限一小時，閒置五分鐘自動關閉。";
+	next;
+	menu "建立並進入副本",L_create,"進入既有副本",L_enter,"重置副本",L_reset,"銷毀副本",L_destroy,"再見",L_bye;
+L_create:
+	.@id = instance_create("封印試煉場");
+	if (.@id < 0) {
+		mes "[副本守衛]";
+		mes "副本建立失敗，稍後再試。";
+		close;
+		end;
+	}
+	if (instance_enter("封印試煉場") == 0) {
+		mes "[副本守衛]";
+		mes "進入副本失敗，你可能沒有資格。";
+		close;
+		end;
+	}
+	'visits = 'visits + 1;
+	mes "[副本守衛]";
+	mes "已進入封印試煉場（第 " + 'visits + " 次）。小心迷宮裡的盜蟲與殭屍！";
+	close;
+	end;
+L_enter:
+	if (has_instance("封印試煉場") == 0) {
+		mes "[副本守衛]";
+		mes "你還沒有進行中的副本，先建立一個吧。";
+		close;
+		end;
+	}
+	if (instance_enter("封印試煉場") == 0) {
+		mes "[副本守衛]";
+		mes "進入副本失敗，你可能沒有資格。";
+		close;
+		end;
+	}
+	'visits = 'visits + 1;
+	mes "[副本守衛]";
+	mes "歡迎回到封印試煉場（第 " + 'visits + " 次進入）。";
+	close;
+	end;
+L_reset:
+	if (instance_reset() == 0) {
+		mes "[副本守衛]";
+		mes "沒有可重置的副本。";
+		close;
+		end;
+	}
+	mes "[副本守衛]";
+	mes "副本已重置：魔物重生、進度清除、時限重計。";
+	close;
+	end;
+L_destroy:
+	if (instance_destroy() == 0) {
+		mes "[副本守衛]";
+		mes "沒有可銷毀的副本。";
+		close;
+		end;
+	}
+	mes "[副本守衛]";
+	mes "副本已銷毀，成員已送回普隆德拉。";
+	close;
+	end;
+L_bye:
+	mes "[副本守衛]";
+	mes "準備好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 四轉轉職官（形狀骨架）----
+// 三轉 BaseLv 200 + JobLv 70 可申請四轉（條件表在 job_d
+// fourth_job_requirements，本 script 以相同數字執行）；
+// 全部先條件檢查 + 確認轉職，四轉試煉任務內容未做（誠實
+// 缺口）。轉職後 BaseLv 上限 275、特性素質解鎖形狀。
+prontera,42,58,4	script	四轉轉職官	56,{
+	mes "[四轉轉職官]";
+	if (Class == 24 || Class == 25 || Class == 4046 || Class == 4047 || Class == 4048 || Class == 4211 || Class == 4212 || Class == 4215) {
+		mes "擴充四轉尚未開放，轉職請找擴充職業導師。";
+		close;
+		end;
+	}
+	if (Class >= 4252) {
+		mes "你已經是四轉職業了，願你的道路通往 275 級的巔峰。";
+		close;
+		end;
+	}
+	if (Class < 4054) {
+		mes "四轉是三轉職業的道路。先完成三轉，BaseLv 200、JobLv 70 再來找我。";
+		close;
+		end;
+	}
+	if (BaseLevel < 200) {
+		mes "四轉需 BaseLv 達 200，你現在是 " + BaseLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	if (JobLevel < 70) {
+		mes "四轉需 JobLv 達 70，你現在是 " + JobLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	mes "你的條件已達四轉門檻。確定要轉職嗎？轉職後 BaseLv 上限提升至 275。";
+	next;
+	menu "確定轉職",L_fourth_yes,"再想想",L_fourth_bye;
+L_fourth_yes:
+	if (Class == 4054) { jobchange 4252; mes "[四轉轉職官]"; mes "恭喜轉職為龍騎士！願巨龍與你同行。"; close; end; }
+	if (Class == 4058) { jobchange 4253; mes "[四轉轉職官]"; mes "恭喜轉職為機甲神匠！願你的造物超越極限。"; close; end; }
+	if (Class == 4059) { jobchange 4254; mes "[四轉轉職官]"; mes "恭喜轉職為影子十字軍！影中之刃，無人能擋。"; close; end; }
+	if (Class == 4055) { jobchange 4255; mes "[四轉轉職官]"; mes "恭喜轉職為大魔導師！願真理向你敞開。"; close; end; }
+	if (Class == 4057) { jobchange 4256; mes "[四轉轉職官]"; mes "恭喜轉職為樞機主教！願聖光引導眾生。"; close; end; }
+	if (Class == 4056) { jobchange 4257; mes "[四轉轉職官]"; mes "恭喜轉職為風鷹射手！願狂風為你開路。"; close; end; }
+	if (Class == 4066) { jobchange 4258; mes "[四轉轉職官]"; mes "恭喜轉職為帝國禁衛！願你守護帝國榮光。"; close; end; }
+	if (Class == 4071) { jobchange 4259; mes "[四轉轉職官]"; mes "恭喜轉職為生化學者！願生命之秘為你所用。"; close; end; }
+	if (Class == 4072) { jobchange 4260; mes "[四轉轉職官]"; mes "恭喜轉職為深淵追獵者！深淵也畏懼你的目光。"; close; end; }
+	if (Class == 4067) { jobchange 4261; mes "[四轉轉職官]"; mes "恭喜轉職為元素大師！願元素聽你號令。"; close; end; }
+	if (Class == 4070) { jobchange 4262; mes "[四轉轉職官]"; mes "恭喜轉職為審判者！願你的拳即是正義。"; close; end; }
+	if (Class == 4068) { jobchange 4263; mes "[四轉轉職官]"; mes "恭喜轉職為吟遊詩人！願你的歌聲傳遍大陸。"; close; end; }
+	jobchange 4264;
+	mes "[四轉轉職官]";
+	mes "恭喜轉職為女吟遊詩人！願你的舞步傾倒眾生。";
+	close;
+	end;
+L_fourth_bye:
+	mes "[四轉轉職官]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 轉生使者（Upper）----
+// 一般二轉 BaseLv 99 + JobLv 50 可轉生為進階初心者（條件表在
+// job_d rebirth_requirements，本 script 以相同數字執行，
+// rebirth 指令把關重置）：等級/素質/技能重置，素質點獎勵 52，
+// 轉生標記持久化（std/char rebirth_count）。之後找轉職官轉
+// 進階一轉（JobLv 10）-> 進階二轉（JobLv 40，上限 70）。
+prontera,40,58,4	script	轉生使者	105,{
+	mes "[轉生使者]";
+	if (Upper == 1) {
+		mes "你已經轉生過了，進階之路在你腳下。轉職請找轉職官。";
+		close;
+		end;
+	}
+	if (Upper == 2) {
+		mes "養子職業無法轉生。素質上限 80 的小小身軀，也能走出自己的路。";
+		close;
+		end;
+	}
+	if (!((Class >= 7 && Class <= 12) || (Class >= 14 && Class <= 20))) {
+		mes "轉生是二轉職業的試煉。先完成二轉，BaseLv 99、JobLv 50 再來找我。";
+		close;
+		end;
+	}
+	if (BaseLevel < 99) {
+		mes "轉生需 BaseLv 達 99，你現在是 " + BaseLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	if (JobLevel < 50) {
+		mes "轉生需 JobLv 達 50，你現在是 " + JobLevel + "。練好了再來。";
+		close;
+		end;
+	}
+	mes "你已達轉生門檻。轉生後將成為進階初心者，等級與素質重置，並獲得額外 52 點素質點。確定要轉生嗎？";
+	next;
+	menu "確定轉生",L_rebirth_yes,"再想想",L_rebirth_bye;
+L_rebirth_yes:
+	.@r = rebirth();
+	mes "[轉生使者]";
+	if (.@r) {
+		mes "恭喜轉生為進階初心者！額外 52 點素質點已入帳。JobLv 10 後找轉職官轉進階一轉吧。";
+	} else {
+		mes "轉生失敗，條件似乎不符。確認 BaseLv 99、JobLv 50 後再來。";
+	}
+	close;
+	end;
+L_rebirth_bye:
+	mes "[轉生使者]";
+	mes "慢慢想，轉生只能一次，想好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 擴充職業導師 ----
+// 初心者 JobLv 10 可轉跆拳道/忍者/槍手；跆拳道 JobLv 50 轉
+// 拳聖/靈媒；忍者 BaseLv 99/JobLv 50 轉影狼/朧；槍手同門檻
+// 轉叛亂者（條件表在 job_d expanded_job_requirements，本
+// script 以相同數字執行）。影狼/朧/叛亂者上限 175/60/125。
+prontera,54,58,4	script	擴充職業導師	105,{
+	mes "[擴充職業導師]";
+	if (Class == 4047 || Class == 4048 || Class == 4211 || Class == 4212 || Class == 4215) {
+		mes "你已經是擴充二轉職業了，專心磨練技藝吧，" + strcharinfo(0) + "。";
+		close;
+		end;
+	}
+	if (Class == 4046) {
+		if (JobLevel < 50) {
+			mes "拳聖/靈媒需跆拳道 JobLevel 達 50，你現在是 " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "跆拳道修練有成。想成為拳聖，還是靈媒？";
+		next;
+		menu "拳聖",L_star,"靈媒",L_soul,"再想想",L_exp_bye;
+	L_star:
+		jobchange 4047; mes "[擴充職業導師]"; mes "恭喜轉職為拳聖！願太陽、月亮與星星與你同在。"; close; end;
+	L_soul:
+		jobchange 4048; mes "[擴充職業導師]"; mes "恭喜轉職為靈媒！願靈魂連結守護同伴。"; close; end;
+	}
+	if (Class == 25) {
+		if (BaseLevel < 99 || JobLevel < 50) {
+			mes "影狼/朧需 BaseLv 99、JobLv 50，你現在是 BaseLv " + BaseLevel + "、JobLv " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "忍者修練有成。想成為影狼，還是朧？轉職後上限 175/60。";
+		next;
+		menu "影狼",L_kagerou,"朧",L_oboro,"再想想",L_exp_bye;
+	L_kagerou:
+		jobchange 4211; mes "[擴充職業導師]"; mes "恭喜轉職為影狼！影隨心動，無跡可尋。"; close; end;
+	L_oboro:
+		jobchange 4212; mes "[擴充職業導師]"; mes "恭喜轉職為朧！朧月之下，忍術無雙。"; close; end;
+	}
+	if (Class == 24) {
+		if (BaseLevel < 99 || JobLevel < 50) {
+			mes "叛亂者需 BaseLv 99、JobLv 50，你現在是 BaseLv " + BaseLevel + "、JobLv " + JobLevel + "。";
+			close;
+			end;
+		}
+		mes "槍手修練有成。確定要轉職為叛亂者嗎？轉職後上限 175/60。";
+		next;
+		menu "確定轉職",L_rebellion,"再想想",L_exp_bye;
+	L_rebellion:
+		jobchange 4215; mes "[擴充職業導師]"; mes "恭喜轉職為叛亂者！槍火之下，自有公道。"; close; end;
+	}
+	if (Class != 0) {
+		mes "擴充職業只收初心者。跆拳道、忍者、槍手三條路，初心者 JobLv 10 後來找我。";
+		close;
+		end;
+	}
+	if (JobLevel < 10) {
+		mes "擴充職業需初心者 JobLevel 達 10，你現在是 " + JobLevel + "。";
+		close;
+		end;
+	}
+	mes "歡迎，初心者 " + strcharinfo(0) + "。想走跆拳道、忍者，還是槍手的路？";
+	next;
+	menu "跆拳道",L_taekwon,"忍者",L_ninja,"槍手",L_gunslinger,"再想想",L_exp_bye;
+L_taekwon:
+	jobchange 4046; mes "[擴充職業導師]"; mes "恭喜轉職為跆拳道！JobLv 50 後可轉拳聖或靈媒。"; close; end;
+L_ninja:
+	jobchange 25; mes "[擴充職業導師]"; mes "恭喜轉職為忍者！BaseLv 99/JobLv 50 後可轉影狼或朧。"; close; end;
+L_gunslinger:
+	jobchange 24; mes "[擴充職業導師]"; mes "恭喜轉職為槍手！BaseLv 99/JobLv 50 後可轉叛亂者。"; close; end;
+L_exp_bye:
+	mes "[擴充職業導師]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 公會城戰（WoE 骨架）----
+// 城堡 warp：普隆德拉東北 <-> 普隆德拉城堡入口、吉芬東北
+// <-> 吉芬城堡入口。佔領/寶箱/守城傳送規則在 woe_d，
+// @woe status 看歸屬、@woe warp 回自家城堡、@woe treasure
+// 會長領寶箱（GM @woe start/stop 手動開關攻城）。
+prontera,88,88,0	warp	prt_castle	2,2,prtg_cas01,50,92
+prtg_cas01,50,94,0	warp	cas01_prt	2,2,prontera,86,86
+geffen,88,88,0	warp	gef_castle	2,2,gefg_cas01,50,92
+gefg_cas01,50,94,0	warp	cas01_gef	2,2,geffen,86,86
+
+prontera,60,58,4	script	城堡管理員	105,{
+	mes "[城堡管理員]";
+	mes "公會城戰每週六 20:00 開打，持續兩小時。攻城期間擊破守護石、再擊破華麗金屬，城堡就歸你的公會！";
+	mes "佔領公會會長可用 @woe treasure 領寶箱，成員可用 @woe warp 回城堡。";
+	next;
+	menu "傳送到普隆德拉城堡",L_prt_cas,"傳送到吉芬城堡",L_gef_cas,"城戰狀態",L_cas_status,"城堡經營（歸屬會長）",L_cas_manage,"再見",L_cas_bye;
+L_cas_status:
+	mes "[城堡管理員]";
+	mes getcastlename("prtg_cas01") + "：經濟 " + getcastledata("prtg_cas01", CD_ECONOMY) + "、防禦 " + getcastledata("prtg_cas01", CD_DEFENSE) + "、稅率 " + getcastledata("prtg_cas01", CD_TAX_RATE) + "%、寶箱 " + getcastledata("prtg_cas01", CD_TREASURE_COUNT) + "。";
+	mes getcastlename("gefg_cas01") + "：經濟 " + getcastledata("gefg_cas01", CD_ECONOMY) + "、防禦 " + getcastledata("gefg_cas01", CD_DEFENSE) + "、稅率 " + getcastledata("gefg_cas01", CD_TAX_RATE) + "%、寶箱 " + getcastledata("gefg_cas01", CD_TREASURE_COUNT) + "。";
+	mes agitcheck() ? "目前攻城進行中！" : "目前非攻城時段。";
+	close;
+	end;
+L_cas_manage:
+	mes "[城堡管理員]";
+	mes "歸屬公會會長可投資城堡、召喚守護者、設定稅率與修復城門。";
+	next;
+	menu "商業投資",L_cas_econ,"防禦投資",L_cas_def,"召喚守護者一",L_cas_guard,"強化守護者",L_cas_upgrade,"修復城門",L_cas_repair,"領取金庫",L_cas_collect,"再見",L_cas_bye;
+L_cas_econ:
+	atcommand "@woe invest econ";
+	close;
+	end;
+L_cas_def:
+	atcommand "@woe invest defense";
+	close;
+	end;
+L_cas_guard:
+	.@gid = guardian("prtg_cas01", 45, 70, "守護者·劍士", 0, "", 1);
+	mes "[城堡管理員]";
+	mes .@gid ? "守護者已召喚。" : "召喚失敗（需歸屬會長、守護者研究技能與費用；吉芬城堡請用 @woe guardian）。";
+	close;
+	end;
+L_cas_upgrade:
+	atcommand "@woe upgrade";
+	close;
+	end;
+L_cas_repair:
+	atcommand "@woe repair gate";
+	close;
+	end;
+L_cas_collect:
+	atcommand "@woe collect";
+	close;
+	end;
+L_prt_cas:
+	warp "prtg_cas01", 50, 92;
+	close;
+	end;
+L_gef_cas:
+	warp "gefg_cas01", 50, 92;
+	close;
+	end;
+L_cas_bye:
+	mes "[城堡管理員]";
+	mes "祝攻城順利！";
+	close;
+	end;
+}
+
+// 城戰裁判：script 指令 agitstart/agitend/agitcheck 範例
+// （GM 活動 NPC 形狀；範例未做權限檢查，正式服請以
+// getcharid/群組等級把關後再開放）。
+prontera,62,58,4	script	城戰裁判	105,{
+	mes "[城戰裁判]";
+	mes "公會城戰開關由我主持。攻城期間擊破守護石與華麗金屬，城堡歸佔領公會！";
+	next;
+	menu "開啟城戰",L_agit_start,"結束城戰",L_agit_end,"城戰狀態",L_agit_check,"再見",L_agit_bye;
+L_agit_start:
+	.@r = agitstart();
+	mes "[城戰裁判]";
+	mes .@r ? "城戰已開啟，攻城開始！" : "城戰已在進行中。";
+	close;
+	end;
+L_agit_end:
+	.@r = agitend();
+	mes "[城戰裁判]";
+	mes .@r ? "城戰已結束。" : "目前非攻城時段。";
+	close;
+	end;
+L_agit_check:
+	mes "[城戰裁判]";
+	mes agitcheck() ? "目前攻城進行中！" : "目前非攻城時段。";
+	close;
+	end;
+L_agit_bye:
+	mes "[城戰裁判]";
+	mes "祝攻城順利！";
+	close;
+	end;
+}
+
+// ---- 超級初心者 / 召喚師導師（本批 B 段）----
+// 超級初心者（job 23）/召喚師（job 4218）職業表由 A 段
+// job_d 提供（id 對齊 rAthena）；本 script 以初心者
+// JobLv 10 為骨架門檻執行，正式條件以 job_d 表為準。
+prontera,36,54,4	script	超級初心者導師	105,{
+	mes "[超級初心者導師]";
+	if (Class == 23) {
+		mes "你已經是超級初心者了，" + strcharinfo(0) + "。初心者的路，也能走得很遠。";
+		close;
+		end;
+	}
+	if (Class != 0) {
+		mes "超級初心者只收初心者。初心者 BaseLv 45、JobLv 10 後，帶著不轉職的決心來找我。";
+		close;
+		end;
+	}
+	if (BaseLevel < 45 || JobLevel < 10) {
+		mes "超級初心者需初心者 BaseLv 45、JobLv 10，你現在是 BaseLv " + BaseLevel + "、JobLv " + JobLevel + "。";
+		close;
+		end;
+	}
+	mes "歡迎，初心者 " + strcharinfo(0) + "。不走一轉的路，成為超級初心者嗎？";
+	next;
+	menu "成為超級初心者",L_super_novice,"再想想",L_super_bye;
+L_super_novice:
+	jobchange 23; mes "[超級初心者導師]"; mes "恭喜轉職為超級初心者！願初心與你同在。"; close; end;
+L_super_bye:
+	mes "[超級初心者導師]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+prontera,38,54,4	script	召喚師導師	105,{
+	mes "[召喚師導師]";
+	if (Class == 4218) {
+		mes "你已經是召喚師了，" + strcharinfo(0) + "。與大地精靈好好相處吧。";
+		close;
+		end;
+	}
+	if (Class != 0) {
+		mes "召喚師只收初心者。初心者 JobLv 10 後，聽見大地呼喚時來找我。";
+		close;
+		end;
+	}
+	if (JobLevel < 10) {
+		mes "召喚師需初心者 JobLevel 達 10，你現在是 " + JobLevel + "。";
+		close;
+		end;
+	}
+	mes "歡迎，初心者 " + strcharinfo(0) + "。想與大地精靈訂下契約，成為召喚師嗎？";
+	next;
+	menu "成為召喚師",L_summoner,"再想想",L_summoner_bye;
+L_summoner:
+	jobchange 4218; mes "[召喚師導師]"; mes "恭喜轉職為召喚師！願大地精靈守護你。"; close; end;
+L_summoner_bye:
+	mes "[召喚師導師]";
+	mes "慢慢想，想好了再來找我。";
+	close;
+	end;
+}
+
+// ---- 結婚司儀 / 領養登記員（social_d 家庭權威）----
+// marriage/divorce/adopt/getpartnerid 等 script 指令由
+// C 段補齊並呼叫 social_d；本 script 只做對話與選單。
+prontera,64,54,4	script	結婚司儀	105,{
+	mes "[結婚司儀]";
+	if (getpartnerid() > 0) {
+		mes "你已經結婚了，" + strcharinfo(0) + "。願你們幸福長久。";
+		next;
+		menu "離婚",L_divorce,"再見",L_wedding_bye;
+	L_divorce:
+		mes "[結婚司儀]";
+		mes "離婚是大事，確定要解除婚姻關係嗎？子女關係將保留。";
+		next;
+		menu "確定離婚",L_divorce_yes,"再想想",L_wedding_bye;
+	L_divorce_yes:
+		.@r = divorce();
+		mes "[結婚司儀]";
+		mes .@r ? "婚姻關係已解除。保重。" : "離婚辦理失敗，請稍後再試。";
+		close;
+		end;
+	}
+	mes "歡迎來到普隆德拉教堂前。舉行婚禮需雙方在線，由一方提出、司儀見證下成立；封包求婚則需對方親自接受。";
+	next;
+	menu "舉行婚禮",L_propose,"再見",L_wedding_bye;
+L_propose:
+	mes "[結婚司儀]";
+	mes "請輸入結婚對象的角色名稱：";
+	next;
+	input .@target$;
+	.@r = marriage(.@target$);
+	mes "[結婚司儀]";
+	mes .@r ? "恭喜結婚！結婚技能已授予，願你們幸福長久。" : "婚禮失敗：對方不在線、已婚，或條件不符。";
+	close;
+	end;
+L_wedding_bye:
+	mes "[結婚司儀]";
+	mes "願愛與你同在。";
+	close;
+	end;
+}
+
+prontera,66,54,4	script	領養登記員	105,{
+	mes "[領養登記員]";
+	if (getpartnerid() == 0) {
+		mes "領養需先結婚，" + strcharinfo(0) + "。請先找結婚司儀辦理結婚。";
+		close;
+		end;
+	}
+	mes "歡迎辦理領養。被領養者必須在線、未婚、無父母，領養後將轉為養子職業（素質上限 80）。";
+	next;
+	menu "辦理領養",L_adopt,"再見",L_adopt_bye;
+L_adopt:
+	mes "[領養登記員]";
+	mes "請輸入被領養者的角色名稱：";
+	next;
+	input .@target$;
+	.@r = adopt(.@target$);
+	mes "[領養登記員]";
+	mes .@r ? "領養完成！恭喜你們成為一家人。" : "領養失敗：對方不在線、已婚、已有父母，或職業不可領養。";
+	close;
+	end;
+L_adopt_bye:
+	mes "[領養登記員]";
+	mes "家庭是冒險者最溫暖的歸宿。";
+	close;
+	end;
+}
+
+// ---- 寵物管理員（pet_d）----
+// pet 類 script 指令由 C 段補齊並呼叫 pet_d；捕捉需馴服
+// 道具、孵化需寵物蛋、餵食需寵物食物（item sample）。
+prontera,68,54,4	script	寵物管理員	105,{
+	mes "[寵物管理員]";
+	mes "歡迎來到寵物管理處，" + strcharinfo(0) + "。捕捉、孵化、餵食、收回，都可以在這裡辦理。";
+	next;
+	menu "捕捉寵物",L_pet_capture,"孵化寵物蛋",L_pet_hatch,"餵食寵物",L_pet_feed,"收回寵物",L_pet_return,"坐騎切換",L_mount,"再見",L_pet_bye;
+L_pet_capture:
+	mes "[寵物管理員]";
+	mes "想馴服哪種魔物？請輸入魔物名稱（例如 PORING 或波利），並確認背包有對應馴服道具：";
+	next;
+	input .@target$;
+	.@r = petcapture(.@target$);
+	mes "[寵物管理員]";
+	mes .@r ? "捕捉成功！寵物蛋已放入背包，孵化後即可陪伴你。" : "捕捉失敗：魔物不可馴服、缺少馴服道具，或運氣不佳。";
+	close;
+	end;
+L_pet_hatch:
+	.@r = pethatch("");
+	mes "[寵物管理員]";
+	mes .@r ? "孵化成功！好好照顧你的寵物，記得餵食提升親密度。" : "孵化失敗：背包沒有寵物蛋，或已有啟用中的寵物。";
+	close;
+	end;
+L_pet_feed:
+	.@r = petfeed();
+	mes "[寵物管理員]";
+	mes .@r ? "餵食完成，寵物看起來很開心。" : "餵食失敗：沒有啟用中的寵物，或缺少寵物食物。";
+	close;
+	end;
+L_pet_return:
+	.@r = petreturn();
+	mes "[寵物管理員]";
+	mes .@r ? "寵物已收回蛋中，親密度會保留。" : "收回失敗：沒有啟用中的寵物。";
+	close;
+	end;
+L_mount:
+	.@r = mounttoggle("");
+	mes "[寵物管理員]";
+	mes .@r ? "坐騎狀態已切換，移動速度加成已同步。" : "坐騎切換失敗。";
+	close;
+	end;
+L_pet_bye:
+	mes "[寵物管理員]";
+	mes "願你和寵物冒險愉快！";
+	close;
+	end;
+}
+
+// ---- 拉薩尼亞（lasagna，喵族村）----
+// warp：izlude 北 <-> lasagna 南（飛空艇形狀簡化為 warp）。
+izlude,50,92,0	warp	izlude_lasagna	2,2,lasagna,50,12
+lasagna,50,8,0	warp	lasagna_izlude	2,2,izlude,50,90
+lasagna,47,47,4	shop	拉薩尼亞道具商人	83,501:-1,502:-1,512:15,601:-1,602:-1
+lasagna,50,55,4	script	拉薩尼亞嚮導	105,{
+	mes "[拉薩尼亞嚮導]";
+	mes "歡迎來到拉薩尼亞，喵族的故鄉！" + strcharinfo(0) + "，海、陸、空三系修行都從這裡開始。";
+	next;
+	menu "幫我回復",L_heal,"去依斯魯得",L_izlude,"再見",L_bye;
+L_heal:
+	percentheal 100, 100;
+	mes "[拉薩尼亞嚮導]";
+	mes "回復好了。HP " + Hp + "/" + MaxHp + "。";
+	close;
+	end;
+L_izlude:
+	mes "[拉薩尼亞嚮導]";
+	mes "飛空艇送你去依斯魯得。";
+	close2;
+	warp "izlude", 50, 88;
+	end;
+L_bye:
+	mes "[拉薩尼亞嚮導]";
+	mes "願海風與你同行！";
+	close;
+	end;
+}
+lasagna,30,70,3,3	monster	波利	1002,2,5000,0

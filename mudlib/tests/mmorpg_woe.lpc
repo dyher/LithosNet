@@ -1,0 +1,439 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 公會城戰骨架（woe_d + social_d 公會技能）：排程/手動開關、
+// 守護石保護、破石佔領、寶箱、PvP 開關、守城復活/傳送、
+// 公會技能點。用專屬 char_id/公會名，結尾解散並重置城堡，
+// 不污染存檔狀態。
+object make_player(int char_id, int account_id, string name) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": account_id,
+                          "name": name, "hp": 100, "max_hp": 100,
+                          "exp": 0, "job": 7, "level": 99,
+                          "zeny": 10000, "inventory": ([]),
+                          "skills": ([]) ]));
+    return player;
+}
+
+void do_tests() {
+    object woe_d = load_object("/adm/daemons/woe_d");
+    object social_d = load_object("/adm/daemons/social_d");
+    object bc = load_object("/adm/battle_config");
+    load_object("/adm/daemons/item_d")
+        ->load_yaml("/data/item_db_sample.yml");
+
+    // ---- 城堡定義 ----
+    ASSERT_EQ(2, sizeof(woe_d->query_castle_ids()));
+    ASSERT(woe_d->is_castle_map("prtg_cas01"));
+    ASSERT(woe_d->is_castle_map("gefg_cas01"));
+    ASSERT_EQ(0, woe_d->is_castle_map("prontera"));
+    mapping castle = woe_d->query_castle("prtg_cas01");
+    ASSERT_EQ(1, castle["id"]);
+    ASSERT_EQ("普隆德拉城堡",
+              woe_d->query_definition(1)["name_zh"]);
+    // 現代城堡 UI client_id 對照（rAthena castle_db 形狀）
+    ASSERT_EQ(1, woe_d->castle_by_client_id(1)["id"]);
+    ASSERT_EQ(2, woe_d->castle_by_client_id(11)["id"]);
+    ASSERT_EQ(0, woe_d->castle_by_client_id(99));
+    ASSERT_EQ(0, sizeof(woe_d->client_castle_ids_for_guild(0)));
+    ASSERT(woe_d->castle_warp_cost() > 0);
+    ASSERT(woe_d->status_text());
+
+    // ---- 排程判定（battle_config override 形狀）----
+    mapping lt = localtime(time());
+    bc->set_override("woe_day", 7);          // 每日
+    bc->set_override("woe_start_hour", lt["hour"]);
+    bc->set_override("woe_duration_min", 120);
+    ASSERT_EQ(1, woe_d->schedule_active(time()));
+    bc->set_override("woe_start_hour", (lt["hour"] + 2) % 24);
+    bc->set_override("woe_duration_min", 60);
+    ASSERT_EQ(0, woe_d->schedule_active(time()));
+    bc->set_override("woe_enabled", 0);
+    bc->set_override("woe_start_hour", lt["hour"]);
+    ASSERT_EQ(0, woe_d->schedule_active(time()));
+    bc->clear_overrides();
+
+    // ---- 建會（攻/守兩方）----
+    object pa = make_player(940011, 940100, "WoeA");
+    object pb = make_player(940012, 940101, "WoeB");
+    pa->add_item("Emperium", 1);
+    pb->add_item("Emperium", 1);
+    mapping ra = social_d->create_guild(pa, "城戰攻方會");
+    mapping rb = social_d->create_guild(pb, "城戰守方會");
+    ASSERT_EQ(1, ra["ok"]);
+    ASSERT_EQ(1, rb["ok"]);
+    int guild_a = ra["guild"]["id"];
+    int guild_b = rb["guild"]["id"];
+
+    woe_d->admin_reset_castle(1);
+
+    // ---- 非攻城時段不可攻擊 ----
+    woe_d->set_manual(0);
+    ASSERT_EQ(0, woe_d->woe_active());
+    ASSERT_EQ(1, woe_d->check_attack_structure(940011, 1, "gate"));
+    ASSERT_EQ(0, woe_d->pvp_allowed("prtg_cas01", 940011, 940012));
+
+    // ---- 攻城開始：守護石保護華麗金屬 ----
+    string announce = woe_d->set_manual(1);
+    ASSERT_EQ(1, woe_d->woe_active());
+    ASSERT(sizeof(announce) > 0);
+    ASSERT_EQ(4, woe_d->check_attack_structure(940011, 1,
+                                               "emperium"));
+    ASSERT_EQ(0, woe_d->check_attack_structure(940011, 1,
+                                               "guardian1"));
+    ASSERT_EQ(2, woe_d->check_attack_structure(940099, 1,
+                                               "guardian1"));
+    ASSERT_EQ(6, woe_d->check_attack_structure(940011, 99,
+                                               "gate"));
+    // PvP：城堡地圖 + 不同公會才開
+    ASSERT_EQ(1, woe_d->pvp_allowed("prtg_cas01", 940011, 940012));
+    ASSERT_EQ(0, woe_d->pvp_allowed("prontera", 940011, 940012));
+    ASSERT_EQ(0, woe_d->pvp_allowed("prtg_cas01", 940011, 940011));
+
+    // ---- 破守護石 -> 破華麗金屬佔領 ----
+    mapping r = woe_d->damage_structure(940011, 1, "guardian1",
+                                        999999);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, r["dead"]);
+    ASSERT_EQ(0, r["occupied"]);
+    ASSERT_EQ(5, woe_d->check_attack_structure(940011, 1,
+                                               "guardian1"));
+    // 還有一顆守護石，華麗金屬仍受保護
+    ASSERT_EQ(4, woe_d->check_attack_structure(940011, 1,
+                                               "emperium"));
+    r = woe_d->damage_structure(940011, 1, "guardian2", 999999);
+    ASSERT_EQ(1, r["dead"]);
+    r = woe_d->damage_structure(940011, 1, "emperium", 999999);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, r["occupied"]);
+    castle = woe_d->query_castle(1);
+    ASSERT_EQ(guild_a, castle["owner_guild"]);
+    ASSERT(castle["chests"] >= 1);
+    int chests = castle["chests"];
+    // 佔領後結構全回復；守城方不可打自家結構，攻方（B）可
+    ASSERT(castle["structures"]["emperium"]["hp"] > 0);
+    ASSERT_EQ(3, woe_d->check_attack_structure(940011, 1, "gate"));
+    ASSERT_EQ(0, woe_d->check_attack_structure(940012, 1, "gate"));
+
+    // ---- 寶箱：僅歸屬公會會長 ----
+    ASSERT_EQ(1, woe_d->claim_treasure(940012, 1)["code"]);
+    r = woe_d->claim_treasure(940011, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(r["aegis"]);
+    ASSERT_EQ(chests - 1, r["chests"]);
+
+    // ---- 守城復活 / 傳送 ----
+    mixed *point = woe_d->respawn_point(940011, "prtg_cas01");
+    ASSERT(point);
+    ASSERT_EQ("prtg_cas01", point[0]);
+    ASSERT_EQ(0, woe_d->respawn_point(940012, "prtg_cas01"));
+    ASSERT_EQ(0, woe_d->respawn_point(940011, "prontera"));
+    point = woe_d->castle_warp_point(940011);
+    ASSERT(point);
+    ASSERT_EQ("prtg_cas01", point[0]);
+    ASSERT_EQ(0, woe_d->castle_warp_point(940012));
+
+    // ---- 公會技能/經驗 ----
+    // 佔領經驗 3000 使攻方公會升至 Lv3、技能點 2
+    ASSERT_EQ(3, social_d->query_guild(guild_a)["level"]);
+    ASSERT_EQ(2, social_d->guild_skill_points(guild_a));
+    ASSERT_EQ(11, social_d->learn_guild_skill(940011,
+                                              10001)["code"]);
+    r = social_d->learn_guild_skill(940011, 10000);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, social_d->guild_skill_level(guild_a, 10000));
+    ASSERT_EQ(1, social_d->guild_skill_points(guild_a));
+    // 守方會長無技能點（lv1）被擋
+    ASSERT_EQ(12, social_d->learn_guild_skill(940012,
+                                              10000)["code"]);
+    ASSERT_EQ(9, social_d->learn_guild_skill(940011, 99999)["code"]);
+    r = social_d->learn_guild_skill(940011, 10001);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, social_d->guild_skill_points(guild_a));
+    ASSERT_EQ(12, social_d->learn_guild_skill(940011,
+                                              10002)["code"]);
+    r = social_d->add_guild_exp(guild_a, 3000);   // -> lv4, +1 點
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(4, r["level"]);
+    ASSERT_EQ(1, r["points"]);
+
+
+    // ---- 同盟 / 敵對（城戰深化）----
+    object pc = make_player(940013, 940102, "WoeC");
+    pc->add_item("Emperium", 1);
+    mapping rc = social_d->create_guild(pc, "城戰同盟會");
+    ASSERT_EQ(1, rc["ok"]);
+    int guild_c = rc["guild"]["id"];
+    ASSERT_EQ(0, social_d->relation_of(guild_a, guild_c));
+    ASSERT_EQ(11, social_d->accept_alliance(940013)["code"]);
+    ASSERT_EQ(13, social_d->invite_alliance(940011,
+                                            guild_a)["code"]);
+    ASSERT_EQ(9, social_d->invite_alliance(940011, 999999)["code"]);
+    r = social_d->invite_alliance(940011, guild_c);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(guild_a, social_d->pending_alliance_invite(
+        guild_c)["from_guild"]);
+    r = social_d->accept_alliance(940013);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, social_d->are_allied(guild_a, guild_c));
+    ASSERT_EQ(1, social_d->are_allied(guild_c, guild_a));
+    ASSERT_EQ(10, social_d->declare_enemy(940011,
+                                          guild_c)["code"]);
+    // 同盟友軍：不可 PvP、不可攻盟友城堡；但攻城中才
+    // 結盟者不在協防快照內，尚不可守城復活/傳送
+    ASSERT_EQ(0, woe_d->pvp_allowed("prtg_cas01", 940011, 940013));
+    ASSERT_EQ(7, woe_d->check_attack_structure(940013, 1, "gate"));
+    ASSERT_EQ("ally", woe_d->char_stance(940013, 1));
+    ASSERT_EQ("owner", woe_d->char_stance(940011, 1));
+    ASSERT_EQ(0, woe_d->is_castle_defender(940013, 1));
+    ASSERT_EQ(0, woe_d->respawn_point(940013, "prtg_cas01"));
+    ASSERT_EQ(0, woe_d->castle_warp_point(940013));
+    ASSERT(social_d->allied_since(guild_a, guild_c) > 0);
+    // 下一場攻城開始時快照納入同盟，協防資格生效
+    woe_d->set_manual(0);
+    woe_d->set_manual(1);
+    ASSERT_EQ(1, woe_d->is_castle_defender(940013, 1));
+    ASSERT(woe_d->respawn_point(940013, "prtg_cas01"));
+    ASSERT(woe_d->castle_warp_point(940013));
+    ASSERT_EQ(2, sizeof(woe_d->castle_defenders(1)));
+    ASSERT_EQ(2, sizeof(woe_d->query_defender_snapshot(1)));
+    // 敵對宣告/解除（B 對 C）
+    r = social_d->declare_enemy(940012, guild_c);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, social_d->relation_of(guild_b, guild_c));
+    ASSERT_EQ(2, social_d->relation_of(guild_c, guild_b));
+    ASSERT_EQ(1, woe_d->pvp_allowed("prtg_cas01", 940012, 940013));
+    // B 對 A 城堡為中立（未宣告敵對）、對 C 已宣告敵對
+    ASSERT_EQ("neutral", woe_d->char_stance(940012, 1));
+    social_d->declare_enemy(940012, guild_a);
+    ASSERT_EQ("enemy", woe_d->char_stance(940012, 1));
+    ASSERT_EQ(1, sizeof(woe_d->castle_hostiles(1)));
+    ASSERT_EQ(0, sizeof(woe_d->alliance_conflicts(guild_b, 1)));
+    ASSERT_EQ(1, social_d->break_enemy(940012, guild_a)["ok"]);
+    ASSERT_EQ(1, social_d->break_enemy(940013, guild_b)["ok"]);
+    ASSERT_EQ(0, social_d->relation_of(guild_b, guild_c));
+
+    // ---- 城堡投資 / 稅收 ----
+    bc->set_override("woe_invest_daily", 0);   // 不限次數
+    pa->gain_zeny(200000);
+    int zeny_before = pa->query_zeny();
+    r = woe_d->invest_castle(pa, 1, "econ");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, r["econ"]);
+    ASSERT_EQ(10000, r["cost"]);
+    ASSERT_EQ(zeny_before - 10000, pa->query_zeny());
+    ASSERT_EQ(1, woe_d->invest_castle(pb, 1, "econ")["code"]);
+    int gate_max_before = woe_d->query_castle(1)
+        ["structures"]["gate"]["max_hp"];
+    r = woe_d->invest_castle(pa, 1, "defense");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, r["defense"]);
+    ASSERT(woe_d->query_castle(1)["structures"]["gate"]["max_hp"]
+           > gate_max_before);
+    // 每日次數上限（今日已投過，改回每日 1 次即被擋）
+    bc->set_override("woe_invest_daily", 1);
+    ASSERT_EQ(3, woe_d->invest_castle(pa, 1, "econ")["code"]);
+    bc->clear_overrides();
+    // 稅率/稅收/金庫
+    ASSERT_EQ(1, woe_d->set_tax_rate(pb, 1, 10)["code"]);
+    r = woe_d->set_tax_rate(pa, 1, 99);
+    ASSERT_EQ(20, r["tax_rate"]);          // 夾上限
+    woe_d->set_tax_rate(pa, 1, 10);
+    ASSERT_EQ(100, woe_d->preview_shop_tax("prontera", 1000));
+    ASSERT_EQ(0, woe_d->preview_shop_tax("geffen", 1000));
+    // 同盟稅收分配：100z 稅 -> 歸屬金庫 70、同盟 C 記帳 30
+    mapping tax_dist = woe_d->preview_shop_tax_distribution(
+        "prontera", 1000);
+    ASSERT_EQ(70, tax_dist[guild_a]);
+    ASSERT_EQ(30, tax_dist[guild_c]);
+    ASSERT_EQ(100, woe_d->apply_shop_tax("prontera", 1000));
+    ASSERT_EQ(70, woe_d->query_castle(1)["treasury"]);
+    ASSERT_EQ(30, woe_d->query_castle(1)["ally_payouts"][guild_c]);
+    ASSERT_EQ(1, woe_d->collect_ally_payout(pb, 1)["code"]);
+    int pc_zeny = pc->query_zeny();
+    r = woe_d->collect_ally_payout(pc, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(30, r["amount"]);
+    ASSERT_EQ(pc_zeny + 30, pc->query_zeny());
+    ASSERT_EQ(1, woe_d->collect_ally_payout(pc, 1)["code"]);
+    zeny_before = pa->query_zeny();
+    r = woe_d->collect_treasury(pa, 1);
+    ASSERT_EQ(70, r["amount"]);
+    ASSERT_EQ(zeny_before + 70, pa->query_zeny());
+    ASSERT_EQ(0, woe_d->query_castle(1)["treasury"]);
+
+    // ---- 守護者召喚 / 強化 / 擊破 ----
+    // 佔領經驗 + 先前配點後補研究技能（前置認可已學）
+    social_d->add_guild_exp(guild_a, 10000);
+    ASSERT_EQ(1, social_d->learn_guild_skill(940011,
+                                             10002)["ok"]);
+    ASSERT_EQ(1, woe_d->summon_guardian(pb, 1, 1)["code"]);
+    r = woe_d->summon_guardian(pa, 1, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(r["stats"]["max_hp"] > 0);
+    ASSERT_EQ(1, woe_d->alive_guardians(1));
+    ASSERT_EQ(2, woe_d->summon_guardian(pa, 1, 1)["code"]);
+    ASSERT_EQ(6, woe_d->summon_guardian(pa, 1, 99)["code"]);
+    // 同盟不可打、守方不可打、攻方可打
+    ASSERT_EQ(7, woe_d->check_attack_guardian(940013, 1, 1));
+    ASSERT_EQ(3, woe_d->check_attack_guardian(940011, 1, 1));
+    ASSERT_EQ(0, woe_d->check_attack_guardian(940012, 1, 1));
+    r = woe_d->damage_guardian(940012, 1, 1, 100);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, r["dead"]);
+    r = woe_d->damage_guardian(940012, 1, 1, 999999);
+    ASSERT_EQ(1, r["dead"]);
+    ASSERT(sizeof(r["announce"]) > 0);
+    ASSERT_EQ(0, woe_d->alive_guardians(1));
+    ASSERT_EQ(5, woe_d->check_attack_guardian(940012, 1, 1));
+    // 強化後重召 HP 提升
+    int base_hp = r["hp"];
+    r = woe_d->upgrade_guardians(pa, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, r["level"]);
+    r = woe_d->summon_guardian(pa, 1, 1);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(r["stats"]["max_hp"] > 8000);
+    ASSERT_EQ(1, r["stats"]["level"]);
+
+    // ---- 城門修復 ----
+    r = woe_d->damage_structure(940012, 1, "gate", 999999);
+    ASSERT_EQ(1, r["dead"]);
+    ASSERT_EQ(2, woe_d->repair_structure(pa, 1, "gate")["code"]);
+    woe_d->set_manual(0);
+    ASSERT_EQ(1, woe_d->repair_structure(pb, 1, "gate")["code"]);
+    r = woe_d->repair_structure(pa, 1, "gate");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(r["max_hp"], r["hp"]);
+    ASSERT_EQ(3, woe_d->repair_structure(pa, 1, "gate")["code"]);
+    ASSERT_EQ(6, woe_d->repair_structure(pa, 1,
+                                         "emperium")["code"]);
+    woe_d->set_manual(1);
+
+    // ---- getcastledata / setcastledata / 寶箱分級 ----
+    ASSERT_EQ(guild_a, woe_d->castle_data("prtg_cas01", 1));
+    ASSERT_EQ(1, woe_d->castle_data(1, 2));
+    ASSERT_EQ(10, woe_d->castle_data(1, 6));
+    ASSERT_EQ(-1, woe_d->castle_data("prontera", 1));
+    ASSERT_EQ(1, woe_d->set_castle_data("prtg_cas01", 2, 60));
+    ASSERT_EQ(60, woe_d->castle_data(1, 2));
+    ASSERT_EQ(7, sizeof(woe_d->treasure_table_for(60)));
+    ASSERT_EQ(3, sizeof(woe_d->treasure_table_for(0)));
+    ASSERT_EQ(1, woe_d->set_castle_data(1, 6, 99));
+    ASSERT_EQ(20, woe_d->castle_data(1, 6));
+    ASSERT_EQ(0, woe_d->set_castle_data(1, 99, 1));
+    woe_d->set_castle_data(1, 2, 1);
+    woe_d->set_tax_rate(pa, 1, 0);
+
+    // ---- 同盟佔領寶箱分配（城堡二）----
+    // B 先佔城堡二並留 6 箱未領；A（同盟 C）再攻陷，
+    // 產出 4 箱併池共 10 箱 -> A 記帳 7、C 記帳 3
+    woe_d->admin_reset_castle(2);
+    bc->set_override("woe_emperium_guard", 0);
+    r = woe_d->damage_structure(940012, 2, "emperium", 999999);
+    ASSERT_EQ(1, r["occupied"]);
+    ASSERT_EQ(guild_b, r["occupation"]["guild_id"]);
+    woe_d->set_castle_data(2, 10, 6);
+    r = woe_d->damage_structure(940011, 2, "emperium", 999999);
+    bc->clear_overrides();
+    ASSERT_EQ(1, r["occupied"]);
+    ASSERT_EQ(guild_a, woe_d->query_castle(2)["owner_guild"]);
+    ASSERT_EQ(guild_b, r["occupation"]["previous_owner"]);
+    ASSERT_EQ(guild_c, r["occupation"]["allies"][0]);
+    ASSERT_EQ(7, r["chest_ledger"][guild_a]);
+    ASSERT_EQ(3, r["chest_ledger"][guild_c]);
+    ASSERT(sizeof(r["announce"]) > 0);
+    // 同盟會長領自己份額；前歸屬 B 無份額被拒
+    r = woe_d->claim_treasure(940013, 2);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, r["guild_chests"]);
+    ASSERT_EQ(9, r["chests"]);
+    ASSERT_EQ(1, woe_d->claim_treasure(940012, 2)["code"]);
+    r = woe_d->claim_treasure(940011, 2);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(6, r["guild_chests"]);
+    // 分配預覽與帳本加總一致
+    mapping chest_dist = woe_d->chest_distribution_preview(2, 10);
+    ASSERT_EQ(7, chest_dist[guild_a]);
+    ASSERT_EQ(3, chest_dist[guild_c]);
+    woe_d->admin_reset_castle(2);
+
+    // ---- node 同步形狀（woe_sync 快照/查詢 op）----
+    ASSERT_EQ(2, sizeof(woe_d->node_topics()));
+    r = woe_d->on_node_woe(([ "op": "sync_snapshot",
+                              "seq": 5 ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, sizeof(r["snapshot"]["castles"]));
+    // 權威 node 不套用自己廣播的快照
+    ASSERT_EQ(97, woe_d->apply_woe_sync(r["snapshot"])["code"]);
+    r = woe_d->on_node_woe(([ "op": "stance_query",
+                              "char_id": 940013,
+                              "castle_id": 1 ]));
+    ASSERT_EQ("ally", r["stance"]);
+    ASSERT_EQ(1, r["defender"]);
+
+    // ---- script 指令（script_d handler 直呼）----
+    object script_d = load_object("/adm/daemons/script_d");
+    ASSERT_EQ(439, sizeof(script_d->known_commands()));
+    mapping sctx = ([ "conn": 0, "p": 0, "npc": "test",
+                      "kind": "event", "map": "prtg_cas01" ]);
+    ASSERT_EQ(1, script_d->script_command(
+        0, "agitcheck", ({}), sctx, ({})));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "agitcheck2", ({}), sctx, ({})));
+    ASSERT_EQ(1, script_d->script_command(
+        0, "agitstart2", ({}), sctx, ({})));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "agitstart2", ({}), sctx, ({})));
+    ASSERT_EQ(1, script_d->script_command(
+        0, "agitcheck2", ({}), sctx, ({})));
+    ASSERT_EQ(1, script_d->script_command(
+        0, "agitend2", ({}), sctx, ({})));
+    ASSERT_EQ("普隆德拉城堡", script_d->script_command(
+        0, "getcastlename", ({ "prtg_cas01" }), sctx, ({})));
+    ASSERT_EQ(guild_a, script_d->script_command(
+        0, "getcastledata", ({ "prtg_cas01", 1 }), sctx, ({})));
+    ASSERT_EQ(1, script_d->script_command(
+        0, "setcastledata", ({ "prtg_cas01", 10, 5 }), sctx,
+        ({})));
+    ASSERT_EQ(5, woe_d->query_castle(1)["chests"]);
+    ASSERT_EQ(1, script_d->script_command(
+        0, "requestguildinfo", ({ guild_a }), sctx, ({})));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "requestguildinfo", ({ 999999 }), sctx, ({})));
+    ASSERT_EQ("城戰攻方會", script_d->script_command(
+        0, "getguildname", ({ guild_a }), sctx, ({})));
+    ASSERT_EQ("WoeA", script_d->script_command(
+        0, "getguildmaster", ({ guild_a }), sctx, ({})));
+    ASSERT_EQ(940011, script_d->script_command(
+        0, "getguildmasterid", ({ guild_a }), sctx, ({})));
+    ASSERT_EQ(1, script_d->script_command(
+        0, "getguardianinfo", ({ "prtg_cas01", 1, 0 }), sctx,
+        ({})));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "guildopenstorage", ({}), sctx, ({})));
+
+    // ---- 解盟冷卻：剛解盟不可反攻原盟友 ----
+    ASSERT_EQ(1, social_d->break_alliance(940011,
+                                          guild_c)["ok"]);
+    ASSERT_EQ(0, social_d->relation_of(guild_a, guild_c));
+    ASSERT(social_d->former_ally_broken_at(guild_a, guild_c) > 0);
+    ASSERT_EQ("former_ally", woe_d->char_stance(940013, 1));
+    ASSERT_EQ(8, woe_d->check_attack_structure(940013, 1, "gate"));
+    ASSERT_EQ(8, woe_d->check_attack_guardian(940013, 1, 1));
+    ASSERT_EQ(0, woe_d->pvp_allowed("prtg_cas01", 940011, 940013));
+    ASSERT_EQ(0, woe_d->respawn_point(940013, "prtg_cas01"));
+
+    // ---- 清理 ----
+    woe_d->set_manual(-1);
+    woe_d->admin_reset_castle(1);
+    ASSERT_EQ(0, woe_d->query_castle(1)["owner_guild"]);
+    social_d->disband_guild(940011);
+    social_d->disband_guild(940012);
+    social_d->disband_guild(940013);
+    destruct(pc);
+    ASSERT_EQ(0, social_d->guild_id_of(940011));
+    destruct(pa);
+    destruct(pb);
+}

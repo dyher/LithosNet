@@ -1,0 +1,720 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// RO 職業系統：job_d 職業表/轉職條件/經驗曲線/玩法公式，
+// 以及 std/char 的升級給點、配點成本、轉職重算與舊存檔相容。
+void do_tests() {
+    object job_d = load_object("/adm/daemons/job_d");
+
+    // ---- 職業資料完整性：94 職（一般 20 + 進階 20 + 養子 20
+    // + 擴充 8 + 三轉 13 + 四轉 13）----
+    mapping all = job_d->query_all();
+    ASSERT_EQ(112, sizeof(all));
+    mixed *zh = ({ "初心者", "劍士", "法師", "弓箭手", "服事",
+                   "商人", "盜賊", "騎士", "祭司", "巫師",
+                   "鐵匠", "獵人", "刺客" });
+    mixed *names = ({ "Novice", "Swordman", "Mage", "Archer",
+                      "Acolyte", "Merchant", "Thief", "Knight",
+                      "Priest", "Wizard", "Blacksmith", "Hunter",
+                      "Assassin" });
+    for (int id = 0; id <= 12; id++) {
+        mapping def = all[id];
+        ASSERT(def);
+        ASSERT_EQ(id, def["id"]);
+        ASSERT_EQ(names[id], def["name"]);
+        ASSERT_EQ(names[id], def["aegis"]);
+        ASSERT_EQ(zh[id], def["name_zh"]);
+        ASSERT_EQ(zh[id], job_d->query_name_zh(id));
+        ASSERT_EQ(id == 0 ? 0 : (id <= 6 ? 1 : 2), def["tier"]);
+        ASSERT_EQ(id == 0 ? 10 : 50, def["max_job_level"]);
+        ASSERT(def["hp_growth"] > 0 && def["sp_growth"] > 0);
+        ASSERT_EQ(6, sizeof(def["stat_bonus"]));
+        ASSERT(sizeof(def["weapon_subtypes"]) > 0);
+        if (id >= 1 && id <= 6) ASSERT_EQ(0, def["parent"]);
+        if (id >= 7) ASSERT(def["parent"] >= 1 && def["parent"] <= 6);
+    }
+    // 二轉對應一轉：騎士←劍士、祭司←服事、巫師←法師、
+    // 鐵匠←商人、獵人←弓箭手、刺客←盜賊
+    ASSERT_EQ(1, all[7]["parent"]);
+    ASSERT_EQ(4, all[8]["parent"]);
+    ASSERT_EQ(2, all[9]["parent"]);
+    ASSERT_EQ(5, all[10]["parent"]);
+    ASSERT_EQ(3, all[11]["parent"]);
+    ASSERT_EQ(6, all[12]["parent"]);
+    // 用名稱/繁中名/script 常數名查職業；查無回 0/-1
+    ASSERT_EQ(1, job_d->query_job("Swordman")["id"]);
+    ASSERT_EQ(1, job_d->query_job("swordsman")["id"]);
+    ASSERT_EQ(1, job_d->query_job("Job_Swordsman")["id"]);
+    ASSERT_EQ(7, job_d->query_job("騎士")["id"]);
+    ASSERT_EQ(0, job_d->query_job(99));
+    ASSERT_EQ(0, job_d->query_job("Nope"));
+    ASSERT_EQ(-1, job_d->query_job_id(99));
+    ASSERT_EQ(0, job_d->query_name_zh(99));
+    // query_job 回複本：改回傳值不污染職業表
+    mapping knight = job_d->query_job(7);
+    knight["name_zh"] = "改掉";
+    knight["stat_bonus"]["str"] = 999;
+    ASSERT_EQ("騎士", job_d->query_name_zh(7));
+    ASSERT_EQ(8, job_d->query_job(7)["stat_bonus"]["str"]);
+
+    // ---- 轉職條件：初心者 joblv10、一轉 joblv40 轉對應二轉 ----
+    ASSERT_EQ(0, job_d->can_change(0, 1, 1, 9));
+    ASSERT_EQ(1, job_d->can_change(0, 1, 1, 10));
+    ASSERT_EQ(1, job_d->can_change(0, 6, 99, 10));
+    ASSERT_EQ(0, job_d->can_change(0, 7, 99, 10));   // 不能跳二轉
+    ASSERT_EQ(0, job_d->can_change(1, 7, 99, 39));
+    ASSERT_EQ(1, job_d->can_change(1, 7, 99, 40));
+    ASSERT_EQ(0, job_d->can_change(1, 8, 99, 50));   // 非對應二轉
+    ASSERT_EQ(0, job_d->can_change(7, 8, 99, 50));   // 非對應三轉
+    ASSERT_EQ(1, job_d->can_change(7, 4054, 99, 50)); // 騎士->盧恩
+    ASSERT_EQ(0, job_d->can_change(7, 4054, 98, 50)); // BaseLv 不足
+    ASSERT_EQ(0, job_d->can_change(7, 4054, 99, 49)); // JobLv 不足
+    ASSERT_EQ(1, job_d->can_change(8, 4057, 99, 50)); // 祭司->大主教
+    ASSERT_EQ(1, job_d->can_change(14, 4066, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(20, 4069, 99, 50));
+    ASSERT_EQ(0, job_d->can_change(4054, 4057, 200, 70)); // 非對應四轉
+    ASSERT_EQ(1, job_d->can_change(4054, 4252, 200, 70)); // 盧恩->龍騎士
+    ASSERT_EQ(0, job_d->can_change(4054, 4252, 199, 70));
+    ASSERT_EQ(0, job_d->can_change(4054, 4252, 200, 69));
+    ASSERT_EQ(0, job_d->can_change(4252, 4256, 275, 70)); // 四轉無下階
+    ASSERT_EQ(1, job_d->can_change(1, 14, 99, 40));  // 2-2 系十字軍
+    ASSERT_EQ(0, job_d->can_change(1, 1, 99, 50));   // 同職業
+    ASSERT_EQ(0, job_d->can_change(0, 99, 99, 50));  // 不合法 id
+    ASSERT_EQ(1, job_d->can_change("Novice", "Mage", 1, 10));
+    ASSERT_EQ(11, sizeof(job_d->query_next_jobs(0)));  // 六一轉+跆拳道/忍者/槍手
+    ASSERT(member_array(3, job_d->query_next_jobs(0)) >= 0);
+    ASSERT_EQ(2, sizeof(job_d->query_next_jobs(1)));  // 騎士+十字軍
+    ASSERT(member_array(7, job_d->query_next_jobs(1)) >= 0);
+    ASSERT(member_array(14, job_d->query_next_jobs(1)) >= 0);
+    ASSERT_EQ(1, sizeof(job_d->query_next_jobs(4054)));
+    ASSERT_EQ(4252, job_d->query_next_jobs(4054)[0]);
+    ASSERT_EQ(1, sizeof(job_d->query_next_jobs(7)));
+    ASSERT_EQ(4054, job_d->query_next_jobs(7)[0]);
+    ASSERT_EQ(0, sizeof(job_d->query_next_jobs(4252)));
+
+    // ---- 經驗曲線：嚴格遞增、滿級回 0 ----
+    ASSERT_EQ(200, job_d->base_exp_next(1));
+    ASSERT_EQ(262, job_d->base_exp_next(2));
+    for (int lv = 1; lv < 98; lv++)
+        ASSERT(job_d->base_exp_next(lv) < job_d->base_exp_next(lv + 1));
+    ASSERT(job_d->base_exp_next(99) > 0);       // Renewal 曲線續至 275
+    ASSERT(job_d->base_exp_next(199) > job_d->base_exp_next(99));
+    ASSERT(job_d->base_exp_next(274) > job_d->base_exp_next(199));
+    ASSERT_EQ(0, job_d->base_exp_next(275));
+    ASSERT_EQ(0, job_d->base_exp_next(0));
+    ASSERT_EQ(60, job_d->job_exp_next(0, 1));
+    ASSERT_EQ(624, job_d->job_exp_next(0, 9));
+    ASSERT_EQ(0, job_d->job_exp_next(0, 10));    // 初心者上限 10
+    ASSERT_EQ(120, job_d->job_exp_next(1, 1));
+    ASSERT_EQ(300, job_d->job_exp_next(7, 1));   // 二轉起點較高
+    for (int lv = 1; lv < 49; lv++)
+        ASSERT(job_d->job_exp_next(1, lv) <
+               job_d->job_exp_next(1, lv + 1));
+    ASSERT_EQ(0, job_d->job_exp_next(1, 50));
+    ASSERT_EQ(0, job_d->job_exp_next(99, 1));
+
+    // ---- 素質點與配點成本（rAthena 公式） ----
+    ASSERT_EQ(0, job_d->stat_points_for_level(1));
+    ASSERT_EQ(3, job_d->stat_points_for_level(2));
+    ASSERT_EQ(3, job_d->stat_points_for_level(6));
+    ASSERT_EQ(4, job_d->stat_points_for_level(7));
+    ASSERT_EQ(22, job_d->stat_points_for_level(99));
+    ASSERT_EQ(2, job_d->stat_cost(1));
+    ASSERT_EQ(2, job_d->stat_cost(10));
+    ASSERT_EQ(3, job_d->stat_cost(11));
+    ASSERT_EQ(11, job_d->stat_cost(98));
+    ASSERT_EQ(11, job_d->stat_cost(99));        // 三轉可配至 130
+    ASSERT_EQ(0, job_d->stat_cost(130));
+    ASSERT_EQ(0, job_d->stat_cost_for(7, 99));  // 二轉上限 99
+    ASSERT_EQ(11, job_d->stat_cost_for(4054, 99));
+    ASSERT_EQ(0, job_d->stat_cost_for(4054, 130));
+
+    // ---- 負重 / 攻速 / 詠唱 / HP·SP 上限公式 ----
+    ASSERT_EQ(2000, job_d->max_weight(0, 0));
+    ASSERT_EQ(2300, job_d->max_weight(10, 0));
+    ASSERT_EQ(3100, job_d->max_weight(10, 5));   // 商人 +800
+    ASSERT_EQ(3100, job_d->max_weight(10, 10));  // 鐵匠同系
+    // ASPD 逐職武器延遲真表 + renewal 公式：
+    // temp=sqrt(DEX^2/5+AGI^2/2)*0.25+196，減延遲
+    ASSERT_EQ(156, job_d->aspd(0, 1, 1));        // 初心者空手 40
+    ASSERT_EQ(166, job_d->aspd(1, 50, 50));      // 劍士空手 40
+    ASSERT_EQ(176, job_d->aspd(12, 99, 99));     // 刺客空手 40
+    ASSERT_EQ(193, job_d->aspd(12, 250, 250));   // 上限 193
+    ASSERT(job_d->aspd(6, 50, 1) > job_d->aspd(6, 10, 1));
+    ASSERT_EQ(0, job_d->aspd(99, 99, 99));
+    // 逐武器：騎士雙手劍 52 比空手慢、劍士單手劍+盾 47+5
+    ASSERT_EQ(154, job_d->aspd_weapon(7, 50, 50, "2hSword", 0));
+    ASSERT_EQ(154, job_d->aspd_weapon(1, 50, 50, "1hSword", 1));
+    // 弓手弓 DEX^2/7 形狀、匕首 55
+    ASSERT_EQ(156, job_d->aspd_weapon(3, 50, 50, "Bow", 0));
+    ASSERT_EQ(151, job_d->aspd_weapon(3, 50, 50, "Dagger", 0));
+    // 養子上限 190（Baby_Knight 空手真表列）
+    ASSERT_EQ(190, job_d->aspd(4030, 250, 250));
+    ASSERT_EQ(1000, job_d->cast_time(1000, 0));
+    ASSERT_EQ(500, job_d->cast_time(1000, 75));
+    ASSERT_EQ(0, job_d->cast_time(1000, 150));   // DEX 150 瞬發
+    ASSERT_EQ(0, job_d->cast_time(1000, 200));
+    ASSERT_EQ(0, job_d->cast_time(0, 0));
+    ASSERT_EQ(143, job_d->max_hp(7, 1, 10));     // 130*110/100
+    ASSERT_EQ(70, job_d->max_hp(2, 1, 0));
+    ASSERT(job_d->max_hp(7, 50, 50) > job_d->max_hp(9, 50, 50));
+    ASSERT_EQ(55, job_d->max_sp(9, 1, 10));      // 50*110/100
+    ASSERT(job_d->max_sp(9, 50, 50) > job_d->max_sp(7, 50, 50));
+    ASSERT_EQ(1, job_d->can_use_weapon(7, "2hSpear"));
+    ASSERT_EQ(0, job_d->can_use_weapon(7, "Bow"));
+    ASSERT_EQ(1, job_d->can_use_weapon(2, "staff"));  // 大小寫不敏感
+    ASSERT_EQ(1, job_d->can_use_weapon(12, "Katar"));
+
+    // ---- std/char：舊存檔相容預設 ----
+    object old = clone_object("/clone/player");
+    old->setup_char(([ "char_id": 920001, "name": "Old", "hp": 100,
+                       "max_hp": 100, "exp": 0, "job": 1, "level": 10,
+                       "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, old->query_job_level());       // 無欄位 -> 1
+    ASSERT_EQ(31, old->query_stat_points());    // lv2..10 累計未分配
+    ASSERT_EQ(15, old->query_stat("str"));      // 10 + 劍士加成 5
+    ASSERT_EQ("劍士", old->query_job_name_zh());
+    // 同職業 set_job 不重置 job level
+    object same = clone_object("/clone/player");
+    same->setup_char(([ "char_id": 920002, "name": "Same", "hp": 100,
+                        "exp": 0, "job": 1, "level": 10, "job_level": 5,
+                        "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, same->set_job(1));
+    ASSERT_EQ(5, same->query_job_level());
+
+    // ---- 升級給點：Poring 量級經驗兩段升 base+job 各 1 級 ----
+    object p = clone_object("/clone/player");
+    p->setup_char(([ "char_id": 920003, "name": "Nov", "hp": 60,
+                     "max_hp": 100, "exp": 0, "inventory": ([]),
+                     "skills": ([]) ]));
+    ASSERT_EQ(1, p->query_level());
+    ASSERT_EQ(1, p->query_job_level());
+    ASSERT_EQ(0, p->query_stat_points());
+    mapping t = p->gain_exp(150, 40);          // 未達門檻 200/60
+    ASSERT_EQ(150, t["base_exp"]);
+    ASSERT_EQ(40, t["job_exp"]);
+    ASSERT_EQ(0, t["levels_gained"]);
+    ASSERT_EQ(0, t["job_levels_gained"]);
+    t = p->gain_exp(50, 20);                   // 剛好跨門檻
+    ASSERT_EQ(1, t["levels_gained"]);
+    ASSERT_EQ(1, t["job_levels_gained"]);
+    ASSERT_EQ(2, t["level"]);
+    ASSERT_EQ(2, t["job_level"]);
+    ASSERT_EQ(0, t["base_exp"]);
+    ASSERT_EQ(0, t["job_exp"]);
+    ASSERT_EQ(3, t["stat_points_gained"]);
+    ASSERT_EQ(3, p->query_stat_points());
+    ASSERT_EQ(11, p->query_skill_points());    // 預設 10 + job 升級 1
+    // 升級補滿並重算上限：初心者 lv2 VIT10 -> (90+5)*110/100=104
+    ASSERT_EQ(104, p->query_max_hp());
+    ASSERT_EQ(104, p->query_hp());
+    ASSERT_EQ(29, p->query_max_sp());          // (25+2)*110/100
+    ASSERT_EQ(29, p->query_sp());
+
+    // ---- 配點：成本遞增、點數不足不扣 ----
+    ASSERT_EQ(2, p->query_stat_cost("str"));    // base 10 -> 11 成本 2
+    ASSERT_EQ(1, p->spend_stat_point("str"));
+    ASSERT_EQ(11, p->query_base_stat("str"));
+    ASSERT_EQ(1, p->query_stat_points());       // 3 - 2
+    ASSERT_EQ(3, p->query_stat_cost("str"));    // 11 -> 12 成本 3
+    ASSERT_EQ(0, p->spend_stat_point("str"));   // 點數不足
+    ASSERT_EQ(11, p->query_base_stat("str"));
+    ASSERT_EQ(0, p->spend_stat_point("foo"));   // 不合法素質
+    ASSERT_EQ(0, p->query_stat_cost("foo"));
+
+    // VIT 配點即時重算 max_hp 並保留 HP 比例
+    object v = clone_object("/clone/player");
+    v->setup_char(([ "char_id": 920004, "name": "Vit", "hp": 50,
+                     "max_hp": 100, "exp": 0, "stat_points": 100,
+                     "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, v->spend_stat_point("vit"));   // vit 10 -> 11
+    ASSERT_EQ(99, v->query_max_hp());           // 90*111/100
+    ASSERT_EQ(49, v->query_hp());               // 保留 50% 比例
+
+    // ---- 轉職：job level 重置、上限重算保留比例、不合法拒絕 ----
+    object c = clone_object("/clone/player");
+    c->setup_char(([ "char_id": 920005, "name": "Change", "hp": 50,
+                     "max_hp": 100, "exp": 0, "job": 0, "level": 10,
+                     "job_level": 10, "job_exp": 30,
+                     "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, job_d->can_change(c->query_job(), 1,
+                                   c->query_level(),
+                                   c->query_job_level()));
+    ASSERT_EQ(1, c->set_job(1));
+    ASSERT_EQ(1, c->query_job());
+    ASSERT_EQ(1, c->query_job_level());         // 重置
+    ASSERT_EQ(0, c->query_job_exp());           // 歸零
+    // 劍士 lv10、VIT 10+加成 3：(110+12*9)*113/100 = 246
+    ASSERT_EQ(246, c->query_max_hp());
+    ASSERT_EQ(123, c->query_hp());              // 保留 50% 比例
+    ASSERT_EQ(0, c->set_job(99));               // 不合法不更動
+    ASSERT_EQ(1, c->query_job());
+
+    // ---- 滿級後經驗不再累積 ----
+    object maxed = clone_object("/clone/player");
+    maxed->setup_char(([ "char_id": 920006, "name": "Max", "hp": 100,
+                         "exp": 0, "job": 0, "level": 99,
+                         "job_level": 10, "inventory": ([]),
+                         "skills": ([]) ]));
+    t = maxed->gain_exp(100000, 100000);
+    ASSERT_EQ(0, t["levels_gained"]);
+    ASSERT_EQ(0, t["job_levels_gained"]);
+    ASSERT_EQ(0, t["base_exp"]);
+    ASSERT_EQ(0, t["job_exp"]);
+
+    // ---- 持久化往返：job_level/stat_points 進 save_fields ----
+    mapping saved = c->save_fields();
+    ASSERT_EQ(1, saved["job_level"]);
+    ASSERT_EQ(c->query_stat_points(), saved["stat_points"]);
+    object restored = clone_object("/clone/player");
+    restored->setup_char(saved + ([ "char_id": 920005,
+                                    "name": "Change" ]));
+    ASSERT_EQ(1, restored->query_job());
+    ASSERT_EQ(1, restored->query_job_level());
+    ASSERT_EQ(c->query_stat_points(), restored->query_stat_points());
+    ASSERT_EQ(10, restored->query_level());
+
+    // ---- 二轉需求表：騎士/祭司完整試煉，其餘條件+確認 ----
+    mapping kreq = job_d->query_second_job_requirement(7);
+    ASSERT_EQ(1, kreq["from"]);
+    ASSERT_EQ(40, kreq["job_level"]);
+    ASSERT_EQ("full", kreq["trial"]);
+    ASSERT_EQ(909, kreq["item"]);
+    ASSERT_EQ(5, kreq["count"]);
+    ASSERT_EQ("騎士", kreq["name_zh"]);
+    mapping preq = job_d->query_second_job_requirement("Priest");
+    ASSERT_EQ(4, preq["from"]);
+    ASSERT_EQ("full", preq["trial"]);
+    ASSERT_EQ(705, preq["item"]);
+    ASSERT_EQ(3, preq["count"]);
+    foreach (mixed to in ({ 9, 10, 11, 12 })) {
+        mapping req = job_d->query_second_job_requirement(to);
+        ASSERT_EQ("confirm", req["trial"]);
+        ASSERT_EQ(40, req["job_level"]);
+    }
+    ASSERT_EQ(0, job_d->query_second_job_requirement(1));
+    ASSERT_EQ(0, job_d->check_second_job(1, 7, 40));
+    ASSERT_EQ(2, job_d->check_second_job(1, 7, 39));
+    ASSERT_EQ(1, job_d->check_second_job(2, 7, 50));
+    ASSERT_EQ(3, job_d->check_second_job(1, 1, 50));
+    ASSERT_EQ(0, job_d->check_second_job(4, 8, 50));
+
+    // ---- 三轉職業表：id/繁中名/上位/上限（Renewal 200/70/130）----
+    mixed *third = ({ 4054, 4055, 4056, 4057, 4058, 4059, 4066,
+                      4067, 4068, 4069, 4070, 4071, 4072 });
+    mixed *third_zh = ({ "盧恩騎士", "術士", "遊俠", "大主教",
+                         "機械工匠", "十字切割者", "皇家禁衛",
+                         "元素使", "樂師", "舞孃", "修羅",
+                         "基因學者", "影武者" });
+    mixed *third_parent = ({ 7, 9, 11, 8, 10, 12, 14, 16, 19, 20,
+                             15, 18, 17 });
+    for (int i = 0; i < sizeof(third); i++) {
+        mapping def = all[third[i]];
+        ASSERT(def);
+        ASSERT_EQ(3, def["tier"]);
+        ASSERT_EQ(third_zh[i], def["name_zh"]);
+        ASSERT_EQ(third_parent[i], def["parent"]);
+        ASSERT_EQ(200, def["max_base_level"]);
+        ASSERT_EQ(70, def["max_job_level"]);
+        ASSERT_EQ(130, def["max_stat"]);
+        ASSERT(sizeof(def["weapon_subtypes"]) > 0);
+    }
+    ASSERT_EQ(4054, job_d->query_job("Rune_Knight")["id"]);
+    ASSERT_EQ(4054, job_d->query_job("Job_Rune_Knight")["id"]);
+    ASSERT_EQ(4057, job_d->query_job("大主教")["id"]);
+    ASSERT_EQ(4066, job_d->query_job("Royal_Guard")["id"]);
+    ASSERT_EQ(99, job_d->query_max_base_level_for(7));
+    ASSERT_EQ(200, job_d->query_max_base_level_for(4054));
+    ASSERT_EQ(275, job_d->query_max_base_level());
+    ASSERT_EQ(70, job_d->query_max_job_level(4057));
+    ASSERT_EQ(2000, job_d->job_exp_next(4054, 1));
+    ASSERT(job_d->job_exp_next(4054, 69) > 0);
+    ASSERT_EQ(0, job_d->job_exp_next(4054, 70));
+    ASSERT_EQ(42, job_d->stat_points_for_level(200));
+    ASSERT_EQ(57, job_d->stat_points_for_level(275));
+    // 三轉需求表：盧恩/大主教完整試煉，其餘確認
+    mapping rreq = job_d->query_third_job_requirement(4054);
+    ASSERT_EQ(7, rreq["from"]);
+    ASSERT_EQ(99, rreq["base_level"]);
+    ASSERT_EQ(50, rreq["job_level"]);
+    ASSERT_EQ("full", rreq["trial"]);
+    ASSERT_EQ(931, rreq["item"]);
+    ASSERT_EQ(10, rreq["count"]);
+    mapping areq = job_d->query_third_job_requirement("Arch_Bishop");
+    ASSERT_EQ(8, areq["from"]);
+    ASSERT_EQ("full", areq["trial"]);
+    ASSERT_EQ(705, areq["item"]);
+    foreach (mixed to in ({ 4055, 4056, 4058, 4059, 4066, 4067,
+                            4068, 4069, 4070, 4071, 4072 })) {
+        mapping req = job_d->query_third_job_requirement(to);
+        ASSERT_EQ("confirm", req["trial"]);
+        ASSERT_EQ(99, req["base_level"]);
+    }
+    ASSERT_EQ(0, job_d->query_third_job_requirement(7));
+    ASSERT_EQ(0, job_d->check_third_job(7, 4054, 99, 50));
+    ASSERT_EQ(1, job_d->check_third_job(8, 4054, 99, 50));
+    ASSERT_EQ(2, job_d->check_third_job(7, 4054, 98, 50));
+    ASSERT_EQ(3, job_d->check_third_job(7, 4054, 99, 49));
+    ASSERT_EQ(4, job_d->check_third_job(7, 8, 99, 50));
+    // 三轉可越 99 級、二轉封頂 99（gain_exp 逐職上限）
+    object rk = clone_object("/clone/player");
+    rk->setup_char(([ "char_id": 920010, "name": "Rune", "hp": 100,
+                      "exp": 0, "job": 4054, "level": 99,
+                      "job_level": 1, "inventory": ([]),
+                      "skills": ([]) ]));
+    t = rk->gain_exp(job_d->base_exp_next(99), 2000);
+    ASSERT_EQ(100, t["level"]);
+    ASSERT_EQ(2, t["job_level"]);
+    object kn = clone_object("/clone/player");
+    kn->setup_char(([ "char_id": 920011, "name": "Knight99",
+                      "hp": 100, "exp": 0, "job": 7, "level": 150,
+                      "job_level": 50, "inventory": ([]),
+                      "skills": ([]) ]));
+    ASSERT_EQ(99, kn->query_level());   // 二轉存檔等級夾回 99
+    t = kn->gain_exp(100000000, 100000);
+    ASSERT_EQ(99, t["level"]);
+    ASSERT_EQ(0, t["base_exp"]);
+    // ---- 四轉職業表：id/繁中名/上位/上限（275/70/130/特性100）----
+    mixed *fourth = ({ 4252, 4253, 4254, 4255, 4256, 4257, 4258,
+                       4259, 4260, 4261, 4262, 4263, 4264 });
+    mixed *fourth_zh = ({ "龍騎士", "機甲神匠", "影子十字軍",
+                          "大魔導師", "樞機主教", "風鷹射手",
+                          "帝國禁衛", "生化學者", "深淵追獵者",
+                          "元素大師", "審判者", "吟遊詩人",
+                          "女吟遊詩人" });
+    mixed *fourth_parent = ({ 4054, 4058, 4059, 4055, 4057, 4056,
+                              4066, 4071, 4072, 4067, 4070, 4068,
+                              4069 });
+    for (int i = 0; i < sizeof(fourth); i++) {
+        mapping def = all[fourth[i]];
+        ASSERT(def);
+        ASSERT_EQ(4, def["tier"]);
+        ASSERT_EQ(fourth_zh[i], def["name_zh"]);
+        ASSERT_EQ(fourth_parent[i], def["parent"]);
+        ASSERT_EQ(275, def["max_base_level"]);
+        ASSERT_EQ(70, def["max_job_level"]);
+        ASSERT_EQ(130, def["max_stat"]);
+        ASSERT_EQ(100, def["max_trait_stat"]);
+        ASSERT(sizeof(def["weapon_subtypes"]) > 0);
+    }
+    ASSERT_EQ(4252, job_d->query_job("Dragon_Knight")["id"]);
+    ASSERT_EQ(4252, job_d->query_job("Job_Dragon_Knight")["id"]);
+    ASSERT_EQ(4256, job_d->query_job("樞機主教")["id"]);
+    ASSERT_EQ(275, job_d->query_max_base_level_for(4252));
+    ASSERT_EQ(70, job_d->query_max_job_level(4256));
+    ASSERT_EQ(100, job_d->query_max_trait_stat(4252));
+    ASSERT_EQ(0, job_d->query_max_trait_stat(4054));
+    ASSERT_EQ(6, sizeof(job_d->trait_stat_names()));
+    ASSERT_EQ(0, job_d->trait_points_for_job_level(4054, 70));
+    ASSERT_EQ(70, job_d->trait_points_for_job_level(4252, 70));
+    ASSERT_EQ(70, job_d->trait_points_for_job_level(4252, 99));
+    ASSERT_EQ(20000, job_d->job_exp_next(4252, 1));
+    ASSERT(job_d->job_exp_next(4252, 69) > 0);
+    ASSERT_EQ(0, job_d->job_exp_next(4252, 70));
+    // 四轉需求表與條件檢查
+    mapping freq = job_d->query_fourth_job_requirement(4252);
+    ASSERT_EQ(4054, freq["from"]);
+    ASSERT_EQ(200, freq["base_level"]);
+    ASSERT_EQ(70, freq["job_level"]);
+    ASSERT_EQ("confirm", freq["trial"]);
+    ASSERT_EQ("龍騎士", freq["name_zh"]);
+    ASSERT_EQ("盧恩騎士", freq["from_name_zh"]);
+    ASSERT_EQ(0, job_d->query_fourth_job_requirement(4054));
+    ASSERT_EQ(0, job_d->check_fourth_job(4054, 4252, 200, 70));
+    ASSERT_EQ(1, job_d->check_fourth_job(4057, 4252, 200, 70));
+    ASSERT_EQ(2, job_d->check_fourth_job(4054, 4252, 199, 70));
+    ASSERT_EQ(3, job_d->check_fourth_job(4054, 4252, 200, 69));
+    ASSERT_EQ(4, job_d->check_fourth_job(4054, 4057, 200, 70));
+    ASSERT_EQ(1, job_d->can_change(4057, 4256, 200, 70));
+    ASSERT_EQ(1, job_d->can_change(4069, 4264, 200, 70));
+
+    // ---- 轉生進階系：id/繁中名/類別/上限/base_job ----
+    mixed *upper = ({ 4001, 4002, 4003, 4004, 4005, 4006, 4007,
+                      4008, 4009, 4010, 4011, 4012, 4013, 4015,
+                      4016, 4017, 4018, 4019, 4020, 4021 });
+    mixed *upper_zh = ({ "進階初心者", "進階劍士", "進階法師",
+                         "進階弓箭手", "進階服事", "進階商人",
+                         "進階盜賊", "騎士領主", "神官", "超魔導師",
+                         "神工匠", "神射手", "十字刺客",
+                         "聖殿十字軍", "武術宗師", "智者",
+                         "神行太保", "創造者", "搞笑藝人",
+                         "冷豔舞姬" });
+    for (int i = 0; i < sizeof(upper); i++) {
+        mapping def = all[upper[i]];
+        ASSERT(def);
+        ASSERT_EQ(upper_zh[i], def["name_zh"]);
+        ASSERT_EQ("Upper", def["class_type"]);
+        ASSERT_EQ(99, def["max_base_level"]);
+        ASSERT_EQ(99, def["max_stat"]);
+        ASSERT_EQ(0, def["expanded"]);
+    }
+    ASSERT_EQ(10, all[4001]["max_job_level"]);
+    ASSERT_EQ(50, all[4002]["max_job_level"]);
+    ASSERT_EQ(70, all[4008]["max_job_level"]);  // 進階二轉上限 70
+    ASSERT_EQ(7, all[4008]["base_job"]);
+    ASSERT_EQ(4002, all[4008]["parent"]);
+    ASSERT_EQ(4001, all[4002]["parent"]);
+    ASSERT_EQ(4008, job_d->query_upper_job(7));
+    ASSERT_EQ(4021, job_d->query_upper_job(20));
+    ASSERT_EQ(-1, job_d->query_upper_job(1));
+    ASSERT_EQ("Upper", job_d->query_class_type(4008));
+    ASSERT_EQ("Normal", job_d->query_class_type(7));
+    ASSERT_EQ(4008, job_d->query_job("Lord_Knight")["id"]);
+    ASSERT_EQ(4008, job_d->query_job("Job_Lord_Knight")["id"]);
+    ASSERT_EQ(4008, job_d->query_job("騎士領主")["id"]);
+    ASSERT_EQ(4002, job_d->query_job("High_Swordsman")["id"]);
+    // 進階轉職鏈：進階初心者 Job10 -> 進階一轉 Job40 -> 進階
+    // 二轉 99/50 -> 三轉（base_job 對映）
+    ASSERT_EQ(0, job_d->can_change(4001, 4002, 1, 9));
+    ASSERT_EQ(1, job_d->can_change(4001, 4002, 1, 10));
+    ASSERT_EQ(0, job_d->can_change(4002, 4008, 99, 39));
+    ASSERT_EQ(1, job_d->can_change(4002, 4008, 99, 40));
+    ASSERT_EQ(1, job_d->can_change(4002, 4015, 99, 40));
+    ASSERT_EQ(0, job_d->can_change(4002, 4009, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(4008, 4054, 99, 50));
+    ASSERT_EQ(0, job_d->can_change(4008, 4054, 99, 49));
+    ASSERT_EQ(0, job_d->can_change(4009, 4054, 99, 50));
+    ASSERT_EQ(1, sizeof(job_d->query_next_jobs(4008)));
+    ASSERT_EQ(4054, job_d->query_next_jobs(4008)[0]);
+    ASSERT_EQ(0, job_d->check_third_job(4008, 4054, 99, 50));
+    ASSERT_EQ(1, job_d->check_third_job(4009, 4054, 99, 50));
+    ASSERT(job_d->max_hp(4008, 99, 50) > job_d->max_hp(7, 99, 50));
+
+    // ---- 轉生條件與流程（std/char apply_rebirth）----
+    mapping rreq2 = job_d->rebirth_requirements();
+    ASSERT_EQ(99, rreq2["base_level"]);
+    ASSERT_EQ(50, rreq2["job_level"]);
+    ASSERT_EQ(52, rreq2["stat_point_bonus"]);
+    ASSERT_EQ(4001, rreq2["target"]);
+    ASSERT_EQ(0, job_d->check_rebirth(7, 99, 50));
+    ASSERT_EQ(0, job_d->check_rebirth(20, 99, 50));
+    ASSERT_EQ(1, job_d->check_rebirth(1, 99, 50));   // 一轉不可
+    ASSERT_EQ(1, job_d->check_rebirth(4008, 99, 70)); // 已進階
+    ASSERT_EQ(1, job_d->check_rebirth(4030, 99, 50)); // 養子不可
+    ASSERT_EQ(1, job_d->check_rebirth(4211, 175, 60)); // 擴充不可
+    ASSERT_EQ(2, job_d->check_rebirth(7, 98, 50));
+    ASSERT_EQ(3, job_d->check_rebirth(7, 99, 49));
+    object rb = clone_object("/clone/player");
+    rb->setup_char(([ "char_id": 920020, "name": "Reborn",
+                      "hp": 100, "exp": 500, "job_exp": 300,
+                      "job": 7, "level": 99, "job_level": 50,
+                      "str": 80, "stat_points": 3,
+                      "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(0, rb->query_rebirth_count());
+    ASSERT_EQ("Normal", rb->query_char_class());
+    mapping rr = rb->apply_rebirth();
+    ASSERT_EQ(1, rr["ok"]);
+    ASSERT_EQ(7, rr["from"]);
+    ASSERT_EQ(4001, rr["to"]);
+    ASSERT_EQ(52, rr["stat_point_bonus"]);
+    ASSERT_EQ(4001, rb->query_job());
+    ASSERT_EQ(1, rb->query_level());
+    ASSERT_EQ(1, rb->query_job_level());
+    ASSERT_EQ(0, rb->query_base_exp());
+    ASSERT_EQ(0, rb->query_job_exp());
+    ASSERT_EQ(10, rb->query_base_stat("str"));  // 六圍重置基準
+    ASSERT_EQ(52, rb->query_stat_points());
+    ASSERT_EQ("Upper", rb->query_char_class());
+    ASSERT_EQ(1, rb->query_rebirth_count());
+    ASSERT_EQ(7, rb->query_reborn_from());
+    ASSERT_EQ(rb->query_max_hp(), rb->query_hp());  // 重置補滿
+    // 不可重複轉生
+    ASSERT_EQ(0, rb->apply_rebirth()["ok"]);
+    ASSERT_EQ(4, rb->apply_rebirth()["code"]);
+    // 轉生標記持久化往返
+    mapping rb_saved = rb->save_fields();
+    ASSERT_EQ(1, rb_saved["rebirth_count"]);
+    ASSERT_EQ(7, rb_saved["reborn_from"]);
+    ASSERT_EQ("Upper", rb_saved["char_class"]);
+    object rb2 = clone_object("/clone/player");
+    rb2->setup_char(rb_saved + ([ "char_id": 920020,
+                                  "name": "Reborn" ]));
+    ASSERT_EQ(4001, rb2->query_job());
+    ASSERT_EQ(1, rb2->query_rebirth_count());
+    ASSERT_EQ(52, rb2->query_stat_points());
+    // 舊存檔進階職業無標記欄位 -> 由職業補回已轉生
+    object rb3 = clone_object("/clone/player");
+    rb3->setup_char(([ "char_id": 920021, "name": "OldUpper",
+                       "hp": 100, "exp": 0, "job": 4008,
+                       "level": 99, "job_level": 70,
+                       "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(1, rb3->query_rebirth_count());
+    ASSERT_EQ("Upper", rb3->query_char_class());
+    // 條件不足不重置
+    object rb4 = clone_object("/clone/player");
+    rb4->setup_char(([ "char_id": 920022, "name": "NotYet",
+                       "hp": 100, "exp": 0, "job": 7,
+                       "level": 98, "job_level": 50,
+                       "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ(0, rb4->apply_rebirth()["ok"]);
+    ASSERT_EQ(2, rb4->apply_rebirth()["code"]);
+    ASSERT_EQ(7, rb4->query_job());
+    ASSERT_EQ(98, rb4->query_level());
+
+    // ---- 養子系：形狀/素質上限 80/HP 成長縮放 ----
+    mixed *baby = ({ 4023, 4024, 4025, 4026, 4027, 4028, 4029,
+                     4030, 4031, 4032, 4033, 4034, 4035, 4037,
+                     4038, 4039, 4040, 4041, 4042, 4043 });
+    for (int i = 0; i < sizeof(baby); i++) {
+        mapping def = all[baby[i]];
+        ASSERT(def);
+        ASSERT_EQ("Baby", def["class_type"]);
+        ASSERT_EQ(80, def["max_stat"]);
+        ASSERT_EQ(99, def["max_base_level"]);
+    }
+    ASSERT_EQ("養子騎士", all[4030]["name_zh"]);
+    ASSERT_EQ(7, all[4030]["base_job"]);
+    ASSERT_EQ(4030, job_d->query_baby_job(7));
+    ASSERT_EQ(4023, job_d->query_baby_job(0));
+    ASSERT_EQ(4096, job_d->query_baby_job(4054));
+    ASSERT_EQ(0, job_d->stat_cost_for(4030, 80));   // 上限 80
+    ASSERT(job_d->stat_cost_for(4030, 79) > 0);
+    ASSERT(job_d->max_hp(4030, 99, 50) < job_d->max_hp(7, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(4023, 4024, 1, 10));
+    ASSERT_EQ(1, job_d->can_change(4024, 4030, 99, 40));
+    ASSERT_EQ(1, job_d->check_third_job(4030, 4054, 99, 50));
+    // 養子角色：char_class 推導 + 素質夾 80 + 配點上限
+    object bb = clone_object("/clone/player");
+    bb->setup_char(([ "char_id": 920023, "name": "Baby",
+                      "hp": 100, "exp": 0, "job": 4030,
+                      "level": 99, "job_level": 50, "str": 99,
+                      "stat_points": 1000,
+                      "inventory": ([]), "skills": ([]) ]));
+    ASSERT_EQ("Baby", bb->query_char_class());
+    ASSERT_EQ(80, bb->query_base_stat("str"));  // 夾上限
+    ASSERT_EQ(0, bb->query_stat_cost("str"));
+    ASSERT_EQ(0, bb->spend_stat_point("str"));
+
+    // ---- 擴充職業：常數形狀/上限/轉職門檻 ----
+    ASSERT_EQ("跆拳道", all[4046]["name_zh"]);
+    ASSERT_EQ("拳聖", all[4047]["name_zh"]);
+    ASSERT_EQ("靈媒", all[4048]["name_zh"]);
+    ASSERT_EQ("忍者", all[25]["name_zh"]);
+    ASSERT_EQ("影狼", all[4211]["name_zh"]);
+    ASSERT_EQ("朧", all[4212]["name_zh"]);
+    ASSERT_EQ("槍手", all[24]["name_zh"]);
+    ASSERT_EQ("叛亂者", all[4215]["name_zh"]);
+    foreach (mixed id in ({ 4046, 4047, 4048, 25, 4211, 4212,
+                            24, 4215 }))
+        ASSERT_EQ(1, job_d->query_is_expanded(id));
+    ASSERT_EQ(0, job_d->query_is_expanded(7));
+    ASSERT_EQ(99, all[4046]["max_base_level"]);
+    ASSERT_EQ(50, all[4047]["max_job_level"]);
+    ASSERT_EQ(175, all[4211]["max_base_level"]);
+    ASSERT_EQ(60, all[4211]["max_job_level"]);
+    ASSERT_EQ(125, all[4211]["max_stat"]);
+    ASSERT_EQ(175, all[4215]["max_base_level"]);
+    ASSERT_EQ(4046, job_d->query_job("Taekwon")["id"]);
+    ASSERT_EQ(4047, job_d->query_job("Job_Star_Gladiator")["id"]);
+    ASSERT_EQ(4211, job_d->query_job("影狼")["id"]);
+    ASSERT_EQ(4215, job_d->query_job("Rebellion")["id"]);
+    ASSERT(member_array(4046, job_d->query_next_jobs(0)) >= 0);
+    ASSERT(member_array(25, job_d->query_next_jobs(0)) >= 0);
+    ASSERT(member_array(24, job_d->query_next_jobs(0)) >= 0);
+    ASSERT_EQ(1, job_d->can_change(0, 4046, 1, 10));
+    ASSERT_EQ(0, job_d->can_change(0, 4046, 1, 9));
+    ASSERT_EQ(0, job_d->can_change(4046, 4047, 99, 49));
+    ASSERT_EQ(1, job_d->can_change(4046, 4047, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(4046, 4048, 99, 50));
+    ASSERT_EQ(0, job_d->can_change(25, 4211, 98, 50));
+    ASSERT_EQ(1, job_d->can_change(25, 4211, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(25, 4212, 99, 50));
+    ASSERT_EQ(1, job_d->can_change(24, 4215, 99, 50));
+    ASSERT_EQ(0, job_d->can_change(24, 4211, 99, 50));
+    mapping ereq = job_d->query_expanded_job_requirement(4211);
+    ASSERT_EQ(25, ereq["from"]);
+    ASSERT_EQ(99, ereq["base_level"]);
+    ASSERT_EQ(50, ereq["job_level"]);
+    ASSERT_EQ("影狼", ereq["name_zh"]);
+    ASSERT_EQ("忍者", ereq["from_name_zh"]);
+    ASSERT_EQ(0, job_d->query_expanded_job_requirement(7));
+    ASSERT_EQ(0, job_d->check_expanded_job(25, 4211, 99, 50));
+    ASSERT_EQ(1, job_d->check_expanded_job(24, 4211, 99, 50));
+    ASSERT_EQ(2, job_d->check_expanded_job(25, 4211, 98, 50));
+    ASSERT_EQ(3, job_d->check_expanded_job(4046, 4047, 99, 49));
+    ASSERT_EQ(4, job_d->check_expanded_job(0, 7, 99, 50));
+    // 影狼可越 99 級（上限 175）、素質可配至 125
+    object kg = clone_object("/clone/player");
+    kg->setup_char(([ "char_id": 920024, "name": "Kagerou",
+                      "hp": 100, "exp": 0, "job": 4211,
+                      "level": 99, "job_level": 1,
+                      "inventory": ([]), "skills": ([]) ]));
+    t = kg->gain_exp(job_d->base_exp_next(99), 0);
+    ASSERT_EQ(100, t["level"]);
+    ASSERT(job_d->stat_cost_for(4211, 124) > 0);
+    ASSERT_EQ(0, job_d->stat_cost_for(4211, 125));
+    // set_job 同步 char_class（進階/養子/一般）
+    ASSERT_EQ(1, kg->set_job(4030));
+    ASSERT_EQ("Baby", kg->query_char_class());
+    ASSERT_EQ(1, kg->set_job(4008));
+    ASSERT_EQ("Upper", kg->query_char_class());
+    ASSERT_EQ(1, kg->set_job(7));
+    ASSERT_EQ("Normal", kg->query_char_class());
+
+    // ---- 養子三轉/靈魂使者骨架 id 校準（override 別名層）----
+    ASSERT_EQ(14, sizeof(job_d->skeleton_job_ids()));
+    ASSERT_EQ(1, job_d->is_skeleton_job(4096));
+    ASSERT_EQ(1, job_d->is_skeleton_job("Spirit_Handler"));
+    ASSERT_EQ(0, job_d->is_skeleton_job(7));
+    mapping jreport = job_d->job_calibration_report();
+    ASSERT_EQ(14, jreport["total"]);
+    ASSERT_EQ(14, jreport["calibrated"]);
+    ASSERT_EQ(-1, job_d->query_job_id(4996));
+    ASSERT_EQ(4096, job_d->query_job_external_id(4096));
+    // 登記假真 id 4996：對外 id 換真值、canonical 不變、
+    // 真 id 傳入解析回骨架 id、轉職把關同形狀
+    ASSERT_EQ(1, job_d->set_job_id_override(
+        "Baby_Rune_Knight", 4996));
+    ASSERT_EQ(4996, job_d->query_job_id_override(
+        "Baby_Rune_Knight"));
+    ASSERT_EQ(4996, job_d->query_job_external_id(4096));
+    ASSERT_EQ(4996, job_d->query_job_external_id(
+        "Baby_Rune_Knight"));
+    ASSERT_EQ(4096, job_d->query_job_id(4996));
+    ASSERT_EQ(4096, job_d->query_job(4996)["id"]);
+    ASSERT_EQ(4996, job_d->query_job(4996)["external_id"]);
+    ASSERT_EQ(4096, job_d->query_job(4996)["skeleton_id"]);
+    ASSERT_EQ(1, job_d->can_change(4030, 4996, 99, 50));
+    ASSERT_EQ(4096, job_d->query_baby_job(4054));
+    ASSERT_EQ(112, sizeof(job_d->query_all()));
+    // 衝突偵測：撞既有職業/他人 override/非骨架職業回 0
+    ASSERT_EQ(0, job_d->set_job_id_override(
+        "Baby_Arch_Bishop", 4996));
+    ASSERT_EQ(0, job_d->set_job_id_override(
+        "Baby_Arch_Bishop", 4054));
+    ASSERT_EQ(0, job_d->set_job_id_override("Knight", 4997));
+    ASSERT(job_d->job_calibration_report()["conflict_count"] >= 2);
+    // 批量校準（匯入列形狀）+ 持久形狀往返
+    mapping jcalib = job_d->calibrate_job_ids(({
+        ([ "Id": 4998, "Name": "Baby_Warlock" ]),
+        ([ "Id": 4998, "Name": "Baby_Warlock" ]),
+        ([ "Id": 4098, "Name": "Baby_Ranger" ]),
+        ([ "Id": 7, "Name": "Knight" ]) }));
+    ASSERT_EQ(3, jcalib["scanned"]);
+    ASSERT_EQ(1, jcalib["calibrated"]);
+    ASSERT_EQ(1, jcalib["already"]);
+    ASSERT_EQ(4998, job_d->query_job_external_id(4097));
+    mapping jtable = job_d->job_id_override_table();
+    ASSERT_EQ(1, jtable["version"]);
+    ASSERT_EQ(4996, jtable["overrides"]["Baby_Rune_Knight"]);
+    ASSERT_EQ(4096, jtable["skeleton"]["Baby_Rune_Knight"]);
+    mapping jloaded = job_d->load_job_id_override_table(jtable);
+    ASSERT_EQ(1, jloaded["ok"]);
+    ASSERT(jloaded["applied"] >= 2);
+    jreport = job_d->job_calibration_report();
+    int baby_rk_calibrated = 0;
+    foreach (mixed entry in jreport["entries"])
+        if (entry["aegis"] == "Baby_Rune_Knight") {
+            ASSERT_EQ(4096, entry["skeleton_id"]);
+            ASSERT_EQ(4996, entry["current_id"]);
+            baby_rk_calibrated =
+                entry["status"] == "calibrated";
+        }
+    ASSERT_EQ(1, baby_rk_calibrated);
+    // 清除還原，不污染其他測試
+    ASSERT_EQ(1, job_d->set_job_id_override(
+        "Baby_Rune_Knight", 0));
+    ASSERT_EQ(1, job_d->set_job_id_override("Baby_Warlock", 0));
+    ASSERT_EQ(4096, job_d->query_job_external_id(4096));
+    ASSERT_EQ(-1, job_d->query_job_id(4996));
+}

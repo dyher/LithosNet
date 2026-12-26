@@ -1,0 +1,7 @@
+# Import path is relative to a mounted resource-tree root (root option).
+Body:
+  - Id: 11
+    Name: mounted_own
+Footer:
+  Imports:
+  - Path: import_fixtures/b.yml

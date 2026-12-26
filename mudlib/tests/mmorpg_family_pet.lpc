@@ -1,0 +1,536 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 特性素質 / 超級初心者・召喚師 / 結婚領養 / 寵物坐騎 /
+// script 新指令（本批 C 段）。script 指令以 run_item_script
+// 驅動（同 mmorpg_compat 形狀，結果讀 char script 變數）；
+// 結婚/領養成立走 social_d API（script marriage 對象須在線，
+// 測試玩家未進 map_d，故 script 形狀只驗離線拒絕與查詢/
+// 離婚）。專屬 char_id，結尾離婚/放生/下坐騎清理。
+
+object fp_script_d;
+mapping fp_p;
+
+mapping run_body(string body) {
+    return fp_script_d->run_item_script(0, fp_p,
+        ([ "aegis": "FamilyPet_Test", "script": body ]));
+}
+object make_player(int char_id, string name, int job, int level,
+                   int job_level, string gender) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": char_id,
+                          "name": name, "hp": 500, "max_hp": 500,
+                          "exp": 0, "job": job, "level": level,
+                          "job_level": job_level,
+                          "gender": gender, "zeny": 100000,
+                          "inventory": ([]), "skills": ([]) ]));
+    return player;
+}
+void set_context(object player, int char_id, string name) {
+    fp_p = ([ "ob": player, "char_id": char_id,
+              "account_id": char_id, "name": name,
+              "map": "prontera", "conn": 0, "x": 50, "y": 50 ]);
+}
+
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    object skill_d = load_object("/adm/daemons/skill_d");
+    skill_d->load_yaml("/data/skill_db_sample.yml");
+    skill_d->load_tree_yaml("/data/skill_tree_db_sample.yml");
+    object job_d = load_object("/adm/daemons/job_d");
+    object formula_d = load_object("/adm/daemons/formula_d");
+    object social_d = load_object("/adm/daemons/social_d");
+    object pet_d = load_object("/adm/daemons/pet_d");
+    fp_script_d = load_object("/adm/daemons/script_d");
+
+    // known_commands 全數廣告（439 = 433 + instance_complete）
+    mapping known = fp_script_d->known_commands();
+    ASSERT_EQ(439, sizeof(known));
+    foreach (mixed cmd in ({
+            "getpartnerid", "getchildid", "getmotherid",
+            "getfatherid", "ispartneron", "marriage", "divorce",
+            "adopt", "warppartner", "makepet", "pet",
+            "petcapture", "pethatch", "petfeed", "petreturn",
+            "mounttoggle", "checkmount", "setmount",
+            "hascashmount", "setcashmount", "getpetinfo",
+            "getusers", "getusersname", "isloggedin", "rid2name",
+            "charid2rid", "jobname", "checkcell", "distance",
+            "getmapinfo", "getsavepoint", "getskilllist",
+            "clearitem", "delitem2", "countitem2",
+            "getinventorylist", "checkequipedcard",
+            "getequipcardid", "repairall", "unequip", "equip",
+            "nude", "resetstatus", "resetskill", "statusup",
+            "statusup2", "skillpointcount", "getstatus" }))
+        ASSERT_EQ(1, known[cmd]);
+
+    // ---- 特性素質配點/效果（四轉龍騎士 275/70）----
+    object dk = make_player(940001, "TraitTester", 4252, 275, 70,
+                            "male");
+    set_context(dk, 940001, "TraitTester");
+    mapping vars = dk->query_script_vars();
+    int points0 = dk->query_trait_points();
+    ASSERT(points0 > 0);
+    mapping r = run_body(
+        "FpPow0 = readparam(bPow);" +
+        "FpTraitPt = readparam(bTraitPoint);" +
+        "FpUp = statusup2(bPow, 10);" +
+        "FpPow = readparam(bPow); FpPowVar = Pow;" +
+        "FpTraitPt2 = TraitPoint;" +
+        "FpStatusPt = readparam(bStatusPoint);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, vars["FpPow0"]);
+    ASSERT_EQ(points0, vars["FpTraitPt"]);
+    ASSERT_EQ(10, vars["FpUp"]);
+    ASSERT_EQ(10, vars["FpPow"]);
+    ASSERT_EQ(10, vars["FpPowVar"]);
+    ASSERT_EQ(points0 - 10, vars["FpTraitPt2"]);
+    ASSERT_EQ(dk->query_stat_points(), vars["FpStatusPt"]);
+    ASSERT_EQ(10, dk->query_trait_stat("pow"));
+    // formula_d trait_effects：POW 10 -> attack_pct 5/pow_atk 10；
+    // 全 0 無加成、單調不減（滿值量級見 FORMULAS）
+    mapping fx = formula_d->trait_effects(dk->query_trait_stats());
+    ASSERT_EQ(5, fx["attack_pct"]);
+    ASSERT_EQ(10, fx["pow_atk"]);
+    mapping fx0 = formula_d->trait_effects(([]));
+    ASSERT_EQ(0, fx0["attack_pct"]);
+    ASSERT_EQ(0, fx0["crit"]);
+    // grant_trait_points 外部給點 + statusup 六圍配點
+    int granted = dk->grant_trait_points(5);
+    ASSERT_EQ(points0 - 10 + 5, granted);
+    int str0 = dk->query_base_stat("str");
+    r = run_body("FpStrUp = statusup(bStr, 1);" +
+                 "FpSkillPt = skillpointcount();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["FpStrUp"]);
+    ASSERT_EQ(str0 + 1, dk->query_base_stat("str"));
+    ASSERT_EQ(dk->query_skill_points(), vars["FpSkillPt"]);
+
+    // ---- 超級初心者/召喚師職業與技能樹 ----
+    ASSERT_EQ(23, job_d->query_job_id("Super_Novice"));
+    ASSERT_EQ(4218, job_d->query_job_id("Summoner"));
+    ASSERT_EQ("超級初心者", job_d->query_job(23)["name_zh"]);
+    ASSERT_EQ("召喚師", job_d->query_job(4218)["name_zh"]);
+    // 轉職門檻（can_change 把關真值）：超初 45/10、召喚師 JobLv10
+    ASSERT_EQ(0, job_d->can_change(0, 23, 44, 10));
+    ASSERT_EQ(1, job_d->can_change(0, 23, 45, 10));
+    ASSERT_EQ(0, job_d->can_change(0, 4218, 10, 9));
+    ASSERT_EQ(1, job_d->can_change(0, 4218, 10, 10));
+    // 技能樹：代表技能在樹內、召喚師前置形狀
+    mixed *sn_tree = skill_d->query_job_skills("Super_Novice");
+    int sn_found = 0;
+    foreach (mixed entry in sn_tree)
+        if (entry["name"] == "SN_FALLENEMPIRE") sn_found = 1;
+    ASSERT_EQ(1, sn_found);
+    ASSERT(skill_d->query_tree_entry("Summoner",
+                                     "SU_CN_METEOR"));
+    ASSERT_EQ(2, skill_d->validate_learn("Summoner",
+        "SU_CN_METEOR", ([]), 5, 99, 50));   // 前置未學
+    ASSERT_EQ(0, skill_d->validate_learn("Summoner",
+        "SU_CN_METEOR", ([ "SU_PICKYPECK": 3 ]), 5, 99, 50));
+    // script 常數/職業名查詢
+    r = run_body("FpJobSN = Job_Super_Novice;" +
+                 "FpJobSU = Job_Summoner;" +
+                 "FpJobName$ = jobname(Job_Summoner);" +
+                 "FpWE = WE_CALLPARTNER;");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(23, vars["FpJobSN"]);
+    ASSERT_EQ(4218, vars["FpJobSU"]);
+    ASSERT_EQ("召喚師", vars["FpJobName$"]);
+    ASSERT(vars["FpWE"] > 0);
+
+    // ---- 結婚/領養（social_d 成立 + script 查詢/離婚）----
+    social_d->admin_clear_family(950011);
+    social_d->admin_clear_family(950012);
+    social_d->admin_clear_family(950013);
+    object groom = make_player(950011, "FpGroom", 1, 50, 40,
+                               "male");
+    object bride = make_player(950012, "FpBride", 2, 50, 40,
+                               "female");
+    object child = make_player(950013, "FpChild", 0, 10, 10,
+                               "female");
+    // script marriage 對離線對象拒絕（不假裝成立）
+    set_context(groom, 950011, "FpGroom");
+    mapping gvars = groom->query_script_vars();
+    r = run_body("FpMarryOff = marriage(\"FpBride\");" +
+                 "FpPartner0 = getpartnerid();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, gvars["FpMarryOff"]);
+    ASSERT_EQ(0, gvars["FpPartner0"]);
+    // social_d 求婚/接受成立，script 查詢一致
+    ASSERT_EQ(1, social_d->propose_marriage(groom, bride)["ok"]);
+    ASSERT_EQ(1, social_d->accept_marriage(bride, groom)["ok"]);
+    r = run_body("FpPartner = getpartnerid();" +
+                 "FpPartnerOn = ispartneron();" +
+                 "FpWarpPartner = warppartner();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(950012, gvars["FpPartner"]);
+    ASSERT_EQ(0, gvars["FpPartnerOn"]);   // 測試玩家未進 map_d
+    ASSERT_EQ(0, gvars["FpWarpPartner"]);
+    // 領養：養子職業套用由 script adopt 做，測試走 social_d
+    // 取得 baby_job 後比照套用，驗家庭查詢形狀
+    mapping adopt_r = social_d->adopt_child(groom, child);
+    ASSERT_EQ(1, adopt_r["ok"]);
+    ASSERT_EQ(4023, adopt_r["baby_job"]);
+    child->set_job(adopt_r["baby_job"]);
+    ASSERT_EQ(4023, child->query_job());
+    r = run_body("FpChildId = getchildid();");
+    ASSERT_EQ(950013, gvars["FpChildId"]);
+    set_context(child, 950013, "FpChild");
+    mapping cvars = child->query_script_vars();
+    r = run_body("FpMother = getmotherid();" +
+                 "FpFather = getfatherid();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(950012, cvars["FpMother"]);
+    ASSERT_EQ(950011, cvars["FpFather"]);
+    // script divorce 解除婚姻（子女關係保留）
+    set_context(groom, 950011, "FpGroom");
+    r = run_body("FpDivorce = divorce();" +
+                 "FpPartnerAfter = getpartnerid();" +
+                 "FpChildAfter = getchildid();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, gvars["FpDivorce"]);
+    ASSERT_EQ(0, gvars["FpPartnerAfter"]);
+    ASSERT_EQ(950013, gvars["FpChildAfter"]);
+
+    // ---- 寵物孵化/親密度/坐騎（script 指令真結算）----
+    pet_d->release_pet(940021);
+    pet_d->set_mount(940021, "pecopeco", 0);
+    object keeper = make_player(940021, "FpKeeper", 1, 50, 40,
+                                "male");
+    set_context(keeper, 940021, "FpKeeper");
+    mapping kvars = keeper->query_script_vars();
+    keeper->add_item("Poring_Egg", 1);
+    keeper->add_item("Apple_Juice", 2);
+    r = run_body("FpHatch = pethatch(\"\");" +
+                 "FpPetName$ = getpetinfo(PET_NAME);" +
+                 "FpIntimacy = getpetinfo(PET_INTIMACY);" +
+                 "FpPetOn = pet();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, kvars["FpHatch"]);
+    ASSERT_EQ("波利", kvars["FpPetName$"]);
+    ASSERT_EQ(250, kvars["FpIntimacy"]);
+    ASSERT_EQ(1, kvars["FpPetOn"]);
+    ASSERT_EQ(0, keeper->query_item_count("Poring_Egg"));
+    // 餵食提升親密度、消耗食物
+    r = run_body("FpFeed = petfeed();" +
+                 "FpIntimacy2 = getpetinfo(PET_INTIMACY);");
+    ASSERT_EQ(1, kvars["FpFeed"]);
+    ASSERT_EQ(270, kvars["FpIntimacy2"]);
+    ASSERT_EQ(1, keeper->query_item_count("Apple_Juice"));
+    // 收回回蛋、再 makepet 直接生成（親密度保留）
+    r = run_body("FpReturn = petreturn();" +
+                 "FpPetOff = pet();");
+    ASSERT_EQ(1, kvars["FpReturn"]);
+    ASSERT_EQ(0, kvars["FpPetOff"]);
+    ASSERT_EQ(1, keeper->query_item_count("Poring_Egg"));
+    r = run_body("FpMake = makepet(1002);" +
+                 "FpIntimacy3 = getpetinfo(PET_INTIMACY);" +
+                 "FpEggId = getpetinfo(PET_EGG);");
+    ASSERT_EQ(1, kvars["FpMake"]);
+    ASSERT_EQ(270, kvars["FpIntimacy3"]);
+    ASSERT_EQ(9001, kvars["FpEggId"]);
+    // 坐騎開關/商城坐騎（獅鷲獸）/checkoption 同步
+    r = run_body("FpMount0 = checkmount();" +
+                 "FpMount = setmount(1);" +
+                 "FpMount1 = checkmount();" +
+                 "FpCash0 = hascashmount();" +
+                 "FpCash = setcashmount(1);" +
+                 "FpCash1 = hascashmount();" +
+                 "FpToggle = mounttoggle(\"\");" +
+                 "FpMountOff = checkmount();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, kvars["FpMount0"]);
+    ASSERT_EQ(1, kvars["FpMount"]);
+    ASSERT_EQ(1, kvars["FpMount1"]);
+    ASSERT_EQ(0, kvars["FpCash0"]);
+    ASSERT_EQ(1, kvars["FpCash"]);
+    ASSERT_EQ(1, kvars["FpCash1"]);
+    ASSERT_EQ(0, kvars["FpToggle"]);
+    ASSERT_EQ(0, kvars["FpMountOff"]);
+    // 清理寵物/坐騎紀錄
+    pet_d->release_pet(940021);
+    pet_d->set_mount(940021, "pecopeco", 0);
+
+    // ---- 通用高頻指令（查詢/物品/裝備）----
+    object tester = make_player(940031, "FpTester", 1, 50, 40,
+                                "male");
+    set_context(tester, 940031, "FpTester");
+    mapping tvars = tester->query_script_vars();
+    tester->add_item("Red_Potion", 5);
+    tester->add_item("Sword", 1);
+    r = run_body(
+        "FpDist = distance(10, 10, 13, 14);" +
+        "FpSaveMap$ = getsavepoint(0);" +
+        "FpSaveX = getsavepoint(1);" +
+        "FpUsers = getusers(\"prontera\");" +
+        "FpMapKnown = getmapinfo(\"prontera\", MAPINFO_KNOWN);" +
+        "FpLogged = isloggedin(940031);" +
+        "FpRid$ = rid2name(999999);" +
+        "FpCharRid = charid2rid(\"FpTester\");" +
+        "FpCount2 = countitem2(501, 1, -1, 0, 0, 0, 0, 0);" +
+        "FpDel2 = delitem2(501, 2, 1, -1, 0, 0, 0, 0, 0);" +
+        "FpCountAfter = countitem(501);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(4, tvars["FpDist"]);
+    ASSERT_EQ("prontera", tvars["FpSaveMap$"]);
+    ASSERT_EQ(50, tvars["FpSaveX"]);
+    ASSERT(tvars["FpUsers"] >= 0);
+    ASSERT_EQ(1, tvars["FpMapKnown"]);
+    ASSERT_EQ(0, tvars["FpLogged"]);      // 未進 map_d
+    ASSERT_EQ("", tvars["FpRid$"]);
+    ASSERT_EQ(0, tvars["FpCharRid"]);
+    ASSERT_EQ(5, tvars["FpCount2"]);
+    ASSERT_EQ(1, tvars["FpDel2"]);
+    ASSERT_EQ(3, tvars["FpCountAfter"]);
+    // equip/unequip/nude + 卡片查詢（鑲卡走 item_d）
+    r = run_body("FpEquip = equip(1101);" +
+                 "FpEquiped = getequipisequiped(EQI_HAND_R);" +
+                 "FpCard0 = checkequipedcard(4001);" +
+                 "FpCardId0 = getequipcardid(EQI_HAND_R, 0);");
+    ASSERT_EQ(1, tvars["FpEquip"]);
+    ASSERT_EQ(1, tvars["FpEquiped"]);
+    ASSERT_EQ(0, tvars["FpCard0"]);
+    ASSERT_EQ(0, tvars["FpCardId0"]);
+    tester->add_item("Poring_Card", 1);
+    mapping ins = item_d->insert_card(tester, "Sword",
+                                      "Poring_Card", fp_p);
+    ASSERT_EQ(1, ins["ok"]);
+    r = run_body("FpCard1 = checkequipedcard(4001);" +
+                 "FpCardId1 = getequipcardid(EQI_HAND_R, 0);" +
+                 "FpSkillList = getskilllist();" +
+                 "FpInvList = getinventorylist();" +
+                 "FpStatus0 = getstatus(SC_BLESSING);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, tvars["FpCard1"]);
+    ASSERT_EQ(4001, tvars["FpCardId1"]);
+    ASSERT(tvars["FpSkillList"] >= 0);
+    ASSERT(tvars["FpInvList"] >= 2);
+    r = run_body("FpNude = nude();" +
+                 "FpEquipedAfter = getequipisequiped(EQI_HAND_R);" +
+                 "FpRepair = repairall();" +
+                 "FpClear = clearitem();" +
+                 "FpBagAfter = countitem(501) + countitem(1101);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, tvars["FpNude"]);
+    ASSERT_EQ(0, tvars["FpEquipedAfter"]);
+    ASSERT_EQ(0, tvars["FpRepair"]);
+    ASSERT(tvars["FpClear"] >= 4);
+    ASSERT_EQ(0, tvars["FpBagAfter"]);
+    // getusersname/resetstatus：後端未落地時明確 error，
+    // 不假裝成功（整合後此斷言需同步更新）
+    r = run_body("FpNames = getusersname(.@names$);");
+    if (!r["ok"])
+        ASSERT(strsrch(r["error"], "getusersname") >= 0);
+    r = run_body("FpReset = resetstatus();");
+    if (!r["ok"])
+        ASSERT(strsrch(r["error"], "resetstatus") >= 0);
+
+    // ---- 內容深化批：跟隨/技能觸發/坐騎節奏/結婚技能/喵族 ----
+    pet_d->release_pet(940041);
+    object keeper2 = make_player(940041, "FpKeeper2", 1, 50, 40,
+                                 "male");
+    keeper2->add_item("Poring_Egg", 1);
+    ASSERT_EQ(1, pet_d->hatch(keeper2, "")["ok"]);
+    // follow_step：相鄰 stay、遠距 teleport、中距步進 2 格
+    mapping step = pet_d->follow_step(940041, 50, 50, 51, 50);
+    ASSERT_EQ(1, step["stay"]);
+    step = pet_d->follow_step(940041, 10, 10, 50, 50);
+    ASSERT_EQ(1, step["teleport"]);
+    ASSERT_EQ(51, step["x"]);
+    step = pet_d->follow_step(940041, 45, 50, 50, 50);
+    ASSERT_EQ(47, step["x"]);
+    ASSERT_EQ(2, step["steps"]);
+    // pet_skill_trigger：波利 kill 觸發 loot、attack 不符事件
+    mapping trig = pet_d->pet_skill_trigger(940041, "kill", 0);
+    ASSERT_EQ(1, trig["triggered"]);
+    ASSERT_EQ("loot", trig["effect"]);
+    trig = pet_d->pet_skill_trigger(940041, "attack", 0);
+    ASSERT_EQ(0, trig["triggered"]);
+    ASSERT_EQ("event_mismatch", trig["reason"]);
+    trig = pet_d->pet_skill_trigger(940041, "kill", 9999);
+    ASSERT_EQ(0, trig["triggered"]);   // chance 1000 未中
+    pet_d->release_pet(940041);
+    // 坐騎移動節奏：未騎 150ms/格、大嘴鳥 25% -> 120ms
+    pet_d->set_mount(940041, "pecopeco", 0);
+    mapping plan = pet_d->mount_move_plan(940041, 10);
+    ASSERT_EQ(150, plan["step_ms"]);
+    ASSERT_EQ(1500, plan["duration_ms"]);
+    pet_d->set_mount(940041, "pecopeco", 1);
+    plan = pet_d->mount_move_plan(940041, 10);
+    ASSERT_EQ(120, plan["step_ms"]);
+    ASSERT_EQ(1200, plan["duration_ms"]);
+    ASSERT_EQ(120, pet_d->query_mount(940041)["step_ms"]);
+    pet_d->set_mount(940041, "pecopeco", 0);
+    // 結婚技能 effect family + 分類
+    foreach (mixed we in ({ "WE_MALE", "WE_FEMALE",
+                            "WE_CALLPARTNER", "WE_CALLBABY",
+                            "WE_CALLPARENT" })) {
+        mapping wdef = skill_d->query_by_name(we);
+        ASSERT(wdef);
+        ASSERT_EQ("family", skill_d->query_effect(wdef));
+    }
+    ASSERT_EQ("sp_transfer", skill_d->query_family_effect(
+        skill_d->query_by_name("WE_MALE")));
+    ASSERT_EQ("summon_partner", skill_d->query_family_effect(
+        skill_d->query_by_name("WE_CALLPARTNER")));
+    ASSERT_EQ("summon_children", skill_d->query_family_effect(
+        skill_d->query_by_name("WE_CALLBABY")));
+    ASSERT_EQ("summon_parents", skill_d->query_family_effect(
+        skill_d->query_by_name("WE_CALLPARENT")));
+    // 喵族種族/三系
+    ASSERT_EQ("doram", job_d->query_race(4218));
+    ASSERT_EQ("doram", job_d->query_race(4308));
+    ASSERT_EQ("human", job_d->query_race(1));
+    object doram = make_player(940051, "FpDoram", 4218, 10, 10,
+                               "female");
+    ASSERT_EQ("doram", doram->query_race());
+    ASSERT_EQ(1, doram->query_is_doram());
+    ASSERT(job_d->query_doram_branch("SU_TUNAPARTY"));
+    ASSERT(job_d->query_doram_branch("SU_CN_METEOR"));
+    mapping branch_bonus = job_d->doram_branch_bonus(
+        job_d->query_doram_branch("SU_TUNAPARTY"), 3);
+    ASSERT(branch_bonus);
+    // 特性逐值表：單調 + 滿值量級 + 既有值不變
+    ASSERT_EQ(5, formula_d->trait_value_at("pow", 10,
+                                           "attack_pct"));
+    ASSERT_EQ(50, formula_d->trait_value_at("pow", 100,
+                                            "attack_pct"));
+    ASSERT_EQ(33, formula_d->trait_value_at("crt", 100, "crit"));
+    ASSERT(formula_d->trait_value_at("spl", 50, "magic_pct") <=
+           formula_d->trait_value_at("spl", 51, "magic_pct"));
+    // 養子三轉：4096 養子盧恩騎士、門檻 99/50、素質上限 80
+    mapping baby3 = job_d->query_job(4096);
+    ASSERT(baby3);
+    ASSERT_EQ("Baby", baby3["class_type"]);
+    ASSERT_EQ(80, baby3["max_stat"]);
+    ASSERT_EQ(1, job_d->can_change(4030, 4096, 99, 50));
+    ASSERT_EQ(0, job_d->can_change(4030, 4096, 99, 49));
+    // 靈魂使者技能 id override 校準形狀
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SH_HYUN_ROKS_BREEZE", 5999));
+    ASSERT_EQ(5999, skill_d->query_skill_id("SH_HYUN_ROKS_BREEZE"));
+    ASSERT_EQ("SH_HYUN_ROKS_BREEZE",
+              skill_d->query_skill(5999)["name"]);
+    // 還原骨架序號再清除 override，不污染其他測試
+    ASSERT_EQ(1, skill_d->set_skill_id_override(
+        "SH_HYUN_ROKS_BREEZE", 5445));
+    skill_d->set_skill_id_override("SH_HYUN_ROKS_BREEZE", 0);
+    ASSERT_EQ(5445, skill_d->query_skill_id("SH_HYUN_ROKS_BREEZE"));
+    ASSERT_EQ(0, skill_d->query_skill(5999));
+    // 寵物可被攻擊：max_hp 依親密度、受擊扣親密度、見底逃跑
+    pet_d->release_pet(940061);
+    object keeper3 = make_player(940061, "FpKeeper3", 1, 50, 40,
+                                 "male");
+    keeper3->add_item("Poring_Egg", 1);
+    ASSERT_EQ(1, pet_d->hatch(keeper3, "")["ok"]);
+    ASSERT_EQ(150, pet_d->pet_max_hp(940061));  // 100+250/5
+    // 技能目標合法性：自家寵物友方 ok/敵對拒、他人寵物反之
+    ASSERT_EQ(1, pet_d->pet_skill_target_ok(940061, 940061,
+                                            "heal"));
+    ASSERT_EQ(0, pet_d->pet_skill_target_ok(940061, 940061,
+                                            "damage"));
+    ASSERT_EQ(1, pet_d->pet_skill_target_ok(940062, 940061,
+                                            "damage"));
+    ASSERT_EQ(0, pet_d->pet_skill_target_ok(940062, 940061,
+                                            "support"));
+    ASSERT_EQ(1, pet_d->pet_attack_target_ok(940062, 940061));
+    ASSERT_EQ(0, pet_d->pet_attack_target_ok(940061, 940061));
+    mapping target_check = pet_d->pet_skill_target_check(
+        940061, 940061, "damage");
+    ASSERT_EQ(0, target_check["allowed"]);
+    ASSERT_EQ("own_pet_hostile", target_check["reason"]);
+    ASSERT_EQ("invalid_effect", pet_d->pet_skill_target_check(
+        940062, 940061, "dance")["reason"]);
+    ASSERT_EQ("no_pet", pet_d->pet_skill_target_check(
+        940062, 940099, "damage")["reason"]);
+    mapping hurt = pet_d->pet_hurt(940061, 30, 120);
+    ASSERT_EQ(1, hurt["ok"]);
+    ASSERT_EQ(0, hurt["fled"]);
+    ASSERT_EQ(3, hurt["intimacy_loss"]);
+    ASSERT_EQ(247, pet_d->query_pet(940061)["intimacy"]);
+    // 主人通知結構：一般受擊 kind/訊息/不移除 entity
+    ASSERT_EQ(1, hurt["notify_owner"]);
+    ASSERT_EQ("pet_hurt", hurt["notify"]["kind"]);
+    ASSERT_EQ(940061, hurt["notify"]["to_char_id"]);
+    ASSERT_EQ(30, hurt["notify"]["damage"]);
+    ASSERT_EQ(120, hurt["notify"]["hp_after"]);
+    ASSERT_EQ(150, hurt["max_hp_before"]);
+    ASSERT_EQ(0, hurt["low_hp"]);
+    ASSERT_EQ(0, hurt["should_despawn"]);
+    ASSERT_EQ("hurt", hurt["reason"]);
+    ASSERT(strsrch(hurt["owner_message_zh"], "波利") >= 0);
+    ASSERT(strsrch(hurt["owner_message_zh"], "30") >= 0);
+    hurt = pet_d->pet_hurt(940061, 200, 0);
+    ASSERT_EQ(1, hurt["fled"]);
+    ASSERT_EQ(0, pet_d->has_pet(940061));
+    ASSERT_EQ(0, pet_d->pet_max_hp(940061));
+    // 逃跑通知：kind pet_fled、should_despawn 供 map_d 移除
+    ASSERT_EQ("pet_fled", hurt["notify"]["kind"]);
+    ASSERT_EQ(1, hurt["should_despawn"]);
+    ASSERT_EQ("fled", hurt["reason"]);
+    ASSERT(strsrch(hurt["owner_message_zh"], "逃跑") >= 0);
+    // 逃跑後寵物未啟用，技能目標不合法
+    ASSERT_EQ("inactive", pet_d->pet_skill_target_check(
+        940062, 940061, "damage")["reason"]);
+    pet_d->release_pet(940061);
+    // 低血量警示通知（hp_after <= max_hp/4）
+    pet_d->release_pet(940071);
+    object keeper4 = make_player(940071, "FpKeeper4", 1, 50, 40,
+                                 "male");
+    keeper4->add_item("Poring_Egg", 1);
+    ASSERT_EQ(1, pet_d->hatch(keeper4, "")["ok"]);
+    hurt = pet_d->pet_hurt(940071, 130, 20);
+    ASSERT_EQ(0, hurt["fled"]);
+    ASSERT_EQ(1, hurt["low_hp"]);
+    ASSERT_EQ("pet_hurt_low", hurt["notify"]["kind"]);
+    ASSERT_EQ("hurt_low", hurt["reason"]);
+    ASSERT(strsrch(hurt["owner_message_zh"], "危急") >= 0);
+    pet_d->release_pet(940071);
+    // 改名一次/自動餵食/表演值/進化判定（寵物封包批）
+    pet_d->release_pet(940081);
+    object keeper5 = make_player(940081, "FpKeeper5", 1, 50, 40,
+                                 "female");
+    keeper5->add_item("Poring_Egg", 1);
+    ASSERT_EQ(1, pet_d->hatch(keeper5, "")["ok"]);
+    mapping pet5 = pet_d->query_pet(940081);
+    ASSERT_EQ(0, pet5["renamed"]);
+    ASSERT_EQ(0, pet5["autofeed"]);
+    ASSERT_EQ(1, pet5["level"]);
+    ASSERT_EQ(0, pet5["accessory"]);
+    ASSERT_EQ(1, pet_d->rename_pet(940081, "小波")["ok"]);
+    ASSERT_EQ(1, pet_d->query_pet(940081)["renamed"]);
+    ASSERT_EQ(10, pet_d->rename_pet(940081, "再改")["code"]);
+    ASSERT_EQ("小波", pet_d->query_pet(940081)["name"]);
+    ASSERT_EQ(1, pet_d->set_autofeed(940081, 1)["autofeed"]);
+    ASSERT_EQ(1, pet_d->query_pet(940081)["autofeed"]);
+    ASSERT_EQ(0, pet_d->set_autofeed(940081, 0)["autofeed"]);
+    ASSERT_EQ(6, pet_d->set_autofeed(940099, 1)["code"]);
+    // 表演值：親密度 250 上限 1 恆回 1
+    ASSERT_EQ(1, pet_d->performance_value(940081, 0));
+    ASSERT_EQ(1, pet_d->performance_value(940081, 99));
+    ASSERT_EQ(0, pet_d->performance_value(940099, 0));
+    // 進化：已知蛋無配方 result 3、未知蛋 2、無寵物 1
+    ASSERT_EQ(3, pet_d->evolution_check(940081,
+                                        "Poring_Egg")["result"]);
+    ASSERT_EQ(2, pet_d->evolution_check(940081,
+                                        "Jellopy")["result"]);
+    ASSERT_EQ(1, pet_d->evolution_check(940099,
+                                        "Poring_Egg")["result"]);
+    pet_d->release_pet(940081);
+    // 喵族建角起始地圖 lasagna（account_d 建角後刪除清理）
+    object account_d = load_object("/adm/daemons/account_d");
+    mapping doram_char = account_d->create_char_race(
+        2000001, "FpDoramStart", "doram");
+    ASSERT(doram_char);
+    ASSERT_EQ("lasagna", doram_char["map"]);
+    ASSERT_EQ("lasagna", doram_char["save_map"]);
+    ASSERT_EQ("doram", doram_char["race"]);
+    mixed *chars = account_d->chars_of(2000001);
+    int slot = -1;
+    for (int i = 0; i < sizeof(chars); i++)
+        if (chars[i]["name"] == "FpDoramStart") slot = i;
+    ASSERT(slot >= 0);
+    account_d->delete_char(2000001, slot);
+}

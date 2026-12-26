@@ -1,0 +1,110 @@
+# Sample quest database in rAthena YAML format (Header/Body/Footer).
+# Field names follow rAthena's db/quest_db.yml definitions
+# (Id/Title/TimeLimit/Targets[{Mob,Count,Race,Size,Element,MinLevel,
+# MaxLevel,Location}]/Drops[{Mob,Item,Count,Rate}]); hand-written
+# 6-row sample. Titles are zh-TW display text except quest 7001,
+# whose English title the demo/e2e asserts verbatim. Point
+# resource_d at a real rAthena db/ tree (set_path("quest_db",
+# "/rathena/db/quest_db.yml")) to import the full set through its
+# Footer Imports chain.
+#
+# Rewards is NOT a rAthena quest_db field: in rAthena the npc script
+# grants rewards itself (getitem/getexp/set Zeny after completequest).
+# It is an LPC-config extension here so the quest list packet can show
+# what the script will pay; granting stays in the script, as rAthena.
+Header:
+  Type: QUEST_DB
+  Version: 3
+
+Body:
+  - Id: 7001
+    Title: Poring Trouble
+    Targets:
+      - Mob: PORING
+        Count: 2
+    Drops:
+      # skeleton-deterministic (Rate 10000 = always) so the e2e can
+      # assert the quest drop; real quest_db rates are per-10000 odds
+      - Mob: PORING
+        Item: Blue_Potion
+        Count: 1
+        Rate: 10000
+    Rewards:
+      BaseExp: 300
+      JobExp: 80
+      Zeny: 200
+      Items:
+        - Item: Red_Potion
+          Count: 2
+  - Id: 7002
+    Title: 蠍子威脅
+    TimeLimit: 3600
+    Targets:
+      - Mob: SCORPION
+        Count: 1
+        Location: prontera
+    Drops:
+      - Mob: SCORPION
+        Item: Scorpion's_Tail
+        Count: 1
+        Rate: 5000
+    Rewards:
+      BaseExp: 500
+      Zeny: 300
+  - Id: 7003
+    Title: 植物巡邏
+    Targets:
+      - Race: Plant
+        Count: 3
+      - Mob: SCORPION
+        Count: 1
+        MinLevel: 10
+    Rewards:
+      BaseExp: 100
+  # ---- 繁中委託（委託員 NPC 發放 7004；7005/7006 先備資料）----
+  - Id: 7004
+    Title: 清剿綠棉蟲
+    Targets:
+      - Mob: FABRE
+        Count: 3
+        Location: prt_fild08
+    Rewards:
+      BaseExp: 450
+      JobExp: 120
+      Zeny: 250
+      Items:
+        - Item: Orange_Potion
+          Count: 2
+  - Id: 7005
+    Title: 瘋兔的羽毛
+    Targets:
+      - Mob: LUNATIC
+        Count: 2
+    Drops:
+      - Mob: LUNATIC
+        Item: Feather_Of_Birds
+        Count: 1
+        Rate: 5000
+    Rewards:
+      BaseExp: 350
+      JobExp: 90
+      Zeny: 150
+  - Id: 7006
+    Title: 羅達蛙之患
+    TimeLimit: 7200
+    Targets:
+      - Mob: RODA_FROG
+        Count: 2
+        Location: prt_fild08
+    Rewards:
+      BaseExp: 400
+      JobExp: 100
+      Zeny: 200
+      Items:
+        - Item: Green_Potion
+          Count: 1
+
+Footer:
+  Imports:
+  - Path: db/re/quest_db.yml
+    Mode: Renewal

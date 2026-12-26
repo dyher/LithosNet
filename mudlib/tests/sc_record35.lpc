@@ -1,0 +1,119 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 段C：SC 只記錄 35 項中可真結算者補齊（EDP/DPOISON
+// flat、LHZ_DUN/GLASTHEIM_HIDDEN 條件型 race2、
+// DEADLYINFECT/MTF_MLEATKED 閘門池）；視覺標記與
+// Shadow Chaser 技能名假陽性誠實維持 none。
+// 獨立檔案避免 sc_expand 步數預算溢出。專屬 char_id。
+
+void do_tests() {
+    catch(mmorpg_store_open("accounts", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ])));
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    object script_d = load_object("/adm/daemons/script_d");
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 935201,
+                          "account_id": 935201,
+                          "name": "ScRecordTester", "hp": 500,
+                          "max_hp": 500, "exp": 0, "job": 7,
+                          "level": 42, "job_level": 10,
+                          "zeny": 0, "inventory": ([]),
+                          "skills": ([]) ]));
+    mapping p = ([ "ob": player, "char_id": 935201,
+                   "account_id": 935201,
+                   "name": "ScRecordTester",
+                   "map": "prontera", "conn": 0,
+                   "x": 50, "y": 50 ]);
+    mapping r = script_d->run_item_script(0, p,
+        ([ "aegis": "ScRecord_Test",
+           "script": "sc_start SC_EDP, 60000, 5;" +
+               "sc_start SC_DPOISON, 60000, 1;" +
+               "sc_start2 SC_LHZ_DUN_N1, 60000, 20, 15;" +
+               "sc_start SC_GLASTHEIM_HIDDEN, 60000, 30;" +
+               "sc_start SC_DEADLYINFECT, 60000, 1;" +
+               "sc_start2 SC_MTF_MLEATKED, 60000, 10, 500;" ]));
+    ASSERT_EQ(1, r["ok"]);
+    // EDP renewal：+150+30*5 = +300% attack_rate
+    ASSERT_EQ(300, player->query_status("SC_EDP")["attack_rate"]);
+    // DPOISON：def/def2 x75/100 -> defense_rate -25
+    ASSERT_EQ(-25,
+        player->query_status("SC_DPOISON")["defense_rate"]);
+    ASSERT_EQ(20,
+        player->query_status("SC_LHZ_DUN_N1")["race2_damage"]);
+    ASSERT_EQ(30,
+        player->query_status("SC_GLASTHEIM_HIDDEN")["race2_sub"]);
+    ASSERT_EQ(1,
+        player->query_status("SC_DEADLYINFECT")["spread_debuff"]);
+    ASSERT_EQ(10,
+        player->query_status("SC_MTF_MLEATKED")["autocast_endure"]);
+    // 條件型結算：只對對應 RaceGroups 群組生效
+    mapping bio5 = ([ "race": "DemiHuman",
+                      "race_groups": ({ "BIO5_SWORDMAN_THIEF" }) ]);
+    mapping ogh = ([ "race": "Demon",
+                     "race_groups": ({ "OGH_HIDDEN" }) ]);
+    mapping plain = ([ "race": "Plant", "race_groups": ({}) ]);
+    ASSERT_EQ(20, item_d->query_sc_race2_damage_pct(player, bio5));
+    ASSERT_EQ(0, item_d->query_sc_race2_damage_pct(player, plain));
+    ASSERT_EQ(15, item_d->query_sc_race2_sub_pct(player, bio5));
+    ASSERT_EQ(30, item_d->query_sc_race2_sub_pct(player, ogh));
+    ASSERT_EQ(0, item_d->query_sc_race2_sub_pct(player, plain));
+    // 視覺標記/技能名假陽性誠實維持 none（不灌結算）
+    mapping table = script_d->sc_table();
+    foreach (mixed sc in ({ "SC_HAT_EFFECT", "SC_MOONSTAR",
+            "SC_FATALMENACE", "SC_TRIANGLESHOT",
+            "SC_BOSSMAPINFO", "SC_HALLUCINATION",
+            "SC_ITEMSCRIPT", "SC_REPRODUCE",
+            "SC_ESCAPE", "SC_MAELSTROM" }))
+        ASSERT_EQ("none", table[sc][1]);
+
+    // ---- SC 真結算批（2026-12-26）：只記錄 26 項中
+    // 可真結算 6 項。PUSHCART 移速懲罰（script 路徑
+    // -25 近似）、FEINTBOMB 隱匿閘門、AUTOSHADOWSPELL
+    // MATK（val4 優先/等級乘數同形）、IGNORANCE
+    // 禁施法、SHADOWFORM 禁攻/禁施法/禁道具、
+    // BLOODYLUST 禁施法 + 連動 BERSERK attack。
+    object map_d = load_object("/adm/daemons/map_d");
+    r = script_d->run_item_script(0, p,
+        ([ "aegis": "ScRecord_Test2",
+           "script": "sc_start SC_PUSHCART, 60000, 3;" +
+               "sc_start SC_FEINTBOMB, 60000, 5;" +
+               "sc_start4 SC_AUTOSHADOWSPELL, 60000, 89, 5, 30, 25;" +
+               "sc_start SC_IGNORANCE, 60000, 3;" ]));
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(-25, player->query_status("SC_PUSHCART")
+        ["speed_rate"]);
+    ASSERT_EQ(1, player->query_status("SC_FEINTBOMB")["hide"]);
+    ASSERT_EQ(25, player->query_status("SC_AUTOSHADOWSPELL")
+        ["magic_attack"]);
+    ASSERT_EQ(1, player->query_status("SC_IGNORANCE")
+        ["cast_lock"]);
+    mapping gate = map_d->player_sc_gate(p);
+    ASSERT_EQ(1, gate["hidden"]);
+    ASSERT_EQ(1, gate["no_cast"]);
+    ASSERT_EQ(0, gate["no_attack"]);
+    player->remove_status("SC_FEINTBOMB");
+    player->remove_status("SC_IGNORANCE");
+    r = script_d->run_item_script(0, p,
+        ([ "aegis": "ScRecord_Test3",
+           "script": "sc_start SC_AUTOSHADOWSPELL, 60000, 4;" +
+               "sc_start SC_SHADOWFORM, 60000, 5;" +
+               "sc_start SC_BLOODYLUST, 60000, 3;" ]));
+    ASSERT_EQ(1, r["ok"]);
+    // 無 val4 時等級乘數：5*4=20
+    ASSERT_EQ(20, player->query_status("SC_AUTOSHADOWSPELL")
+        ["magic_attack"]);
+    ASSERT_EQ(1, player->query_status("SC_SHADOWFORM")
+        ["attack_lock"]);
+    ASSERT_EQ(1, player->query_status("SC_BLOODYLUST")
+        ["cast_lock"]);
+    // BLOODYLUST 連動 BERSERK：attack 10*3
+    ASSERT_EQ(30, player->query_status("SC_BERSERK")["attack"]);
+    gate = map_d->player_sc_gate(p);
+    ASSERT_EQ(1, gate["no_attack"]);
+    ASSERT_EQ(1, gate["no_cast"]);
+    ASSERT_EQ(1, gate["no_consume"]);
+    ASSERT_EQ(0, gate["hidden"]);
+    destruct(player);
+}

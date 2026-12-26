@@ -1,0 +1,19 @@
+// 測試 harness 物件：收集 assertion 失敗並計算檢查數。
+// 測試檔繼承 /std/test_assert（macro 見 include/tests.h）。
+
+nosave int num_checks = 0;
+nosave string *failures = ({});
+nosave string current_file = "";
+
+void set_test_file(string file) { current_file = file; }
+string query_test_file() { return current_file; }
+
+void clear_last_error() { num_checks++; }
+
+void record_failure(string msg) {
+    failures += ({ current_file + ": " + msg });
+}
+
+int query_num_checks() { return num_checks; }
+string *query_failures() { return failures; }
+void reset_test_stats() { num_checks = 0; failures = ({}); }

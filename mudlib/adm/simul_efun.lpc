@@ -1,0 +1,11 @@
+// Simulated efun：driver 未提供之 efun 的 LPC 實作。
+
+string void_name(mixed v) { return v ? file_name(v) : "0"; }
+
+object *filter_users(object *list) {
+    return filter(list, (: interactive($1) :));
+}
+
+string capitalize_words(string s) {
+    return implode(map(explode(s, " "), (: capitalize($1) :)), " ");
+}

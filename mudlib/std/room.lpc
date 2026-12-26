@@ -1,0 +1,15 @@
+// Room/地圖基底（ES2 std/ 式）：一個已載入的地圖區域。原生空間
+// 索引（mmorpg_map_load）持有 cell/entity；本物件持有
+// LPC 端 metadata（顯示名稱、來自 npc_d 的 warp 點）。
+string map_name;
+string display_name;
+
+void setup_room(string name, string display) {
+    map_name = name;
+    display_name = display;
+}
+string query_map_name() { return map_name; }
+string query_display_name() { return display_name; }
+mixed *query_warps() {
+    return load_object("/adm/daemons/npc_d")->query_warps(map_name);
+}

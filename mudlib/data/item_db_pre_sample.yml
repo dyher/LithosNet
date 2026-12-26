@@ -1,0 +1,14 @@
+# 覆寫分層範例（pre 層，預設不啟用）：pre 先載、主檔後載，
+# 同 id 以主檔為準——所以下面這筆 501 的 Buy: 999 會被主檔
+# item_db_sample.yml 的 Buy: 10 覆寫，示範「pre 只是墊底」。
+# 啟用方式見 mudlib/conf/README.md。
+Header:
+  Type: ITEM_DB
+  Version: 3
+Body:
+  - Id: 501
+    AegisName: Red_Potion
+    Name: 紅色藥水
+    Type: Healing
+    Buy: 999
+    Weight: 70

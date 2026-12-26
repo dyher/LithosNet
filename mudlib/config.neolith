@@ -1,0 +1,19 @@
+# Neolith-Sharp demo mudlib configuration.
+name : Neolith-Sharp
+mud ip : 127.0.0.1
+port number : 4000
+mudlib directory : .
+master file : /adm/obj/master_demo
+simulated efun file : /adm/simul_efun
+log directory : /log
+include directories : /include
+global include file : <globals.h>
+default fail message : What?
+maximum evaluation cost : 3000000
+maximum call depth : 100
+heartbeat interval : 2
+
+# Legacy commercial-lib compat (GBK sources + dhzg-shape efuns).
+# Demo/test config only; config.mmorpg stays stock.
+source charset : auto
+compat efuns : dhzg

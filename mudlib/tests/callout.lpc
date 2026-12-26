@@ -1,0 +1,15 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+int fired = 0;
+void on_timer(int n) { fired = n; }
+
+void do_tests() {
+    int handle = call_out("on_timer", 0, 7);
+    ASSERT_EQ(1, handle > 0);
+    // 測試框架在單一 event-loop turn 內執行：call_out 稍後才執行。此處只
+    // 檢查註冊與移除。
+    ASSERT_EQ(1, find_call_out("on_timer") >= 0);
+    remove_call_out("on_timer");
+    ASSERT_EQ(-1, find_call_out("on_timer"));
+}

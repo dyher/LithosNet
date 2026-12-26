@@ -1,0 +1,867 @@
+// Inventory mixin (ES2 feature/ style)：逐件裝備實例 + 堆疊物品。
+//
+// 模型（段1 實例化）：
+//   inventory       堆疊物品 aegis -> count（消耗品/材料/卡片/
+//                   彈藥/一般物品；裝備不進此表）
+//   item_instances  裝備實例陣列，每件獨立 mapping：
+//     ([ "uid": 全域唯一序號（account_d alloc_item_uid，
+//               journal meta 持久化不重用）,
+//        "item_id": item_db Id, "aegis": AegisName,
+//        "refine": 0..20, "cards": ({ card aegis, ... }) 上限 4,
+//        "options": ({ ([ "id":, "value":, "param": ]), ... })
+//               附魔/隨機選項（rAthena random option 形狀，
+//               結算表在 item_d option_config，上限 5）,
+//        "broken": 0/1 損壞（不可裝備、無加成，item_d 修復）,
+//        "bound": "none"/"account"/"char" 綁定，
+//        "bound_account": 綁定帳號 id（bound!=none 時）,
+//        "bound_char": 綁定角色 id（bound=="char" 時）,
+//        "expire": 到期 epoch，0 = 不到期（rentitem 形狀） ])
+//   equipment       slot -> uid（穿著中的實例；實例仍在
+//                   item_instances 內，rAthena inventory equip
+//                   flag 形狀，賣出/存倉須先卸下）
+//   equip_bonuses   slot -> bonus entries（衍生，不持久化）
+//   status_effects  sc 名稱 -> effect 紀錄（見 status 段）
+//
+// 相容層（舊 API/舊存檔不遺失）：
+//   query_item_count/query_inventory 合併堆疊+實例計數；
+//   query_equipped/query_equipment 回 aegis（舊形狀），
+//   query_equipped_uid/query_equipment_uids 回 uid；
+//   query_refine/query_cards/set_equip_state 以 aegis 操作
+//   「代表實例」（穿著中優先，否則第一件）。
+//   舊存檔（inventory 裝備計數、equipment slot->aegis、
+//   equip_state aegis->{refine,cards}）在 init_item_instances /
+//   ensure_instances 遷移：每件計數生成一件實例，equip_state
+//   套到代表實例（穿著件優先），equipment 對應到該實例 uid。
+//   新存檔 equip_fields 寫 equipment slot->uid +
+//   item_instances，並附衍生 equip_state/equipment_aegis 供
+//   檢視與舊版部分回讀（載入時以 item_instances 為準，不重複）。
+//
+// 規則（哪類物品實例化、精煉/鑲卡/綁定交易檢查）住 item_d；
+// 本檔只存狀態與遷移。分類需 item_db 已載入，未知 aegis 先以
+// 堆疊存放，item_db 載入後 ensure_instances 懶遷移。
+mapping inventory;        // 堆疊：aegis -> count
+mixed *item_instances;    // 裝備實例陣列（見上）
+int bag_capacity;         // 背包格數（堆疊種類 + 實例件數）
+mapping equipment;        // slot -> uid
+mapping legacy_equipment; // 舊存檔 slot -> aegis（待遷移）
+mapping equip_bonuses;    // slot -> ({ bonus 項目, ... })
+mapping status_effects;   // sc 名稱 -> effect 紀錄
+mapping equip_state;      // 待套用舊狀態 aegis -> ([refine,cards])
+int ensured_item_count;   // ensure_instances 快路徑（item_db 列數）
+
+object item_d() { return load_object("/adm/daemons/item_d"); }
+
+// 逐鍵複製（mapping + ([]) / array + ({}) 在本 driver 不保證
+// 是複本，見 job_d 同註；凡回傳/保存副本一律走這裡）。
+mapping copy_mapping(mapping m) {
+    mapping out = ([]);
+    if (mapp(m))
+        foreach (mixed k in keys(m)) out[k] = m[k];
+    return out;
+}
+mixed *copy_array(mixed *a) {
+    mixed *out = ({});
+    if (arrayp(a))
+        foreach (mixed v in a) out += ({ v });
+    return out;
+}
+
+// 此 aegis 是否逐件實例（item_d 分類：Weapon/Armor 等裝備；
+// Ammo/Card/消耗品堆疊）。item_db 未載入/未知回 0（先堆疊）。
+int is_instance_aegis(string aegis) {
+    if (!aegis || aegis == "") return 0;
+    mapping item = item_d()->query_by_aegis(aegis);
+    return item && item_d()->is_instance_item(item) ? 1 : 0;
+}
+
+string normalize_bound(mixed raw) {
+    if (raw == "account" || raw == 1) return "account";
+    if (raw == "char" || raw == 4) return "char";
+    return "none";
+}
+int bound_code(string bound) {
+    return bound == "account" ? 1 : bound == "char" ? 2 : 0;
+}
+
+// 實例正規化：夾值/丟壞欄位，uid 缺失回 0（呼叫端分配）。
+// cards 可為 aegis 字串或 card item id（轉 aegis）。
+mapping normalize_instance(mapping raw) {
+    if (!mapp(raw)) return 0;
+    string aegis = stringp(raw["aegis"]) ? raw["aegis"] : "";
+    mapping item = aegis != "" ? item_d()->query_by_aegis(aegis) : 0;
+    if (!item && intp(raw["item_id"]) && raw["item_id"])
+        item = item_d()->query_item(raw["item_id"]);
+    if (item) aegis = item["aegis"];
+    if (aegis == "") return 0;
+    int refine = intp(raw["refine"]) ? raw["refine"] : 0;
+    if (refine < 0) refine = 0;
+    if (refine > 20) refine = 20;
+    mixed *cards = ({});
+    if (arrayp(raw["cards"]))
+        foreach (mixed c in raw["cards"]) {
+            if (sizeof(cards) >= 4) break;
+            if (stringp(c) && c != "") cards += ({ c });
+            else if (intp(c) && c) {
+                mapping card = item_d()->query_item(c);
+                if (card) cards += ({ card["aegis"] });
+            }
+        }
+    mixed *options = ({});
+    if (arrayp(raw["options"]))
+        foreach (mixed o in raw["options"]) {
+            if (sizeof(options) >= 5) break;
+            if (!mapp(o)) continue;
+            options += ({ ([ "id": intp(o["id"]) ? o["id"] : 0,
+                             "value": intp(o["value"])
+                                 ? o["value"] : 0,
+                             "param": intp(o["param"])
+                                 ? o["param"] : 0 ]) });
+        }
+    string bound = normalize_bound(raw["bound"]);
+    return ([ "uid": intp(raw["uid"]) ? raw["uid"] : 0,
+              "item_id": item ? item["id"]
+                  : (intp(raw["item_id"]) ? raw["item_id"] : 0),
+              "aegis": aegis,
+              "refine": refine,
+              "cards": cards,
+              "options": options,
+              "broken": raw["broken"] ? 1 : 0,
+              "bound": bound,
+              "bound_account": bound != "none" &&
+                      intp(raw["bound_account"])
+                  ? raw["bound_account"] : 0,
+              "bound_char": bound == "char" &&
+                      intp(raw["bound_char"])
+                  ? raw["bound_char"] : 0,
+              "expire": intp(raw["expire"]) && raw["expire"] > 0
+                  ? raw["expire"] : 0 ]);
+}
+
+mapping copy_instance(mapping inst) {
+    if (!inst) return 0;
+    mapping out = normalize_instance(inst);
+    if (out) out["uid"] = inst["uid"];
+    return out;
+}
+
+int alloc_uid() {
+    return load_object("/adm/daemons/account_d")->alloc_item_uid();
+}
+
+// ---- 初始化 / 遷移 ------------------------------------------------
+
+void init_inventory(mapping saved) {
+    inventory = ([]);
+    if (mapp(saved))
+        foreach (mixed aegis in keys(saved))
+            if (stringp(aegis) && intp(saved[aegis]) &&
+                saved[aegis] > 0)
+                inventory[aegis] = saved[aegis];
+    if (!item_instances) item_instances = ({});
+    ensured_item_count = -1;
+    bag_capacity = 100;
+}
+
+// 從儲存的 char 紀錄還原裝備／狀態。equipment
+// 新形狀 slot->uid 直接採用；舊形狀 slot->aegis 存 legacy 待
+// init_item_instances/ensure_instances 對應到實例。
+void init_equipment(mapping saved_equipment, mapping saved_status) {
+    ensured_item_count = -1;
+    equipment = ([]);
+    legacy_equipment = ([]);
+    equip_bonuses = ([]);
+    if (mapp(saved_equipment))
+        foreach (mixed slot in keys(saved_equipment)) {
+            mixed v = saved_equipment[slot];
+            if (intp(v) && v) equipment[slot] = v;
+            else if (stringp(v) && v != "")
+                legacy_equipment[slot] = v;
+        }
+    status_effects = ([]);
+    if (mapp(saved_status))
+        foreach (mixed name in keys(saved_status)) {
+            mapping e = saved_status[name];
+            if (!mapp(e)) continue;
+            if (e["expires"] && e["expires"] <= time()) continue;
+            status_effects[name] = status_record(e,
+                intp(e["expires"]) ? e["expires"] : 0);
+        }
+}
+
+// 狀態效果可帶的 flat bonus key；item_d 把它們摺進
+// 與裝備 bonus 相同的彙總 pool（STR->attack 等）。
+// 段A 追加百分比池（attack_rate/defense_rate/magic_attack_rate/
+// magic_defense_rate/max_hp_rate/max_sp_rate）：與裝備 bAtkRate/
+// bDefRate/bMatkRate/bMdefRate/bMaxHPrate/bMaxSPrate 同池，
+// item_d 聚合時折算（SC_DEF_RATE/INCREASE_MAXHP 等用）。
+mixed *status_bonus_keys() {
+    return ({ "str", "agi", "vit", "int", "dex", "luk",
+              "attack", "defense", "magic_attack", "magic_defense",
+              "max_hp", "max_sp", "hit", "flee", "critical",
+              "aspd", "speed_rate",
+              "attack_rate", "defense_rate", "magic_attack_rate",
+              "magic_defense_rate", "max_hp_rate", "max_sp_rate",
+              // 對齊尾巴批：經驗/掉寶/治療/SP 消耗/遠攻/暴傷/
+              // 回復/詠唱/延遲/必中池（消費端 map_d/formula_d，
+              // 與裝備同名池同池彙總）
+              "exp_rate", "job_exp_rate", "drop_rate",
+              "heal_power", "use_sp_rate", "long_atk_rate",
+              "crit_atk_rate", "hp_regen_rate", "sp_regen_rate",
+              "cast_rate", "delay_rate",
+              "perfect_hit_add_rate",
+              // 段B 硬控/標記閘門池（非 flat 加成：map_d 行動
+              // 閘門與 script_d 施加閘門消費，>0 即生效；
+              // atk/def_element_code 為 rAthena 屬性碼
+              // Neutral0 Water1 Earth2 Fire3 Wind4 Poison5
+              // Holy6 Dark7 Ghost8 Undead9）
+              "action_lock", "cast_lock", "move_lock",
+              "attack_lock", "hide", "detect_hide",
+              "transform", "no_death_penalty", "debuff_resist",
+              "equip_protect", "ignore_size",
+              "atk_element_code", "def_element_code",
+              "element_resist",
+              // 段C 條件/觸發閘門池：race2_damage/race2_sub
+              // （LHZ_DUN/GLASTHEIM_HIDDEN，item_d 依 mob
+              // RaceGroups 群組消費，val2 為減傷%）、
+              // spread_debuff（DEADLYINFECT 週期傳染）、
+              // autocast_endure（MTF_MLEATKED 受擊霸體，
+              // val1=技能等級、val2=千分比機率）
+              "race2_damage", "race2_sub",
+              "spread_debuff", "autocast_endure" });
+}
+
+// 由 bonus mapping + expiry 建一筆 effect 紀錄，只保留
+// 已知整數 key（只有 attack/defense/max_hp 的舊 save
+// 原樣 round-trip；未知 key 丟棄）。
+mapping status_record(mapping bonus, int expires) {
+    mapping rec = ([ "expires": expires,
+                     "value": bonus && intp(bonus["value"])
+                         ? bonus["value"] : 0,
+                     // sc_start2/sc_start4 的 val2..val4 原樣保留
+                     "value2": bonus && intp(bonus["value2"])
+                         ? bonus["value2"] : 0,
+                     "value3": bonus && intp(bonus["value3"])
+                         ? bonus["value3"] : 0,
+                     "value4": bonus && intp(bonus["value4"])
+                         ? bonus["value4"] : 0 ]);
+    foreach (mixed key in status_bonus_keys())
+        rec[key] = bonus && intp(bonus[key]) ? bonus[key] : 0;
+    return rec;
+}
+
+// 內部：直接放入已正規化實例（uid 衝突時重新分配保唯一）。
+mapping add_instance_raw(mapping inst) {
+    if (!item_instances) item_instances = ({});
+    if (!inst["uid"]) inst["uid"] = alloc_uid();
+    foreach (mixed old in item_instances)
+        if (old["uid"] == inst["uid"]) {
+            inst["uid"] = alloc_uid();
+            break;
+        }
+    item_instances += ({ inst });
+    return inst;
+}
+
+// 新建一件實例進背包；opts 可帶 refine/cards/options/bound/
+// bound_account/bound_char/expire/broken。回實例（live）。
+mapping add_item_instance(string aegis, mapping opts) {
+    mapping raw = ([ "aegis": aegis ]);
+    if (mapp(opts))
+        foreach (mixed k in keys(opts)) raw[k] = opts[k];
+    mapping inst = normalize_instance(raw);
+    if (!inst) return 0;
+    inst["uid"] = 0;   // 新件一律新 uid，不接受外部指定
+    return add_instance_raw(inst);
+}
+
+// 採用既有實例（倉庫領出/地面拾取/交易段2）：保留 uid。
+// uid 與背包既有衝突時重新分配（不應發生，保唯一優先）。
+mapping add_instance(mapping raw) {
+    mapping inst = normalize_instance(raw);
+    if (!inst) return 0;
+    return add_instance_raw(inst);
+}
+
+// 懶遷移：堆疊表裡的裝備計數 -> 實例；待套用 equip_state 套到
+// 代表實例；legacy_equipment slot->aegis 對應 uid。item_db
+// 未載入時分類未知、原樣保留，載入後下次呼叫再遷。
+void ensure_instances() {
+    // 快路徑：item_db 列數未變且無待遷移 legacy/equip_state
+    // 時不重掃（query 路徑高頻呼叫，避免 evaluation 爆量）。
+    // 新裝備進背包走 add_item/add_instance 本身即實例化，
+    // 不依賴 ensure；堆疊表裝備計數只來自舊存檔載入，
+    // init_* 已把 ensured_item_count 歸 -1 強制首掃。
+    if (ensured_item_count >= 0 &&
+        ensured_item_count == item_d()->query_count() &&
+        (!legacy_equipment || !sizeof(legacy_equipment)) &&
+        (!equip_state || !sizeof(equip_state)))
+        return;
+    if (!inventory) inventory = ([]);
+    if (!item_instances) item_instances = ({});
+    if (!equipment) equipment = ([]);
+    if (!legacy_equipment) legacy_equipment = ([]);
+    if (!equip_state) equip_state = ([]);
+    foreach (mixed aegis in keys(inventory)) {
+        if (!is_instance_aegis(aegis)) continue;
+        int count = inventory[aegis];
+        map_delete(inventory, aegis);
+        for (int i = 0; i < count; i++)
+            add_item_instance(aegis, 0);
+    }
+    // 舊 equip_state 套到代表實例：穿著件（legacy slot 指名）
+    // 優先，否則第一件；套用後清除待套用項。
+    foreach (mixed aegis in keys(equip_state)) {
+        mapping inst = 0;
+        foreach (mixed slot in keys(legacy_equipment))
+            if (legacy_equipment[slot] == aegis) {
+                // 穿著件即將對應的第一件同 aegis 實例
+                foreach (mixed cand in item_instances)
+                    if (cand["aegis"] == aegis) { inst = cand; break; }
+            }
+        if (!inst)
+            foreach (mixed cand in item_instances)
+                if (cand["aegis"] == aegis) { inst = cand; break; }
+        if (inst) {
+            inst["refine"] = equip_state[aegis]["refine"];
+            inst["cards"] = copy_array(equip_state[aegis]["cards"]);
+            map_delete(equip_state, aegis);
+        }
+    }
+    foreach (mixed slot in keys(legacy_equipment)) {
+        string aegis = legacy_equipment[slot];
+        mapping inst = 0;
+        foreach (mixed cand in item_instances)
+            if (cand["aegis"] == aegis &&
+                !is_worn_uid(cand["uid"])) {
+                inst = cand;
+                break;
+            }
+        if (!inst)
+            foreach (mixed cand in item_instances)
+                if (cand["aegis"] == aegis) { inst = cand; break; }
+        if (inst) {
+            equipment[slot] = inst["uid"];
+            map_delete(legacy_equipment, slot);
+        }
+    }
+    // 穿著 uid 指向不存在實例（壞存檔）-> 清除欄位
+    foreach (mixed slot in keys(equipment)) {
+        int found = 0;
+        foreach (mixed inst in item_instances)
+            if (inst["uid"] == equipment[slot]) found = 1;
+        if (!found) map_delete(equipment, slot);
+    }
+    ensured_item_count = item_d()->query_count();
+}
+
+// 載入實例並完成舊存檔遷移（std/char setup_char 呼叫，
+// init_inventory/init_equipment/init_equip_state 之後）。
+// saved_instances 為陣列時以它為準（新存檔）；否則由堆疊計數
+// + legacy equipment + equip_state 遷移（舊存檔）。
+void init_item_instances(mixed saved_instances) {
+    item_instances = ({});
+    if (arrayp(saved_instances)) {
+        foreach (mixed raw in saved_instances) {
+            mapping inst = normalize_instance(raw);
+            if (inst) add_instance_raw(inst);
+        }
+        // 新存檔：堆疊表若仍含裝備計數（舊版回寫）視為額外
+        // 件數遷移，不與實例重複計算——inventory 在新存檔只
+        // 含堆疊，故此處計數必為真實額外件。
+        equip_state = ([]);
+    }
+    ensure_instances();
+    prune_expired_instances(time());
+}
+
+// 移除到期實例（expire 形狀結算點：載入/存檔/顯式呼叫）；
+// 回被移除實例陣列。穿著中到期一併卸下欄位。
+mixed *prune_expired_instances(int now) {
+    if (!item_instances) item_instances = ({});
+    mixed *removed = ({});
+    mixed *keep = ({});
+    foreach (mixed inst in item_instances) {
+        if (inst["expire"] && inst["expire"] <= now)
+            removed += ({ inst });
+        else
+            keep += ({ inst });
+    }
+    if (sizeof(removed)) {
+        item_instances = keep;
+        if (equipment)
+            foreach (mixed slot in keys(equipment))
+                foreach (mixed inst in removed)
+                    if (equipment[slot] == inst["uid"])
+                        map_delete(equipment, slot);
+    }
+    return removed;
+}
+
+// ---- 查詢 ----------------------------------------------------------
+
+void set_bag_capacity(int n) { bag_capacity = n; }
+int query_bag_capacity() { return bag_capacity ? bag_capacity : 100; }
+int query_bag_slots() {
+    ensure_instances();
+    return sizeof(inventory) + sizeof(item_instances);
+}
+
+mapping query_instance(int uid) {
+    ensure_instances();
+    foreach (mixed inst in item_instances)
+        if (inst["uid"] == uid) return inst;
+    return 0;
+}
+
+// 全部實例（live 參照陣列；持久化請用 equip_fields 的副本）。
+mixed *query_instances() {
+    ensure_instances();
+    return copy_array(item_instances);
+}
+
+mixed *instances_of(string aegis) {
+    ensure_instances();
+    mixed *out = ({});
+    foreach (mixed inst in item_instances)
+        if (inst["aegis"] == aegis) out += ({ inst });
+    return out;
+}
+
+int is_worn_uid(int uid) {
+    if (!equipment) return 0;
+    foreach (mixed slot in keys(equipment))
+        if (equipment[slot] == uid) return 1;
+    return 0;
+}
+
+mixed *unworn_instances_of(string aegis) {
+    mixed *out = ({});
+    foreach (mixed inst in instances_of(aegis))
+        if (!is_worn_uid(inst["uid"])) out += ({ inst });
+    return out;
+}
+
+// 代表實例：穿著中優先（精煉/鑲卡舊 API 目標），否則第一件。
+mapping preferred_instance(string aegis) {
+    mixed *all = instances_of(aegis);
+    foreach (mixed inst in all)
+        if (is_worn_uid(inst["uid"])) return inst;
+    return sizeof(all) ? all[0] : 0;
+}
+
+// 裝備目標實例：未穿著、未損壞、未到期中精煉最高者優先
+// （封包未指定 uid 時的確定性選擇；指定 uid 走 equip_instance）。
+mapping equip_candidate(string aegis) {
+    mapping best = 0;
+    foreach (mixed inst in instances_of(aegis)) {
+        if (is_worn_uid(inst["uid"]) || inst["broken"]) continue;
+        if (inst["expire"] && inst["expire"] <= time()) continue;
+        if (!best || inst["refine"] > best["refine"]) best = inst;
+    }
+    return best;
+}
+
+int query_item_count(string aegis) {
+    ensure_instances();
+    int n = inventory[aegis] ? inventory[aegis] : 0;
+    foreach (mixed inst in item_instances)
+        if (inst["aegis"] == aegis) n++;
+    return n;
+}
+
+// 合併檢視（堆疊 + 實例計數）：getitemlist/重量等舊讀者用。
+mapping query_inventory() {
+    ensure_instances();
+    mapping out = copy_mapping(inventory);
+    foreach (mixed inst in item_instances)
+        out[inst["aegis"]] =
+            (out[inst["aegis"]] ? out[inst["aegis"]] : 0) + 1;
+    return out;
+}
+
+// 純堆疊表（持久化 inventory 欄位）。
+mapping query_stack_inventory() {
+    ensure_instances();
+    return copy_mapping(inventory);
+}
+
+// Would adding count of aegis fit? 堆疊既有種類永遠可加；
+// 新堆疊需 1 格；裝備每件需 1 格。
+int can_add_item(string aegis, int count) {
+    if (count <= 0) return 0;
+    ensure_instances();
+    if (is_instance_aegis(aegis))
+        return query_bag_slots() + count <= query_bag_capacity();
+    if (inventory[aegis]) return 1;
+    return query_bag_slots() < query_bag_capacity();
+}
+
+int can_add_instance() {
+    return query_bag_slots() < query_bag_capacity();
+}
+
+// 增減物品：裝備逐件生成/移除實例（移除優先未穿著、精煉低者，
+// 穿著件最後且一併清欄位），其餘堆疊增減。回增減後總數。
+int add_item(string aegis, int count) {
+    ensure_instances();
+    if (count > 0 && is_instance_aegis(aegis)) {
+        for (int i = 0; i < count; i++)
+            add_item_instance(aegis, 0);
+        return query_item_count(aegis);
+    }
+    if (count < 0 && sizeof(instances_of(aegis))) {
+        int want = -count;
+        // 先扣堆疊殘量（分類未知時期存入者），再扣實例
+        int stack = inventory[aegis] ? inventory[aegis] : 0;
+        int take_stack = stack < want ? stack : want;
+        if (take_stack) {
+            inventory[aegis] = stack - take_stack;
+            if (!inventory[aegis]) map_delete(inventory, aegis);
+            want -= take_stack;
+        }
+        while (want > 0) {
+            mapping victim = 0;
+            foreach (mixed inst in instances_of(aegis)) {
+                if (is_worn_uid(inst["uid"])) continue;
+                if (!victim || inst["refine"] < victim["refine"])
+                    victim = inst;
+            }
+            if (!victim) victim = preferred_instance(aegis);
+            if (!victim) break;
+            take_instance(victim["uid"]);
+            want--;
+        }
+        return query_item_count(aegis);
+    }
+    inventory[aegis] = (inventory[aegis] ? inventory[aegis] : 0) + count;
+    if (inventory[aegis] <= 0) map_delete(inventory, aegis);
+    return query_item_count(aegis);
+}
+
+// 取出一件實例（自背包移除，穿著中一併清欄位）；查無回 0。
+// 倉庫存入/地面掉落/交易移交用，uid 與全部狀態保留。
+mapping take_instance(int uid) {
+    ensure_instances();
+    for (int i = 0; i < sizeof(item_instances); i++)
+        if (item_instances[i]["uid"] == uid) {
+            mapping inst = item_instances[i];
+            item_instances =
+                item_instances[0..i-1] + item_instances[i+1..];
+            foreach (mixed slot in keys(equipment))
+                if (equipment[slot] == uid)
+                    map_delete(equipment, slot);
+            return inst;
+        }
+    return 0;
+}
+mapping remove_instance(int uid) { return take_instance(uid); }
+
+// 更新實例欄位（refine/cards/options/broken/bound/expire 等，
+// 經正規化）；uid/aegis/item_id 不可改。回更新後實例或 0。
+mapping update_instance(int uid, mapping fields) {
+    mapping inst = query_instance(uid);
+    if (!inst || !mapp(fields)) return 0;
+    mapping raw = copy_mapping(inst);
+    foreach (mixed k in keys(fields)) raw[k] = fields[k];
+    raw["uid"] = uid;
+    raw["aegis"] = inst["aegis"];
+    mapping norm = normalize_instance(raw);
+    if (!norm) return 0;
+    foreach (mixed k in keys(norm)) inst[k] = norm[k];
+    return inst;
+}
+
+// ---- 裝備 slot -------------------------------------------------
+// 只有原始狀態；規則由 item_d->equip/unequip 套用。
+
+mapping query_equipment_uids() {
+    ensure_instances();
+    return copy_mapping(equipment);
+}
+
+// 舊形狀 slot -> aegis。
+mapping query_equipment() {
+    ensure_instances();
+    mapping out = ([]);
+    foreach (mixed slot in keys(equipment)) {
+        mapping inst = query_instance(equipment[slot]);
+        if (inst) out[slot] = inst["aegis"];
+    }
+    foreach (mixed slot in keys(legacy_equipment))
+        if (!out[slot]) out[slot] = legacy_equipment[slot];
+    return out;
+}
+
+int query_equipped_uid(string slot) {
+    ensure_instances();
+    return equipment[slot] ? equipment[slot] : 0;
+}
+
+string query_equipped(string slot) {
+    ensure_instances();
+    if (equipment[slot]) {
+        mapping inst = query_instance(equipment[slot]);
+        if (inst) return inst["aegis"];
+    }
+    return legacy_equipment[slot];
+}
+
+mapping query_equipped_instance(string slot) {
+    int uid = query_equipped_uid(slot);
+    return uid ? query_instance(uid) : 0;
+}
+
+// delequip：刪除穿著實例（清欄位與 bonus 紀錄）；回 1/0。
+int delete_equipped(string slot) {
+    ensure_instances();
+    int uid = equipment[slot] ? equipment[slot] : 0;
+    if (!uid && !legacy_equipment[slot]) return 0;
+    if (uid) take_instance(uid);
+    map_delete(equipment, slot);
+    map_delete(legacy_equipment, slot);
+    if (equip_bonuses) map_delete(equip_bonuses, slot);
+    return 1;
+}
+
+// script 精煉調整（successrefitem 等）：設定穿著實例 refine。
+int set_equipped_refine(string slot, int refine) {
+    mapping inst = query_equipped_instance(slot);
+    if (!inst) return 0;
+    if (refine < 0) refine = 0;
+    if (refine > 20) refine = 20;
+    return update_instance(inst["uid"],
+        ([ "refine": refine ])) ? 1 : 0;
+}
+
+// 把 uid 放進 slot（0 清空）；回傳先前穿戴的 uid。
+int set_equipped_uid(string slot, int uid) {
+    ensure_instances();
+    int old = equipment[slot] ? equipment[slot] : 0;
+    if (uid) equipment[slot] = uid;
+    else map_delete(equipment, slot);
+    map_delete(legacy_equipment, slot);
+    return old;
+}
+
+// 舊 API：以 aegis 穿裝（選 equip_candidate，否則代表實例）；
+// 回先前穿著 aegis。無實例時退回 legacy 記錄（分類未知期）。
+string set_equipped(string slot, string aegis) {
+    ensure_instances();
+    string old = query_equipped(slot);
+    if (!aegis || aegis == "") {
+        map_delete(equipment, slot);
+        map_delete(legacy_equipment, slot);
+        return old;
+    }
+    mapping inst = equip_candidate(aegis);
+    if (!inst) inst = preferred_instance(aegis);
+    if (inst) {
+        equipment[slot] = inst["uid"];
+        map_delete(legacy_equipment, slot);
+    } else {
+        map_delete(equipment, slot);
+        legacy_equipment[slot] = aegis;
+    }
+    return old;
+}
+// 從一個 slot 的 EquipScript 收集的 bonus 項目（script_d）。
+void set_equip_bonuses(string slot, mixed *entries) {
+    if (!equip_bonuses) equip_bonuses = ([]);
+    if (entries && sizeof(entries)) equip_bonuses[slot] = entries;
+    else map_delete(equip_bonuses, slot);
+}
+mixed *query_equip_bonuses(string slot) {
+    return equip_bonuses && equip_bonuses[slot]
+        ? equip_bonuses[slot] : ({});
+}
+mapping query_all_equip_bonuses() {
+    return equip_bonuses ? equip_bonuses : ([]);
+}
+void clear_equip_bonuses() { equip_bonuses = ([]); }
+
+// 把彙總的 max_hp/max_sp bonus 摺進 pool
+// （feature/combat + feature/skill）。item_d 在每次
+// 彙總後呼叫，讓 equip/unequip/狀態變更立即生效，
+// bonus 消失時 hp/sp clamp。
+void sync_pool_bonuses(mapping bonus) {
+    set_bonus_max_hp(bonus["max_hp"] ? bonus["max_hp"] : 0);
+    set_bonus_max_sp(bonus["max_sp"] ? bonus["max_sp"] : 0);
+}
+
+// ---- 狀態效果（sc_start/sc_end 狀態）--------------------------
+
+// 記錄／刷新一個效果。bonus 帶任意
+// status_bonus_keys() key 的 flat delta（script_d 對映 SC 名稱 + val1，skill_d
+// 對映 buff 技能）；expires 是 epoch 秒，0 = 不過期。
+// 重新套用同一 SC 刷新持續時間並取代 delta
+// （不疊加 no stacking，rAthena sc_start 慣例）。
+void apply_status(string name, mapping bonus, int expires) {
+    if (!status_effects) status_effects = ([]);
+    status_effects[name] = status_record(bonus, expires);
+    query_equip_bonus();   // 重新同步 max_hp/max_sp pool
+}
+
+// 移除一個效果；存在時回 1（sc_end）。
+int remove_status(string name) {
+    if (!status_effects || !status_effects[name]) return 0;
+    map_delete(status_effects, name);
+    query_equip_bonus();
+    return 1;
+}
+
+// 丟棄在 `now` 已過期的效果；回傳清掉幾筆。
+// 過期是 lazy 的（讀取時檢查）——沒有 per-effect call_out。
+int prune_status(int now) {
+    if (!status_effects) { status_effects = ([]); return 0; }
+    int n = 0;
+    foreach (mixed name in keys(status_effects)) {
+        int expires = status_effects[name]["expires"];
+        if (expires && expires <= now) {
+            map_delete(status_effects, name);
+            n++;
+        }
+    }
+    return n;
+}
+
+mapping query_status_effects() {
+    prune_status(time());
+    return status_effects;
+}
+
+// 一筆 live effect 紀錄，或 0。
+mapping query_status(string name) {
+    prune_status(time());
+    return status_effects[name];
+}
+
+// 截至 `now` 未過期效果的 flat bonus 總和（explicit
+// clock，讓測試與戰鬥公式能 deterministic 地詢問）。
+mapping query_status_bonus_at(int now) {
+    prune_status(now);
+    mapping bonus = ([]);
+    foreach (mixed key in status_bonus_keys()) bonus[key] = 0;
+    foreach (mixed name in keys(status_effects)) {
+        mapping e = status_effects[name];
+        foreach (mixed key in status_bonus_keys())
+            if (intp(e[key])) bonus[key] += e[key];
+    }
+    return bonus;
+}
+
+mapping query_status_bonus() { return query_status_bonus_at(time()); }
+
+// 戰鬥公式用的裝備 + 狀態 bonus 總和；彙總
+// 規則住在 item_d。
+mapping query_equip_bonus() {
+    return load_object("/adm/daemons/item_d")
+        ->query_equip_bonus(this_object());
+}
+
+// ---- 精煉 / 卡片狀態（規則在 item_d，本檔只存狀態）--------------
+// 舊 equip_state 形狀的相容 API：以 aegis 操作代表實例
+// （穿著中優先）；無實例時存待套用表，實例生成/遷移時套用。
+void init_equip_state(mapping saved) {
+    ensured_item_count = -1;
+    equip_state = ([]);
+    if (!mapp(saved)) return;
+    foreach (mixed aegis in keys(saved)) {
+        mapping st = saved[aegis];
+        if (!stringp(aegis) || !mapp(st)) continue;
+        int refine = intp(st["refine"]) ? st["refine"] : 0;
+        if (refine < 0) refine = 0;
+        if (refine > 20) refine = 20;
+        mixed *cards = ({});
+        if (arrayp(st["cards"]))
+            foreach (mixed c in st["cards"])
+                if (stringp(c) && c != "" && sizeof(cards) < 4)
+                    cards += ({ c });
+        if (refine || sizeof(cards))
+            equip_state[aegis] = ([ "refine": refine,
+                                    "cards": cards ]);
+    }
+    // 已有實例時立即套用（直接呼叫本函式的舊路徑）
+    if (item_instances && sizeof(item_instances))
+        ensure_instances();
+}
+
+mapping query_equip_state(string aegis) {
+    mapping inst = preferred_instance(aegis);
+    if (inst)
+        return ([ "refine": inst["refine"],
+                  "cards": copy_array(inst["cards"]) ]);
+    if (equip_state && mapp(equip_state[aegis]))
+        return ([ "refine": equip_state[aegis]["refine"],
+                  "cards": copy_array(equip_state[aegis]["cards"]) ]);
+    return ([ "refine": 0, "cards": ({}) ]);
+}
+int query_refine(string aegis) {
+    return query_equip_state(aegis)["refine"];
+}
+int query_refine_uid(int uid) {
+    mapping inst = query_instance(uid);
+    return inst ? inst["refine"] : 0;
+}
+mixed *query_cards(string aegis) {
+    return query_equip_state(aegis)["cards"];
+}
+mixed *query_cards_uid(int uid) {
+    mapping inst = query_instance(uid);
+    return inst ? copy_array(inst["cards"]) : ({});
+}
+void set_instance_state(int uid, int refine, mixed *cards) {
+    update_instance(uid, ([ "refine": refine,
+                            "cards": cards ? cards : ({}) ]));
+}
+void set_equip_state(string aegis, int refine, mixed *cards) {
+    mapping inst = preferred_instance(aegis);
+    if (inst) {
+        set_instance_state(inst["uid"], refine, cards);
+        return;
+    }
+    if (!equip_state) equip_state = ([]);
+    if (refine <= 0 && (!cards || !sizeof(cards))) {
+        map_delete(equip_state, aegis);
+        return;
+    }
+    equip_state[aegis] = ([ "refine": refine,
+                            "cards": cards ? copy_array(cards) : ({}) ]);
+}
+void clear_equip_state(string aegis) {
+    mapping inst = preferred_instance(aegis);
+    if (inst) set_instance_state(inst["uid"], 0, ({}));
+    if (equip_state) map_delete(equip_state, aegis);
+}
+// 衍生舊形狀：每 aegis 代表實例的 refine/cards（檢視/相容存檔）。
+mapping query_all_equip_state() {
+    ensure_instances();
+    mapping out = ([]);
+    foreach (mixed aegis in keys(equip_state))
+        out[aegis] = equip_state[aegis];
+    mixed *seen = ({});
+    foreach (mixed inst in item_instances) {
+        if (member_array(inst["aegis"], seen) >= 0) continue;
+        seen += ({ inst["aegis"] });
+        mapping rep = preferred_instance(inst["aegis"]);
+        if (rep && (rep["refine"] || sizeof(rep["cards"])))
+            out[inst["aegis"]] = ([ "refine": rep["refine"],
+                                    "cards": copy_array(rep["cards"]) ]);
+    }
+    return out;
+}
+
+// 要合併進持久化 char 紀錄的欄位（std/char
+// save_fields）；先清掉過期效果／instance。
+mapping equip_fields() {
+    prune_status(time());
+    ensure_instances();
+    prune_expired_instances(time());
+    mixed *instances = ({});
+    foreach (mixed inst in item_instances)
+        instances += ({ copy_instance(inst) });
+    return ([ "equipment": query_equipment_uids(),
+              "equipment_aegis": query_equipment(),
+              "item_instances": instances,
+              "status_effects": status_effects,
+              "equip_state": query_all_equip_state() ]);
+}

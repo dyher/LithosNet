@@ -1,0 +1,34 @@
+// 戰鬥 mixin（ES2 feature/ 式）：玩家與怪物共用的
+// hp/atk/def 狀態。傷害結算本身是原生 mmorpg_combat_batch
+// efun 加 LPC 給的公式參數；本 mixin 只持有狀態。
+int hp;
+int max_hp;          // 基礎 pool；裝備／狀態 bonus 疊加其上
+int bonus_max_hp;
+int attack_power;
+int defense;
+
+void set_combat(int h, int a, int d) {
+    hp = h; max_hp = h; attack_power = a; defense = d;
+}
+int query_hp() { return hp; }
+int query_max_hp() { return max_hp + bonus_max_hp; }
+int query_base_max_hp() { return max_hp; }
+void set_bonus_max_hp(int n) {
+    bonus_max_hp = n;
+    if (hp > query_max_hp()) hp = query_max_hp();
+}
+int query_attack() { return attack_power; }
+int query_defense() { return defense; }
+void set_hp(int h) { hp = h; }
+void set_max_hp(int m) {
+    max_hp = m;
+    if (hp > query_max_hp()) hp = query_max_hp();
+}
+// 回復 amount（npc heal/percentheal），clamp 到 max_hp。
+int heal(int amount) {
+    hp += amount;
+    if (hp > query_max_hp()) hp = query_max_hp();
+    if (hp < 0) hp = 0;
+    return hp;
+}
+int is_dead() { return hp <= 0; }

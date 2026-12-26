@@ -1,0 +1,14 @@
+# Import-engine fixture: own row + Renewal/Prerenewal/missing imports.
+Header:
+  Type: FIXTURE_DB
+  Version: 1
+Body:
+  - Id: 1
+    Name: own
+Footer:
+  Imports:
+  - Path: a.yml
+    Mode: Renewal
+  - Path: b.yml
+    Mode: Prerenewal
+  - Path: missing.yml

@@ -1,0 +1,258 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// MMORPG 原生 efun（MMORPG.md）：空間索引/AOI、A* 路徑、封包 codec、
+// 通用地圖載入、戰鬥批次、poll 驅動 ticks。
+int tick_fires;
+string tick_seen_name;
+int tick_seen_count;
+void on_tick(string name, int count) {
+    tick_fires++;
+    tick_seen_name = name;
+    tick_seen_count = count;
+}
+
+void do_tests() {
+    mmorpg_reset();
+    ASSERT_EQ(1, mmorpg_map_create("prontera", 100, 100, 16));
+    ASSERT_EQ(0, mmorpg_map_create("prontera", 100, 100));
+    ASSERT_EQ(1, mmorpg_entity_add("prontera", 1001, 50, 50, 1)); // 玩家
+    ASSERT_EQ(1, mmorpg_entity_add("prontera", 2001, 53, 54, 2)); // mob，距離 5
+    ASSERT_EQ(1, mmorpg_entity_add("prontera", 2002, 90, 90, 2));
+    ASSERT_EQ(0, mmorpg_entity_add("prontera", 2003, 100, 0));
+    ASSERT_EQ(({ 50, 50, 1 }), mmorpg_entity_pos("prontera", 1001));
+    ASSERT_EQ(0, mmorpg_entity_pos("prontera", 9999));
+
+    // AOI：半徑查詢依距離排序、kind 過濾、排除自己
+    ASSERT_EQ(({ 1001, 2001 }), mmorpg_entities_in_range("prontera", 50, 50, 10));
+    ASSERT_EQ(({ 2001 }), mmorpg_entities_in_range("prontera", 50, 50, 10, 2));
+    ASSERT_EQ(({ 2001 }), mmorpg_aoi("prontera", 1001, 10));
+
+    // 跨 cell 移動，再 diff enter/leave/stay
+    mixed *before = mmorpg_aoi("prontera", 1001, 10);
+    ASSERT_EQ(1, mmorpg_entity_move("prontera", 2002, 51, 50));
+    ASSERT_EQ(1, mmorpg_entity_move("prontera", 2001, 80, 80));
+    mapping d = mmorpg_aoi_diff(before, mmorpg_aoi("prontera", 1001, 10));
+    ASSERT_EQ(({ 2002 }), d["enter"]);
+    ASSERT_EQ(({ 2001 }), d["leave"]);
+    ASSERT_EQ(({}), d["stay"]);
+    ASSERT_EQ(1, mmorpg_entity_remove("prontera", 2002));
+    ASSERT_EQ(0, mmorpg_entity_remove("prontera", 2002));
+    ASSERT_EQ(25, mmorpg_distance2(0, 0, 3, 4));
+
+    // 阻擋 cell、視線、A* 繞過有缺口的牆
+    int y;
+    for (y = 0; y < 100; y++) if (y != 5) mmorpg_map_set_blocked("prontera", 10, y, 1);
+    ASSERT_EQ(1, mmorpg_map_blocked("prontera", 10, 0));
+    ASSERT_EQ(0, mmorpg_map_blocked("prontera", 10, 5));
+    ASSERT_EQ(0, mmorpg_line_of_sight("prontera", 5, 0, 15, 0));
+    ASSERT_EQ(1, mmorpg_line_of_sight("prontera", 5, 5, 15, 5));
+    mixed *path = mmorpg_path("prontera", 5, 0, 15, 0);
+    ASSERT(path != 0);
+    ASSERT_EQ(({ 15, 0 }), path[sizeof(path) - 1]);
+    // 路徑必須穿過缺口 cell
+    int through_gap = 0;
+    foreach (mixed step in path) if (step[0] == 10 && step[1] == 5) through_gap = 1;
+    ASSERT_EQ(1, through_gap);
+    // 完全被牆封住的目標不可達；開放處 diagonal 模式可用
+    mmorpg_map_set_blocked("prontera", 10, 5, 1);
+    ASSERT_EQ(0, mmorpg_path("prontera", 5, 0, 15, 0));
+    mmorpg_map_set_blocked("prontera", 10, 5, 0);
+    ASSERT_EQ(5, sizeof(mmorpg_path("prontera", 20, 20, 25, 25, 1)));
+    ASSERT_EQ(1, mmorpg_map_destroy("prontera"));
+    ASSERT_EQ(0, mmorpg_map_destroy("prontera"));
+
+    // 封包 codec：little/big endian、有號、字串、pad
+    buffer pkt = mmorpg_pack("<HHI", 0x0064, 30, 123456);
+    ASSERT_EQ(8, sizeof(pkt));
+    ASSERT_EQ(({ 0x0064, 30, 123456 }), mmorpg_unpack("<HHI", pkt));
+    ASSERT_EQ(({ -2, 65535 }), mmorpg_unpack(">hH", mmorpg_pack(">hH", -2, 65535)));
+    ASSERT_EQ(({ 7, "hero", -1 }), mmorpg_unpack("<Bzxi", mmorpg_pack("<Bzxi", 7, "hero", -1)));
+    ASSERT(catch(mmorpg_unpack("<I", allocate_buffer(2))));
+
+    // 帶 phase offset 的 XOR key stream 來回轉換
+    buffer enc = mmorpg_xor(pkt, "key", 3);
+    ASSERT(enc != pkt);
+    ASSERT_EQ(pkt, mmorpg_xor(enc, "key", 3));
+
+    // checksum：crc32("123456789") 為標準檢查值
+    ASSERT_EQ(3421780262, mmorpg_crc32("123456789"));
+    ASSERT_EQ(3421780262, mmorpg_checksum("123456789", "crc32"));
+    ASSERT(mmorpg_checksum("abc", "adler32") != mmorpg_checksum("abd", "adler32"));
+    ASSERT(mmorpg_checksum("abc", "fnv1a32") != 0);
+    ASSERT(catch(mmorpg_checksum("abc", "nope")));
+
+    // rAthena 式 framing：cmd + 總長度 + payload、串流切分
+    buffer framed = mmorpg_frame(0x0064, pkt) + mmorpg_frame(0x0065, allocate_buffer(0));
+    mixed *one = mmorpg_unframe(framed);
+    ASSERT_EQ(0x0064, one[0]);
+    ASSERT_EQ(pkt, one[1]);
+    mixed *two = mmorpg_unframe(one[2]);
+    ASSERT_EQ(0x0065, two[0]);
+    ASSERT_EQ(0, sizeof(two[1]));
+    ASSERT_EQ(0, sizeof(two[2]));
+    ASSERT_EQ(0, mmorpg_unframe(allocate_buffer(3))); // 不完整
+
+    // 文字地圖載入：'#'/'~' 預設阻擋、'.' 可走、A* 繞路
+    mapping minfo = mmorpg_map_load("field", ".....\n.###.\n....#\n..~..\n");
+    ASSERT_EQ(5, minfo["width"]);
+    ASSERT_EQ(4, minfo["height"]);
+    ASSERT_EQ(5, minfo["blocked"]);
+    ASSERT_EQ(0, minfo["entities"]);
+    ASSERT_EQ(1, mmorpg_map_blocked("field", 1, 1));
+    ASSERT_EQ(1, mmorpg_map_blocked("field", 2, 3));
+    ASSERT_EQ(0, mmorpg_map_blocked("field", 0, 0));
+    mixed *fpath = mmorpg_path("field", 0, 1, 4, 1);
+    ASSERT(fpath != 0);
+    ASSERT_EQ(({ 4, 1 }), fpath[sizeof(fpath) - 1]);
+    foreach (mixed fstep in fpath)
+        ASSERT_EQ(0, mmorpg_map_blocked("field", fstep[0], fstep[1]));
+    // map_info 追蹤實體；reload 會清除，除非 keep_entities
+    ASSERT_EQ(1, mmorpg_entity_add("field", 7, 0, 0, 1));
+    ASSERT_EQ(1, mmorpg_map_info("field")["entities"]);
+    ASSERT_EQ(5, mmorpg_map_info("field")["width"]);
+    mmorpg_map_load("field", ".....\n.###.\n....#\n..~..\n");
+    ASSERT_EQ(0, mmorpg_map_info("field")["entities"]);
+    ASSERT_EQ(1, mmorpg_entity_add("field", 7, 0, 0, 1));
+    ASSERT_EQ(1, mmorpg_entity_add("field", 8, 4, 3, 1));
+    minfo = mmorpg_map_load("field", "...\n...\n", ([ "keep_entities": 1 ]));
+    ASSERT_EQ(1, minfo["entities"]); // id 8 落在較小地圖之外
+    ASSERT_EQ(({ 0, 0, 1 }), mmorpg_entity_pos("field", 7));
+    // 自訂 blocked_chars；參差列補可走；格式錯誤拋出
+    minfo = mmorpg_map_load("xmap", ".x#\n", ([ "blocked_chars": "x" ]));
+    ASSERT_EQ(1, minfo["blocked"]);
+    ASSERT_EQ(0, mmorpg_map_blocked("xmap", 2, 0));
+    minfo = mmorpg_map_load("ragged", "##\n.\n");
+    ASSERT_EQ(2, minfo["width"]);
+    ASSERT_EQ(2, minfo["height"]);
+    ASSERT_EQ(0, mmorpg_map_blocked("ragged", 1, 1));
+    ASSERT(catch(mmorpg_map_load("bad", "")));
+    ASSERT(catch(mmorpg_map_load("bad", "...", ([ "format": "yaml" ]))));
+    ASSERT(catch(mmorpg_map_load("bad", "...", ([ "bogus": 1 ]))));
+    ASSERT(catch(mmorpg_map_info("no_such_map")));
+
+    // 二進位地圖載入："MMAP" + u16le w/h + 每 cell 一 byte，自動偵測
+    buffer mmap = mmorpg_pack("<BBBBHH" + "BBBBBBBBBBBB",
+        77, 77, 65, 80, 4, 3,
+        0, 1, 0, 0,
+        0, 1, 2, 0,
+        0, 0, 0, 0);
+    minfo = mmorpg_map_load("binmap", mmap);
+    ASSERT_EQ(4, minfo["width"]);
+    ASSERT_EQ(3, minfo["height"]);
+    ASSERT_EQ(3, minfo["blocked"]); // 非零 byte 阻擋
+    mixed *bpath = mmorpg_path("binmap", 0, 0, 3, 0);
+    ASSERT(bpath != 0);
+    int through_bottom = 0;
+    foreach (mixed bstep in bpath) if (bstep[0] == 1 && bstep[1] == 2) through_bottom = 1;
+    ASSERT_EQ(1, through_bottom);
+    // blocked_values：只有列出的 byte 值阻擋
+    minfo = mmorpg_map_load("binmap", mmap, ([ "blocked_values": ({ 2 }) ]));
+    ASSERT_EQ(1, minfo["blocked"]);
+    ASSERT_EQ(0, mmorpg_map_blocked("binmap", 1, 0));
+    ASSERT_EQ(1, mmorpg_map_blocked("binmap", 2, 1));
+    ASSERT(catch(mmorpg_map_load("bad", mmap + allocate_buffer(1)))); // 尾隨多餘
+    ASSERT(catch(mmorpg_map_load("bad", mmap[0..10])));               // 截斷
+    ASSERT(catch(mmorpg_map_load("bad", "XXXX....", ([ "format": "binary" ]))));
+    ASSERT(catch(mmorpg_map_load("bad", mmap, ([ "blocked_values": ({ 300 }) ]))));
+
+    // 戰鬥批次：精確運算、係數、暴擊、min/max 夾限
+    mixed *res = mmorpg_combat_batch(
+        ({ ([ "attacker": 1, "target": 2, "atk": 50, "def": 10, "hp": 100 ]) }));
+    ASSERT_EQ(40, res[0]["damage"]);
+    ASSERT_EQ(0, res[0]["crit"]);
+    ASSERT_EQ(60, res[0]["target_hp_after"]);
+    ASSERT_EQ(0, res[0]["dead"]);
+    ASSERT_EQ(1, res[0]["attacker"]);
+    ASSERT_EQ(2, res[0]["target"]);
+    res = mmorpg_combat_batch(
+        ({ ([ "attacker": 1, "target": 2, "atk": 100, "def": 20, "hp": 1000 ]) }),
+        ([ "base": 10, "atk_factor": 0.5, "def_factor": 0.25 ]));
+    ASSERT_EQ(55, res[0]["damage"]); // 10 + 100*0.5 - 20*0.25
+    res = mmorpg_combat_batch(
+        ({ ([ "target": 2, "atk": 50, "def": 10, "hp": 1000 ]) }),
+        ([ "crit_chance": 100, "crit_factor": 2.0 ]));
+    ASSERT_EQ(1, res[0]["crit"]);
+    ASSERT_EQ(80, res[0]["damage"]);
+    res = mmorpg_combat_batch(
+        ({ ([ "target": 2, "atk": 5, "def": 50, "hp": 1000 ]) }),
+        ([ "min_damage": 3 ]));
+    ASSERT_EQ(3, res[0]["damage"]); // 負 raw 夾到 min_damage
+    res = mmorpg_combat_batch(
+        ({ ([ "target": 2, "atk": 1000, "hp": 1000 ]) }),
+        ([ "max_damage": 99 ]));
+    ASSERT_EQ(99, res[0]["damage"]);
+    // 同一目標：hp 只讀一次，再依序扣除至死亡
+    res = mmorpg_combat_batch(({
+        ([ "attacker": 1, "target": 9, "atk": 20, "hp": 30 ]),
+        ([ "attacker": 1, "target": 9, "atk": 20 ]),
+        ([ "attacker": 1, "target": 9, "atk": 20 ]),
+        ([ "attacker": 1, "target": 10, "atk": 20, "hp": 30 ]),
+    }));
+    ASSERT_EQ(10, res[0]["target_hp_after"]);
+    ASSERT_EQ(0, res[0]["dead"]);
+    ASSERT_EQ(0, res[1]["target_hp_after"]);
+    ASSERT_EQ(1, res[1]["dead"]);
+    ASSERT_EQ(0, res[2]["target_hp_after"]); // 已死亡：維持 0
+    ASSERT_EQ(1, res[2]["dead"]);
+    ASSERT_EQ(10, res[3]["target_hp_after"]); // 其他目標互不影響
+    // 確定性：相同 seed + 輸入 -> 相同結果；新 seed 不同
+    mixed *batch = ({});
+    int bi;
+    for (bi = 0; bi < 10; bi++)
+        batch += ({ ([ "attacker": 1, "target": 100 + bi, "atk": 50, "def": 10, "hp": 10000 ]) });
+    mapping formula = ([ "variance_pct": 20, "crit_chance": 25, "seed": 42 ]);
+    mixed *r1 = mmorpg_combat_batch(batch, formula);
+    mixed *r2 = mmorpg_combat_batch(batch, formula);
+    ASSERT_EQ(r1, r2);
+    mixed *r3 = mmorpg_combat_batch(batch,
+        ([ "variance_pct": 20, "crit_chance": 25, "seed": 43 ]));
+    int differs = 0;
+    for (bi = 0; bi < 10; bi++) if (r1[bi]["damage"] != r3[bi]["damage"]) differs = 1;
+    ASSERT_EQ(1, differs);
+    // 變異維持在 +-20% 區間內（基礎 40，暴擊至多 x1.5）
+    for (bi = 0; bi < 10; bi++) {
+        ASSERT(r1[bi]["damage"] >= 32);
+        ASSERT(r1[bi]["damage"] <= 72);
+    }
+    ASSERT(catch(mmorpg_combat_batch("nope")));
+    ASSERT(catch(mmorpg_combat_batch(({ 42 }))));
+    ASSERT(catch(mmorpg_combat_batch(({ ([ "atk": "x" ]) }))));
+    ASSERT(catch(mmorpg_combat_batch(({}), ([ "crit_chance": 101 ]))));
+    ASSERT(catch(mmorpg_combat_batch(({}), ([ "bogus": 1 ]))));
+
+    // ticks：poll 驅動、delay 0 = 下次 poll 到期、不爆發重觸發
+    tick_fires = 0;
+    ASSERT_EQ(1, mmorpg_tick_register("regen", 60000, this_object(), "on_tick", 0));
+    ASSERT_EQ(1, mmorpg_tick_poll());
+    ASSERT_EQ(1, tick_fires);
+    ASSERT_EQ("regen", tick_seen_name);
+    ASSERT_EQ(1, tick_seen_count);
+    ASSERT_EQ(0, mmorpg_tick_poll()); // 下次到期在 60s 後
+    mixed *ticks = mmorpg_ticks();
+    ASSERT_EQ(1, sizeof(ticks));
+    ASSERT_EQ("regen", ticks[0]["name"]);
+    ASSERT_EQ(60000, ticks[0]["interval_ms"]);
+    ASSERT_EQ(1, ticks[0]["count"]);
+    // 重新註冊會取代並重置計數；pointer 形式也可用
+    ASSERT_EQ(1, mmorpg_tick_register("regen", 60000, (: on_tick :), 0));
+    ASSERT_EQ(1, mmorpg_tick_poll());
+    ASSERT_EQ(2, tick_fires);
+    ASSERT_EQ(1, tick_seen_count);
+    ASSERT_EQ(1, mmorpg_tick_unregister("regen"));
+    ASSERT_EQ(0, mmorpg_tick_unregister("regen"));
+    ASSERT_EQ(0, mmorpg_tick_poll());
+    ASSERT_EQ(0, sizeof(mmorpg_ticks()));
+    // 1ms tick 隨 poll 推進時間重觸發（有界迴圈）
+    ASSERT_EQ(1, mmorpg_tick_register("fast", 1, this_object(), "on_tick", 0));
+    int fired = 0, guard;
+    for (guard = 0; guard < 100000 && fired < 2; guard++) fired += mmorpg_tick_poll();
+    ASSERT(fired >= 2);
+    ASSERT_EQ(1, mmorpg_tick_unregister("fast"));
+    ASSERT(catch(mmorpg_tick_register("bad", 0, this_object(), "on_tick")));
+    ASSERT(catch(mmorpg_tick_register("bad", 1000, this_object(), 42)));
+    ASSERT(catch(mmorpg_tick_register("bad", 1000, 42, "on_tick")));
+
+    mmorpg_reset();
+    ASSERT_EQ(0, sizeof(mmorpg_ticks()));
+}

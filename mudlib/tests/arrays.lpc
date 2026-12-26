@@ -1,0 +1,26 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+void do_tests() {
+    int *arr = ({ 3, 1, 2 });
+    ASSERT_EQ(3, sizeof(arr));
+    ASSERT_EQ(1, arr[1]);
+    arr[1] = 5;
+    ASSERT_EQ(({ 3, 5, 2 }), arr);
+    ASSERT_EQ(({ 2, 3, 5 }), sort_array(arr, 0));
+    ASSERT_EQ(1, member_array(5, arr));
+    ASSERT_EQ(-1, member_array(9, arr));
+    ASSERT_EQ(({ 2, 4, 6 }), map(({ 1, 2, 3 }), (: $1 * 2 :)));
+    ASSERT_EQ(({ 2, 3 }), filter(({ 1, 2, 3 }), (: $1 > 1 :)));
+
+    mapping m = ([ "a" : 1, "b" : 2 ]);
+    ASSERT_EQ(2, sizeof(m));
+    ASSERT_EQ(1, m["a"]);
+    ASSERT_EQ(0, m["zz"]);
+    ASSERT_EQ(1, mapp(m));
+    ASSERT_EQ(({ "a", "b" }), sort_array(keys(m), 0));
+    m["c"] = 3;
+    ASSERT_EQ(3, m["c"]);
+    map_delete(m, "c");
+    ASSERT_EQ(0, m["c"]);
+}

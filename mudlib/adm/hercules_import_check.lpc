@@ -1,0 +1,260 @@
+// Hercules .conf 全量匯入檢查：把 resource_d 指向掛載進
+// mudlib 的 Hercules 樹（root，如 "/hercules"），先逐檔
+// 解析 db/ 與 db/<mode>/ 下全部 .conf（清單由
+// tools/hercules_import.py 寫入 /hercules_manifest.txt，
+// 一行一相對路徑），再以 item_d/mob_d/skill_d/quest_d 的
+// load_conf 載入主要 db 並抽查欄位。解析失敗逐檔明列
+// FAIL 與錯誤訊息，不靜默跳過。
+//
+// 輸出 "[hercules] file <rel> rows=N topkeys=K bytes=B"
+// （rows：單一頂層 list 的筆數，否則 -1）、
+// "[hercules] <db> rows=N indexed=M"、
+// "[hercules] check <name> ok|FAIL ..."，最後以
+// failures 數決定 shutdown exit code。
+
+int failures;
+
+void check(string name, mixed got, mixed want) {
+    if (got == want)
+        write("[hercules] check " + name + " ok (" + got + ")\n");
+    else {
+        failures++;
+        write("[hercules] check " + name + " FAIL got=" + got +
+              " want=" + want + "\n");
+    }
+}
+
+// 欄位普查：rows 頂層欄位名集合，印成一行供文件量化
+// （哪些欄位有對映、哪些丟棄，見 docs/Hercules對照評估.md）
+void field_census(string db, mixed *rows) {
+    mapping seen = ([]);
+    foreach (mixed row in rows)
+        if (mapp(row))
+            foreach (mixed k in keys(row)) seen[k] = 1;
+    write("[hercules] fields " + db + " " +
+          implode(sort_array(keys(seen), 0), ",") + "\n");
+}
+
+// 原始列欄位覆蓋統計：有該欄位的筆數（文件量化用）
+int count_field(mixed *rows, string field) {
+    int n = 0;
+    foreach (mixed row in rows)
+        if (mapp(row) && member_array(field, keys(row)) >= 0) n++;
+    return n;
+}
+
+void run(string root, string mode) {
+    failures = 0;
+    object resource_d = load_object("/adm/daemons/resource_d");
+    resource_d->set_root(root);
+    write("[hercules] root=" + root + " mode=" + mode + "\n");
+
+    // ---- 逐檔全量解析 -------------------------------------------
+    string manifest = read_file("/hercules_manifest.txt");
+    int files = 0, parsed = 0;
+    foreach (mixed rel in explode(manifest, "\n")) {
+        if (!stringp(rel) || rel == "") continue;
+        files++;
+        string path = root + "/" + rel;
+        string data = read_file(path);
+        write("[hercules] file " + rel + " start\n");
+        mixed err;
+        mapping doc;
+        err = catch(doc = resource_d->parse_libconfig(data));
+        if (err) {
+            failures++;
+            write("[hercules] file " + rel + " FAIL " + err + "\n");
+            continue;
+        }
+        parsed++;
+        int rows = -1;
+        if (sizeof(doc) == 1) {
+            mixed only = doc[keys(doc)[0]];
+            if (arrayp(only)) rows = sizeof(only);
+        }
+        write("[hercules] file " + rel + " rows=" + rows +
+              " topkeys=" + sizeof(doc) +
+              " bytes=" + strlen(data) + "\n");
+    }
+    write("[hercules] parse files=" + files + " ok=" + parsed +
+          " failed=" + (files - parsed) + "\n");
+
+    // ---- 主要 db 載入（item/mob 先，quest 的 MobId 解析靠它）----
+    string dbdir = root + "/db/" + mode;
+    write("[hercules] item_db start\n");
+    object item_d = load_object("/adm/daemons/item_d");
+    mixed *item_rows = resource_d->parse_conf_db_file(
+        dbdir + "/item_db.conf", "item_db");
+    field_census("item_db", item_rows);
+    int items = item_d->load_conf_rows(item_rows);
+    write("[hercules] item_db rows=" + items +
+          " indexed=" + item_d->query_count() + "\n");
+
+    write("[hercules] stats item_db script=" +
+          count_field(item_rows, "Script") +
+          " equip_script=" + count_field(item_rows, "OnEquipScript") +
+          " job=" + count_field(item_rows, "Job") +
+          " loc=" + count_field(item_rows, "Loc") +
+          " trade=" + count_field(item_rows, "Trade") +
+          " type=" + count_field(item_rows, "Type") + "\n");
+    write("[hercules] mob_db start\n");
+    object mob_d = load_object("/adm/daemons/mob_d");
+    mixed *mob_rows = resource_d->parse_conf_db_file(
+        dbdir + "/mob_db.conf", "mob_db");
+    field_census("mob_db", mob_rows);
+    int mobs = mob_d->load_conf_rows(mob_rows);
+    write("[hercules] mob_db rows=" + mobs +
+          " indexed=" + mob_d->query_count() + "\n");
+
+    write("[hercules] stats mob_db drops=" +
+          count_field(mob_rows, "Drops") +
+          " mvp_drops=" + count_field(mob_rows, "MvpDrops") +
+          " mode=" + count_field(mob_rows, "Mode") + "\n");
+    write("[hercules] skill_db start\n");
+    object skill_d = load_object("/adm/daemons/skill_d");
+    mixed *skill_rows = resource_d->parse_conf_db_file(
+        dbdir + "/skill_db.conf", "skill_db");
+    field_census("skill_db", skill_rows);
+    int skills = skill_d->load_conf_rows(skill_rows);
+    write("[hercules] skill_db rows=" + skills +
+          " indexed=" + skill_d->query_count() + "\n");
+
+    write("[hercules] stats skill_db skill_type=" +
+          count_field(skill_rows, "SkillType") +
+          " requirements=" + count_field(skill_rows, "Requirements") +
+          " splash=" + count_field(skill_rows, "SplashRange") +
+          " cooldown=" + count_field(skill_rows, "CoolDown") + "\n");
+    write("[hercules] skill_tree start\n");
+    int tree_entries = skill_d->load_tree_conf(
+        dbdir + "/skill_tree.conf");
+    write("[hercules] skill_tree rows=" + tree_entries +
+          " jobs=" + skill_d->query_tree_count() +
+          " entries=" + skill_d->query_tree_entry_count() + "\n");
+
+    write("[hercules] job_db start\n");
+    mapping job_doc = resource_d->parse_libconfig_file(
+        dbdir + "/job_db.conf");
+    write("[hercules] job_db rows=" +
+          (job_doc ? sizeof(job_doc) : 0) + " (parse only)\n");
+
+    write("[hercules] quest_db start\n");
+    object quest_d = load_object("/adm/daemons/quest_d");
+    mixed *quest_rows = resource_d->parse_conf_db_file(
+        root + "/db/quest_db.conf", "quest_db");
+    field_census("quest_db", quest_rows);
+    int quests = quest_d->load_conf_rows(quest_rows);
+    write("[hercules] quest_db rows=" + quests +
+          " indexed=" + quest_d->query_count() + "\n");
+
+    write("[hercules] castle_db start\n");
+    mixed *castles = resource_d->parse_conf_db_file(
+        root + "/db/castle_db.conf", "castle_db");
+    write("[hercules] castle_db rows=" + sizeof(castles) +
+          " (parse only)\n");
+
+    // ---- 抽查（Hercules 值與 rAthena 不同處正是雙相容證據）------
+    mapping potion = item_d->query_item(501);
+    check("item 501 aegis", potion && potion["aegis"], "Red_Potion");
+    check("item 501 name", potion && potion["name"], "Red Potion");
+    check("item 501 buy (Hercules 50, rAthena 10)",
+          potion && potion["buy"], 50);
+    check("item 501 sell (Buy/2 default)", potion && potion["sell"], 25);
+    check("item 501 type", potion && potion["type"], "Healing");
+    check("item 501 script kept",
+          potion && strsrch(potion["script"], "itemheal") >= 0, 1);
+    mapping sword = item_d->query_item(1101);
+    check("item 1101 aegis", sword && sword["aegis"], "Sword");
+    check("item 1101 type", sword && sword["type"], "Weapon");
+    check("item 1101 attack (Atk)", sword && sword["attack"], 25);
+    check("item 1101 slots", sword && sword["slots"], 3);
+    check("item 1101 slot (Loc EQP_WEAPON)",
+          sword && item_d->equip_slot(sword), "Right_Hand");
+    check("item 1101 jobs Swordsman",
+          sword && sword["jobs"]["Swordsman"], 1);
+    check("item 1101 equip_level_min (EquipLv)",
+          sword && sword["equip_level_min"], 2);
+
+    mapping poring = mob_d->query_mob(1002);
+    check("mob 1002 aegis (SpriteName)",
+          poring && poring["aegis"], "PORING");
+    check("mob 1002 name", poring && poring["name"], "Poring");
+    // pre-re 值不同（Hp 50 / Exp 2），抽查依 mode 給期望
+    check("mob 1002 hp (Hercules re 60, rAthena 55)",
+          poring && poring["hp"], mode == "pre-re" ? 50 : 60);
+    check("mob 1002 base_exp (Exp)", poring && poring["base_exp"],
+          mode == "pre-re" ? 2 : 36);
+    check("mob 1002 level (Lv)", poring && poring["level"], 1);
+    check("mob 1002 race (RC_Plant)", poring && poring["race"], "Plant");
+    check("mob 1002 element (Ele_Water)",
+          poring && poring["element"], "Water");
+    check("mob 1002 size", poring && poring["size"], "Medium");
+    check("mob 1002 drops (dup Apple kept)",
+          poring && sizeof(poring["drops"]), 8);
+    check("mob 1002 modes canmove",
+          poring && poring["modes"]["canmove"], 1);
+    check("mob 1002 walk_speed (MoveSpeed)",
+          poring && poring["walk_speed"], 400);
+
+    mapping basic = skill_d->query_by_name("NV_BASIC");
+    check("skill NV_BASIC max_level", basic && basic["max_level"], 9);
+    check("skill NV_BASIC target passive",
+          basic && basic["target_type"], "Passive");
+    mapping bash = skill_d->query_by_name("SM_BASH");
+    check("skill SM_BASH max_level", bash && bash["max_level"], 10);
+    check("skill SM_BASH description",
+          bash && bash["description"], "Bash");
+    check("skill SM_BASH target (SkillType Enemy)",
+          bash && bash["target_type"], "Attack");
+    check("skill SM_BASH sp_cost lv1 (Requirements/SPCost)",
+          bash && skill_d->query_sp_cost_at(bash, 1), 8);
+    check("skill SM_BASH sp_cost lv6",
+          bash && skill_d->query_sp_cost_at(bash, 6), 15);
+    mapping magnum = skill_d->query_by_name("SM_MAGNUM");
+    check("skill SM_MAGNUM target (SkillType Self)",
+          magnum && magnum["target_type"], "Self");
+    check("skill SM_MAGNUM splash (SplashRange)",
+          magnum && skill_d->query_splash_range(magnum), 2);
+    check("skill SM_MAGNUM cooldown (CoolDown)",
+          magnum && magnum["cooldown_ms"],
+          mode == "pre-re" ? 0 : 2000);
+    check("skill SM_MAGNUM element (Ele_Fire)",
+          magnum && magnum["element"], "Fire");
+
+    mapping entry = skill_d->query_tree_entry("Swordman", "SM_MAGNUM");
+    check("tree Swordman SM_MAGNUM max_level",
+          entry && entry["max_level"], 10);
+    check("tree SM_MAGNUM requires SM_BASH",
+          entry && sizeof(entry["requires"]) &&
+          entry["requires"][0]["name"], "SM_BASH");
+    check("tree SM_MAGNUM requires level",
+          entry && sizeof(entry["requires"]) &&
+          entry["requires"][0]["level"], 5);
+    check("tree Swordman inherits NV_BASIC",
+          skill_d->query_tree_entry("Swordman", "NV_BASIC") &&
+          skill_d->query_tree_entry("Swordman", "NV_BASIC")
+              ["max_level"], 9);
+    check("tree Swordman excludes NV_TRICKDEAD",
+          skill_d->query_tree_entry("Swordman", "NV_TRICKDEAD"), 0);
+
+    mapping quest = quest_d->query_quest(1100);
+    check("quest 1100 title (Name)",
+          quest && quest["title"], "Solo at Sphinx Dungeon!");
+    check("quest 1100 target mob_id",
+          quest && sizeof(quest["targets"]) &&
+          quest["targets"][0]["mob_id"], 1178);
+    check("quest 1100 target count",
+          quest && sizeof(quest["targets"]) &&
+          quest["targets"][0]["count"], 20);
+    check("quest 1100 target mob resolved",
+          quest && sizeof(quest["targets"]) &&
+          quest["targets"][0]["mob"], "ZEROM");
+
+    check("castle rows>0", sizeof(castles) > 0, 1);
+    check("castle first id",
+          sizeof(castles) && castles[0]["CastleID"], 1);
+    check("castle first map",
+          sizeof(castles) && castles[0]["MapName"], "prtg_cas01");
+
+    write("[hercules] done failures=" + failures + "\n");
+    shutdown(failures ? 1 : 0);
+}

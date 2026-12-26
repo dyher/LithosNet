@@ -1,0 +1,5 @@
+// Legacy rAthena txt item_db sample (CSV, // comments).
+// Columns: Id,AegisName,Name,Type,Buy,Sell,Weight,Attack,Defense,Range,Slots
+// Field order follows the old rAthena db/item_db.txt format; 2-row sample.
+602,Butterfly_Wing,Butterfly Wing,2,300,150,50,0,0,0,0
+603,Old_Blue_Box,Old Blue Box,2,10000,5000,200,0,0,0,0

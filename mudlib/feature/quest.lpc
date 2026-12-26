@@ -1,0 +1,16 @@
+// 任務狀態 mixin（ES2 feature/ 式）：每角色任務紀錄
+// 以 quest id 為 key，隨角色持久化（std/char
+// save_fields）。規則住在 adm/daemons/quest_d；本 mixin 只
+// 擁有儲存，如 feature/inventory 擁有背包。
+//
+// 紀錄形狀（quest_d 寫它）：
+//   ([ quest_id: ([ "state": "active"|"done",
+//                   "counts": ({ 每個 Targets 項目的擊殺數 }),
+//                   "start": 接任務的 unix 時間 ]) ])
+mapping quests;
+
+void init_quests(mapping saved) {
+    quests = mapp(saved) ? saved : ([]);
+}
+
+mapping query_quests() { return quests ? quests : ([]); }

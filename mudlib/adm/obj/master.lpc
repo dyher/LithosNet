@@ -1,0 +1,9 @@
+// MMORPG 骨架 demo 的 master（config.mmorpg）。
+// 繼承 demo mudlib master；epilog 啟動三個 server。
+
+inherit "/adm/obj/master_demo";
+
+void epilog(int load_empty) {
+    if (load_empty) return;
+    load_object("/adm/boot")->start(0);
+}

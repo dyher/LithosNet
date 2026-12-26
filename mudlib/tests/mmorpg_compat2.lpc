@@ -1,0 +1,418 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 衝刺批段A：真 npc 樹系統類指令（script_d）+ 高頻 SC 擴表。
+// 以 run_item_script 驅動 script 本體、結果讀回 char script
+// 變數（同 mmorpg_compat 形狀）。專屬 char_id/公會名，公會
+// 與郵件/建角於結尾清理，不污染存檔狀態；不載入 npc sample
+// （計數由 mmorpg_resource 斷言）。
+
+object c2_script_d;
+mapping c2_p;
+
+mapping c2_run(string body) {
+    return c2_script_d->run_item_script(0, c2_p,
+        ([ "aegis": "Compat2_Test", "script": body ]));
+}
+object c2_player(int char_id, int account_id, string name,
+                 int job, int level) {
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": char_id,
+                          "account_id": account_id,
+                          "name": name, "hp": 500, "max_hp": 500,
+                          "exp": 0, "job": job, "level": level,
+                          "job_level": 10, "zeny": 100000,
+                          "inventory": ([]),
+                          "skills": ([ "NV_BASIC": 9,
+                                       "SM_BASH": 5 ]) ]));
+    return player;
+}
+mapping c2_context(object player, int char_id, int account_id,
+                   string name) {
+    return ([ "ob": player, "char_id": char_id,
+              "account_id": account_id, "name": name,
+              "map": "prontera", "conn": 0, "x": 50, "y": 50 ]);
+}
+
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    load_object("/adm/daemons/skill_d")
+        ->load_yaml("/data/skill_db_sample.yml");
+    load_object("/adm/daemons/mob_d")
+        ->load_yaml("/data/mob_db_sample.yml");
+    c2_script_d = load_object("/adm/daemons/script_d");
+
+    // known_commands 全數廣告段A 指令
+    mapping known = c2_script_d->known_commands();
+    foreach (mixed cmd in ({ "changelook", "cleanmap",
+            "countstr", "delchar", "getbrokenid", "getcharip",
+            "getequiprandomoption", "getguildalliance",
+            "getguildmember", "gethominfo", "getunittype",
+            "gvgon", "gvgoff", "hommutate", "insertchar",
+            "is_baby", "is_first_cls", "is_function",
+            "itemskill", "mail", "mergeitem", "morphembryo",
+            "npcshopattach", "npcskilleffect", "preg_match",
+            "pushpc", "repair", "resetlvl", "setitemscript",
+            "smonster", "strtol", "traitstatusup2", "warpchar",
+            "charisalpha", "basicskillcheck", "check_riding",
+            "getbaseexp_ratio", "successremovecards",
+            "failedremovecards" }))
+        ASSERT_EQ(1, known[cmd]);
+
+    object player = c2_player(921001, 921001, "Compat2Tester",
+                              7, 42);
+    c2_p = c2_context(player, 921001, 921001, "Compat2Tester");
+    mapping vars = player->query_script_vars();
+    mapping r;
+
+    // ---- 字串類真結算 ----
+    r = c2_run("C2Count = countstr(\"banana\", \"na\");" +
+               "C2Count0 = countstr(\"abc\", \"x\");" +
+               "C2Alpha = charisalpha(\"abcXYZ\");" +
+               "C2AlphaNo = charisalpha(\"abc1\");" +
+               "C2AlphaEmpty = charisalpha(\"\");" +
+               "C2Insert$ = insertchar(\"ac\", 1, \"b\");" +
+               "C2InsertEnd$ = insertchar(\"ab\", 99, \"z\");" +
+               "C2Tol = strtol(\"42xyz\");" +
+               "C2TolHex = strtol(\"0x1F\");" +
+               "C2TolBase = strtol(\"101\", 2);" +
+               "C2TolNeg = strtol(\"-17\");" +
+               "C2TolBad = strtol(\"xyz\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, vars["C2Count"]);
+    ASSERT_EQ(0, vars["C2Count0"]);
+    ASSERT_EQ(1, vars["C2Alpha"]);
+    ASSERT_EQ(0, vars["C2AlphaNo"]);
+    ASSERT_EQ(0, vars["C2AlphaEmpty"]);
+    ASSERT_EQ("abc", vars["C2Insert$"]);
+    ASSERT_EQ("abz", vars["C2InsertEnd$"]);
+    ASSERT_EQ(42, vars["C2Tol"]);
+    ASSERT_EQ(31, vars["C2TolHex"]);
+    ASSERT_EQ(5, vars["C2TolBase"]);
+    ASSERT_EQ(-17, vars["C2TolNeg"]);
+    ASSERT_EQ(0, vars["C2TolBad"]);
+
+    // preg_match 子集：錨點/字元類/量詞/\d/不分大小寫；
+    // 群組形狀明確 error
+    r = c2_run("C2Re1 = preg_match(\"^[a-z]+$\", \"abc\");" +
+               "C2Re2 = preg_match(\"^[a-z]+$\", \"abc1\");" +
+               "C2Re3 = preg_match(\"\\\\d{2,3}\", \"a123b\");" +
+               "C2Re4 = preg_match(\"/^HELLO$/i\", \"hello\");" +
+               "C2Re5 = preg_match(\"a.c\", \"axc\");" +
+               "C2Re6 = preg_match(\"^[^0-9]*$\", \"abc\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2Re1"]);
+    ASSERT_EQ(0, vars["C2Re2"]);
+    ASSERT_EQ(1, vars["C2Re3"]);
+    ASSERT_EQ(1, vars["C2Re4"]);
+    ASSERT_EQ(1, vars["C2Re5"]);
+    ASSERT_EQ(1, vars["C2Re6"]);
+    r = c2_run("C2ReX = preg_match(\"(a|b)\", \"a\");");
+    ASSERT_EQ(0, r["ok"]);
+    ASSERT(strsrch(r["error"], "preg_match") >= 0);
+
+    // ---- 查詢類真回 ----
+    r = c2_run("C2Fn = is_function(\"getitem\");" +
+               "C2FnNo = is_function(\"nosuchfn_xyz\");" +
+               "C2Baby = is_baby();" +
+               "C2First = is_first_cls();" +
+               "C2FirstSword = is_first_cls(Job_Swordsman);" +
+               "C2FirstKnight = is_first_cls(Job_Knight);" +
+               "C2Basic = basicskillcheck();" +
+               "C2Basic10 = basicskillcheck(10);" +
+               "C2Ip$ = getcharip();" +
+               "C2Unit = getunittype(921001);" +
+               "C2UnitNo = getunittype(999999);" +
+               "C2HomName$ = gethominfo(0);" +
+               "C2HomLv = gethominfo(2);" +
+               "C2HomMut = hommutate();" +
+               "C2Morph = morphembryo();" +
+               "C2Ratio = getbaseexp_ratio();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2Fn"]);
+    ASSERT_EQ(0, vars["C2FnNo"]);
+    ASSERT_EQ(0, vars["C2Baby"]);          // 騎士非養子
+    ASSERT_EQ(0, vars["C2First"]);         // 騎士二轉
+    ASSERT_EQ(1, vars["C2FirstSword"]);
+    ASSERT_EQ(0, vars["C2FirstKnight"]);
+    ASSERT_EQ(1, vars["C2Basic"]);         // NV_BASIC 9
+    ASSERT_EQ(0, vars["C2Basic10"]);
+    ASSERT_EQ("", vars["C2Ip$"]);          // IP 未建模誠實空值
+    ASSERT_EQ(0, vars["C2Unit"]);          // BL_PC
+    ASSERT_EQ(-1, vars["C2UnitNo"]);
+    ASSERT_EQ("", vars["C2HomName$"]);     // 無生命體真值
+    ASSERT_EQ(0, vars["C2HomLv"]);
+    ASSERT_EQ(0, vars["C2HomMut"]);        // 無底層明確失敗
+    ASSERT_EQ(0, vars["C2Morph"]);
+    ASSERT_EQ(0, vars["C2Ratio"]);         // exp 0
+
+    // 養子職業 is_baby；經驗進度百分比
+    object baby = c2_player(921002, 921002, "Compat2Baby",
+                            4030, 50);
+    mapping saved_p = c2_p;
+    c2_p = c2_context(baby, 921002, 921002, "Compat2Baby");
+    r = c2_run("C2IsBaby = is_baby();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, baby->query_script_vars()["C2IsBaby"]);
+    c2_p = saved_p;
+    int need = load_object("/adm/daemons/job_d")
+        ->base_exp_next(42);
+    player->gain_exp(need / 2, 0);
+    r = c2_run("C2Ratio2 = getbaseexp_ratio();");
+    ASSERT(vars["C2Ratio2"] >= 49 && vars["C2Ratio2"] <= 50);
+
+    // ---- changelook / check_riding ----
+    r = c2_run("C2Look = changelook(LOOK_HAIR, 7);" +
+               "C2LookRead = getlook(LOOK_HAIR);" +
+               "C2Ride0 = check_riding();" +
+               "setmount 1;" +
+               "C2Ride1 = check_riding();" +
+               "setmount 0;" +
+               "C2Ride2 = check_riding();");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2Look"]);
+    ASSERT_EQ(7, vars["C2LookRead"]);
+    ASSERT_EQ(7, load_object("/adm/daemons/service_d")
+                     ->style_of(921001)["hair"]);
+    ASSERT_EQ(0, vars["C2Ride0"]);
+    ASSERT_EQ(1, vars["C2Ride1"]);
+    ASSERT_EQ(0, vars["C2Ride2"]);
+
+    // ---- 高頻 SC 擴表真結算 / none 誠實紀錄 ----
+    r = c2_run("sc_start SC_STRFOOD, 60000, 5;" +
+               "sc_start SC_HITFOOD, 60000, 10;" +
+               "sc_start SC_SPEEDUP0, 60000, 25;" +
+               "sc_start SC_EDP, 60000, 3;" +
+               "sc_start SC_ASPDPOTION0, 60000, 4;" +
+               "C2ScStr = getstatus(SC_STRFOOD, 1);" +
+               "C2ScExp = getstatus(SC_EXPBOOST);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(5, vars["C2ScStr"]);
+    ASSERT_EQ(5, player->query_status("SC_STRFOOD")["str"]);
+    ASSERT_EQ(10, player->query_status("SC_HITFOOD")["hit"]);
+    ASSERT_EQ(25,
+        player->query_status("SC_SPEEDUP0")["speed_rate"]);
+    ASSERT_EQ(4, player->query_status("SC_ASPDPOTION0")["aspd"]);
+    ASSERT_EQ(3, player->query_status("SC_EDP")["value"]);
+    ASSERT_EQ(0, player->query_status("SC_EDP")["attack"]);
+    // 段C：EDP lv3 -> attack_rate +150+90=240（renewal）
+    ASSERT_EQ(240, player->query_status("SC_EDP")["attack_rate"]);
+    ASSERT_EQ(0, vars["C2ScExp"]);
+    foreach (mixed sc in ({ "SC_AGIFOOD", "SC_VITFOOD",
+            "SC_INTFOOD", "SC_DEXFOOD", "SC_LUKFOOD",
+            "SC_FLEEFOOD", "SC_MATKFOOD", "SC_SPEEDUP1",
+            "SC_MATKPOTION", "SC_UNLIMIT", "SC_INCCRI",
+            "SC_INCINT", "SC_INCDEX", "SC_ITEMBOOST" }))
+        ASSERT(c2_script_d->sc_table()[sc]);
+
+    // ---- itemskill / npcskilleffect 自施子集 ----
+    player->set_hp(100);
+    r = c2_run("C2Heal = itemskill(\"AL_HEAL\", 5);" +
+               "C2Buff = npcskilleffect(\"AL_BLESSING\", 3, 99);" +
+               "C2Dmg = itemskill(\"SM_BASH\", 5);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2Heal"]);
+    ASSERT(player->query_hp() > 100);
+    ASSERT_EQ(1, vars["C2Buff"]);
+    ASSERT(player->query_status("SC_BLESSING"));
+    ASSERT_EQ(0, vars["C2Dmg"]);   // damage 無目標不假裝
+    r = c2_run("C2X = itemskill(\"NO_SUCH_SKILL\", 1);");
+    ASSERT_EQ(0, r["ok"]);
+
+    // ---- 損壞/修復/隨機選項/卸卡/mergeitem/setitemscript ----
+    player->add_item("Red_Potion", 3);
+    mapping broken = player->add_item_instance("Guard",
+        ([ "broken": 1 ]));
+    r = c2_run("C2BrokenId = getbrokenid(1);" +
+               "C2BrokenNone = getbrokenid(2);");
+    ASSERT_EQ(item_d->query_by_aegis("Guard")["id"],
+              vars["C2BrokenId"]);
+    ASSERT_EQ(0, vars["C2BrokenNone"]);
+    int zeny_before = player->query_zeny();
+    r = c2_run("C2Repair = repair(1);" +
+               "C2BrokenAfter = getbrokenid(1);");
+    ASSERT_EQ(1, vars["C2Repair"]);
+    ASSERT_EQ(0, vars["C2BrokenAfter"]);
+    ASSERT(player->query_zeny() < zeny_before);  // 修復費用
+    ASSERT_EQ(0, player->query_instance(broken["uid"])["broken"]);
+
+    mapping sword = player->add_item_instance("Sword",
+        ([ "cards": ({ "Poring_Card" }),
+           "options": ({ ([ "id": 1, "value": 3,
+                            "param": 7 ]) }) ]));
+    mapping equip_r = item_d->equip(player, "Sword", c2_p);
+    ASSERT_EQ(1, equip_r["ok"]);
+    int card_before = player->query_item_count("Poring_Card");
+    r = c2_run("C2OptId = getequiprandomoption(EQI_HAND_R,0,0);" +
+               "C2OptVal = getequiprandomoption(EQI_HAND_R,0,1);" +
+               "C2OptParam = getequiprandomoption(EQI_HAND_R,0,2);" +
+               "C2OptNone = getequiprandomoption(EQI_HAND_R,1,0);" +
+               "C2Merge = mergeitem(501);" +
+               "C2Remove = successremovecards(EQI_HAND_R);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2OptId"]);
+    ASSERT_EQ(3, vars["C2OptVal"]);
+    ASSERT_EQ(7, vars["C2OptParam"]);
+    ASSERT_EQ(0, vars["C2OptNone"]);
+    ASSERT_EQ(player->query_item_count("Red_Potion"),
+              vars["C2Merge"]);
+    ASSERT_EQ(1, vars["C2Remove"]);
+    ASSERT_EQ(card_before + 1,
+              player->query_item_count("Poring_Card"));
+    ASSERT_EQ(0, sizeof(player->query_instance(
+                            sword["uid"])["cards"]));
+    // failedremovecards：卡片遺失、裝備保留
+    player->update_instance(sword["uid"],
+        ([ "cards": ({ "Fabre_Card" }) ]));
+    int fabre_before = player->query_item_count("Fabre_Card");
+    r = c2_run("C2FailRemove = failedremovecards(EQI_HAND_R);");
+    ASSERT_EQ(1, vars["C2FailRemove"]);
+    ASSERT_EQ(fabre_before,
+              player->query_item_count("Fabre_Card"));
+    ASSERT_EQ(0, sizeof(player->query_instance(
+                            sword["uid"])["cards"]));
+    item_d->unequip(player, "Right_Hand", c2_p);
+
+    r = c2_run("C2SetScript = setitemscript(1101," +
+               "    \"bonus bStr,1;\");");
+    ASSERT_EQ(1, vars["C2SetScript"]);
+    ASSERT_EQ("bonus bStr,1;",
+              vars["__item_scripts"]["Sword"]);
+    r = c2_run("C2X = setitemscript(1101, \"if (\");");
+    ASSERT_EQ(0, r["ok"]);
+
+    // ---- smonster / cleanmap ----
+    r = c2_run("C2Gid = smonster(\"compat2_map\", 5, 5," +
+               "    \"段A波利\", 1002, 2);" +
+               "C2MobCount = countmonster(\"compat2_map\");" +
+               "C2Clean = cleanmap(\"compat2_map\");" +
+               "C2MobAfter = countmonster(\"compat2_map\");");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(vars["C2Gid"] > 0);
+    ASSERT_EQ(2, vars["C2MobCount"]);
+    ASSERT_EQ(2, vars["C2Clean"]);
+    ASSERT_EQ(0, vars["C2MobAfter"]);
+    r = c2_run("smonster \"compat2_map\", 5, 5, \"x\", 999999, 1;");
+    ASSERT_EQ(0, r["ok"]);
+
+    // ---- gvgon/gvgoff 狀態紀錄 ----
+    c2_run("gvgoff;");
+    r = c2_run("C2GvgOn = gvgon();" +
+               "C2GvgOn2 = gvgon();" +
+               "C2GvgOff = gvgoff();");
+    ASSERT_EQ(1, vars["C2GvgOn"]);
+    ASSERT_EQ(0, vars["C2GvgOn2"]);   // 已在該狀態
+    ASSERT_EQ(1, vars["C2GvgOff"]);
+
+    // ---- warpchar/pushpc 離線誠實回 0 ----
+    r = c2_run("C2WarpChar = warpchar(\"prontera\", 50, 50," +
+               "    921001);" +
+               "C2Push = pushpc(0, 3);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(0, vars["C2WarpChar"]);  // 未在 map_d 放置
+    ASSERT_EQ(0, vars["C2Push"]);
+
+    // ---- npcshopattach：未知商店 error；已有商店則掛載 ----
+    r = c2_run("npcshopattach \"NoSuchShopCompat2\";");
+    ASSERT_EQ(0, r["ok"]);
+    mixed *shops = load_object("/adm/daemons/npc_d")
+        ->query_shops();
+    if (sizeof(shops)) {
+        r = c2_run("C2Attach = npcshopattach(\"" +
+                   shops[0]["name"] + "\");");
+        ASSERT_EQ(1, vars["C2Attach"]);
+    }
+
+    // ---- 公會成員/同盟查詢 ----
+    object social_d = load_object("/adm/daemons/social_d");
+    object ga = c2_player(921101, 921101, "Compat2GuildA", 7, 50);
+    object gb = c2_player(921102, 921102, "Compat2GuildB", 7, 50);
+    ga->add_item("Emperium", 1);
+    gb->add_item("Emperium", 1);
+    mapping gr_a = social_d->create_guild(ga, "段A測試會甲");
+    mapping gr_b = social_d->create_guild(gb, "段A測試會乙");
+    ASSERT_EQ(1, gr_a["ok"]);
+    ASSERT_EQ(1, gr_b["ok"]);
+    int guild_a = gr_a["guild"]["id"];
+    int guild_b = gr_b["guild"]["id"];
+    ASSERT_EQ(1, social_d->invite_alliance(921101,
+                                           guild_b)["ok"]);
+    ASSERT_EQ(1, social_d->accept_alliance(921102)["ok"]);
+    r = c2_run("C2MemberN = getguildmember(" + guild_a + ");" +
+               "C2Member0 = getguildmember(" + guild_a + ", 0);" +
+               "C2MemberNo = getguildmember(" + guild_a + ", 9);" +
+               "C2AllyN = getguildalliance(" + guild_a + ");" +
+               "C2Ally0 = getguildalliance(" + guild_a + ", 0);" +
+               "C2GuildNo = getguildmember(999999);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, vars["C2MemberN"]);
+    ASSERT_EQ(921101, vars["C2Member0"]);
+    ASSERT_EQ(0, vars["C2MemberNo"]);
+    ASSERT_EQ(1, vars["C2AllyN"]);
+    ASSERT_EQ(guild_b, vars["C2Ally0"]);
+    ASSERT_EQ(0, vars["C2GuildNo"]);
+    social_d->disband_guild(921101);
+    social_d->disband_guild(921102);
+
+    // ---- mail + delchar（hero 帳號建角、寄信、刪角清理）----
+    object account_d = load_object("/adm/daemons/account_d");
+    int hero_account = 0;
+    for (int aid = 2000001; aid < 2000100; aid++)
+        if (account_d->query_account_name(aid) == "hero")
+            hero_account = aid;
+    ASSERT(hero_account > 0);
+    mapping mail_char = account_d->char_by_name("Compat2Mail");
+    if (!mail_char)
+        mail_char = account_d->create_char(hero_account,
+                                           "Compat2Mail", 0);
+    ASSERT(mail_char);
+    int mail_char_id = mail_char["char_id"];
+    saved_p = c2_p;
+    c2_p = c2_context(player, 921001, hero_account,
+                      "Compat2Tester");
+    int potion_before = player->query_item_count("Red_Potion");
+    r = c2_run("C2MailId = mail(\"Compat2Mail\", \"段A標題\"," +
+               "    \"段A內文\", 100, 501, 1);" +
+               "C2DelSelf = delchar(921001);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT(vars["C2MailId"] > 0);
+    ASSERT_EQ(0, vars["C2DelSelf"]);   // 不可刪附著角色
+    ASSERT_EQ(potion_before - 1,
+              player->query_item_count("Red_Potion"));
+    object trade_d = load_object("/adm/daemons/trade_d");
+    ASSERT(sizeof(trade_d->inbox(mail_char_id)) >= 1);
+    trade_d->delete_mail(vars["C2MailId"]);
+    r = c2_run("C2Del = delchar(" + mail_char_id + ");");
+    ASSERT_EQ(1, vars["C2Del"]);
+    ASSERT_EQ(0, account_d->char_by_name("Compat2Mail"));
+    c2_p = saved_p;
+
+    // ---- resetlvl / traitstatusup2（獨立角色）----
+    object resetter = c2_player(921201, 921201, "Compat2Reset",
+                                7, 50);
+    resetter->add_item("Red_Potion", 2);
+    c2_p = c2_context(resetter, 921201, 921201, "Compat2Reset");
+    r = c2_run("C2Reset = resetlvl(1);" +
+               "C2ResetLv = BaseLevel;");
+    ASSERT_EQ(1, r["ok"]);
+    mapping rvars = resetter->query_script_vars();
+    ASSERT_EQ(1, rvars["C2Reset"]);
+    ASSERT_EQ(1, resetter->query_level());
+    ASSERT_EQ(0, resetter->query_base_exp());
+    ASSERT_EQ(7, resetter->query_job());       // 職業保留
+    ASSERT_EQ(2, resetter->query_item_count("Red_Potion"));
+    r = c2_run("C2ResetJob = resetlvl(2);");
+    ASSERT_EQ(1, rvars["C2ResetJob"]);
+    ASSERT_EQ(1, resetter->query_job_level());
+
+    object trait_p = c2_player(921202, 921202, "Compat2Trait",
+                               4252, 200);
+    trait_p->grant_trait_points(5);
+    c2_p = c2_context(trait_p, 921202, 921202, "Compat2Trait");
+    r = c2_run("C2TraitUp = traitstatusup2(bPow, 2);");
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(2, trait_p->query_script_vars()["C2TraitUp"]);
+    ASSERT_EQ(2, trait_p->query_trait_stat("pow"));
+    c2_p = saved_p;
+}

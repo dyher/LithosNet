@@ -1,0 +1,55 @@
+// Mob 基底（ES2 std/ 式）：由匯入的 mob_db 列
+// （mob_d）建成的執行期 instance，所以 hp/exp/掉落是資料、永不 hard-code。
+inherit "/feature/combat";
+
+mapping mob_def;    // 正規化的 mob_d 列
+int entity_id;
+int alive;
+mapping status_effects;  // SC 名 -> 到期 epoch（0 = 不到期）
+
+void setup_mob(mapping def, int eid) {
+    mob_def = def;
+    entity_id = eid;
+    alive = 1;
+    set_combat(def["hp"], def["attack"], def["defense"]);
+}
+
+mapping query_def() { return mob_def; }
+string query_name() { return mob_def["name"]; }
+int query_mob_id() { return mob_def["id"] ? mob_def["id"] : 1002; }
+int query_entity_id() { return entity_id; }
+int query_alive() { return alive; }
+void set_alive(int a) { alive = a; }
+void respawn() { set_hp(query_max_hp()); alive = 1; status_effects = ([]); }
+
+// ---- 狀態效果（bAddEff/bAddEffWhenHit 等機率 SC 的落點）----------
+// 只記名稱與到期；效果結算在 map_d（SC_STUN/SC_SLEEP 停手、
+// SC_POISON 週期掉血，其餘記錄形狀）。到期 lazy prune。
+void apply_status(string name, int duration_ms) {
+    if (!status_effects) status_effects = ([]);
+    status_effects[name] = duration_ms > 0
+        ? time() + (duration_ms / 1000 > 0 ? duration_ms / 1000 : 1)
+        : 0;
+}
+int remove_status(string name) {
+    if (!status_effects || !status_effects[name] &&
+        member_array(name, keys(status_effects)) < 0) return 0;
+    map_delete(status_effects, name);
+    return 1;
+}
+int query_status(string name) {
+    if (!status_effects) return 0;
+    if (member_array(name, keys(status_effects)) < 0) return 0;
+    int expires = status_effects[name];
+    if (expires && expires <= time()) {
+        map_delete(status_effects, name);
+        return 0;
+    }
+    return 1;
+}
+mapping query_status_effects() {
+    if (!status_effects) status_effects = ([]);
+    foreach (mixed name in keys(status_effects))
+        query_status(name);   // 清掉過期者
+    return status_effects;
+}

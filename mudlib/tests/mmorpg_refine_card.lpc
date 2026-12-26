@@ -1,0 +1,169 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 精煉 + 卡片鑲嵌（item_d refine/card 規則、feature/inventory
+// equip_state 持久化形狀）。擲骰注入確定值，不依賴隨機。
+void do_tests() {
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+
+    // 機率表 / 安全值 / 材料形狀（Renewal）
+    mapping sword = item_d->query_by_aegis("Sword");   // 武器等級 1
+    mapping pike = item_d->query_by_aegis("Pike");     // 武器等級 3
+    mapping shirt = item_d->query_by_aegis("Cotton_Shirt");
+    ASSERT_EQ(1, item_d->weapon_level_of(sword));
+    ASSERT_EQ(3, item_d->weapon_level_of(pike));
+    ASSERT_EQ(7, item_d->refine_safe(sword));
+    ASSERT_EQ(5, item_d->refine_safe(pike));
+    ASSERT_EQ(4, item_d->refine_safe(shirt));
+    ASSERT_EQ(10000, item_d->refine_rate(sword, 7, "normal"));
+    ASSERT_EQ(2000, item_d->refine_rate(sword, 8, "normal"));
+    ASSERT_EQ(5000, item_d->refine_rate(sword, 8, "enriched"));
+    ASSERT_EQ(2000, item_d->refine_rate(sword, 8, "hd"));
+    ASSERT_EQ(6000, item_d->refine_rate(shirt, 5, "normal"));
+    ASSERT_EQ(1000, item_d->refine_rate(sword, 11, "normal"));
+    ASSERT_EQ("Phracon", item_d->refine_material(sword, "normal"));
+    ASSERT_EQ("Oridecon", item_d->refine_material(pike, "normal"));
+    ASSERT_EQ("Enriched_Oridecon",
+              item_d->refine_material(pike, "enriched"));
+    ASSERT_EQ("Elunium", item_d->refine_material(shirt, "normal"));
+    ASSERT_EQ("HD_Elunium", item_d->refine_material(shirt, "hd"));
+    // 精煉加成表：武器等級1 每級 ATK+2、等級3 +5、防具 DEF+1
+    ASSERT_EQ(14, item_d->refine_bonus(sword, 7)["attack"]);
+    ASSERT_EQ(25, item_d->refine_bonus(pike, 5)["attack"]);
+    ASSERT_EQ(4, item_d->refine_bonus(shirt, 4)["defense"]);
+    ASSERT_EQ(0, item_d->refine_bonus(sword, 0)["attack"]);
+
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 920001, "name": "RefineTester",
+                          "hp": 100, "max_hp": 100, "exp": 0,
+                          "job": 1, "level": 10, "zeny": 100000,
+                          "inventory": ([]), "skills": ([]) ]));
+    // 舊存檔相容：無 equip_state -> refine 0 / 無卡
+    ASSERT_EQ(0, player->query_refine("Sword"));
+    ASSERT_EQ(0, sizeof(player->query_cards("Sword")));
+
+    player->add_item("Sword", 1);
+    player->add_item("Phracon", 10);
+    ASSERT_EQ(1, item_d->equip(player, "Sword")["ok"]);
+    ASSERT_EQ(25, player->query_equip_bonus()["attack"]);
+    // 安全值內必成（roll 最大值也成功），費用/材料消耗
+    int zeny0 = player->query_zeny();
+    mapping r = item_d->refine(player, "Sword", "normal", 9999, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(1, r["success"]);
+    ASSERT_EQ(1, r["refine"]);
+    ASSERT_EQ(9, player->query_item_count("Phracon"));
+    ASSERT_EQ(zeny0 - 50, player->query_zeny());
+    ASSERT_EQ(27, player->query_equip_bonus()["attack"]);
+    // 衝到 +7 安全上限，ATK 25+14
+    for (int i = 0; i < 6; i++)
+        item_d->refine(player, "Sword", "normal", 9999, 0);
+    ASSERT_EQ(7, player->query_refine("Sword"));
+    ASSERT_EQ(39, player->query_equip_bonus()["attack"]);
+    // +8 一般礦失敗 -> 破壞（卸下、背包移除、狀態清除）
+    r = item_d->refine(player, "Sword", "normal", 9999, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(0, r["success"]);
+    ASSERT_EQ(1, r["broken"]);
+    ASSERT_EQ(0, player->query_item_count("Sword"));
+    ASSERT_EQ(0, player->query_equipped("Right_Hand"));
+    ASSERT_EQ(0, player->query_refine("Sword"));
+    ASSERT_EQ(0, player->query_equip_bonus()["attack"]);
+
+    // HD 礦失敗降級不破壞；濃縮礦率較高
+    player->add_item("Sword", 1);
+    player->add_item("HD_Oridecon", 2);
+    player->add_item("Enriched_Oridecon", 1);
+    player->set_equip_state("Sword", 7, ({}));
+    item_d->equip(player, "Sword");
+    r = item_d->refine(player, "Sword", "hd", 9999, 0);
+    ASSERT_EQ(0, r["success"]); ASSERT_EQ(1, r["downgraded"]);
+    ASSERT_EQ(6, player->query_refine("Sword"));
+    ASSERT_EQ(1, player->query_item_count("Sword"));
+    // +7 安全必成，再以濃縮衝 +8（率 5000，roll 4999 成功）
+    item_d->refine(player, "Sword", "normal", 0, 0);
+    r = item_d->refine(player, "Sword", "enriched", 4999, 0);
+    ASSERT_EQ(1, r["success"]); ASSERT_EQ(8, r["refine"]);
+    // 拒絕路徑：材料不足 / 不可精煉 / 不在背包 / 礦種不合法
+    ASSERT_EQ(4, item_d->refine(player, "Sword", "enriched",
+                                0, 0)["code"]);
+    player->add_item("Red_Potion", 1);
+    ASSERT_EQ(1, item_d->refine(player, "Red_Potion", "normal",
+                                0, 0)["code"]);
+    ASSERT_EQ(2, item_d->refine(player, "Pike", "normal",
+                                0, 0)["code"]);
+    ASSERT_EQ(6, item_d->refine(player, "Sword", "bogus",
+                                0, 0)["code"]);
+
+    // 防具精煉進 DEF 結算
+    player->add_item("Cotton_Shirt", 1);
+    player->add_item("Elunium", 4);
+    item_d->equip(player, "Cotton_Shirt");
+    for (int i = 0; i < 4; i++)
+        item_d->refine(player, "Cotton_Shirt", "normal", 9999, 0);
+    ASSERT_EQ(4, player->query_refine("Cotton_Shirt"));
+    ASSERT_EQ(5, player->query_equip_bonus()["defense"]);
+
+    // ---- 卡片鑲嵌 ----
+    // Sword Slots 3；Poring_Card bLuk+2、Fabre_Card bVit+1/bMaxHP+100
+    player->add_item("Poring_Card", 1);
+    player->add_item("Fabre_Card", 1);
+    player->add_item("Drops_Card", 2);
+    int luk0 = player->query_equip_bonus()["luk"];
+    r = item_d->insert_card(player, "Sword", "Poring_Card", 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(1, r["slots_used"]);
+    ASSERT_EQ(3, r["slots"]); ASSERT_EQ(1, r["worn"]);
+    ASSERT_EQ(0, player->query_item_count("Poring_Card"));
+    ASSERT_EQ(luk0 + 2, player->query_equip_bonus()["luk"]);
+    r = item_d->insert_card(player, "Sword", "Fabre_Card", 0);
+    ASSERT_EQ(1, r["ok"]);
+    ASSERT_EQ(1, player->query_equip_bonus()["vit"]);
+    ASSERT_EQ(100 + 5, player->query_equip_bonus()["max_hp"]);
+    // 卸下再穿上，卡片 bonus 仍在（equip 路徑收集）
+    item_d->unequip(player, "Right_Hand", 0);
+    ASSERT_EQ(luk0, player->query_equip_bonus()["luk"]);
+    item_d->equip(player, "Sword");
+    ASSERT_EQ(luk0 + 2, player->query_equip_bonus()["luk"]);
+    // 填滿洞後拒絕；非卡片拒絕；卡片不在背包拒絕
+    item_d->insert_card(player, "Sword", "Drops_Card", 0);
+    ASSERT_EQ(4, item_d->insert_card(player, "Sword",
+                                     "Drops_Card", 0)["code"]);
+    ASSERT_EQ(1, item_d->insert_card(player, "Sword",
+                                     "Red_Potion", 0)["code"]);
+    ASSERT_EQ(3, item_d->insert_card(player, "Cotton_Shirt",
+                                     "Poring_Card", 0)["code"]);
+    // 卸卡成功：卡回背包、bonus 消失、收費
+    zeny0 = player->query_zeny();
+    r = item_d->remove_card(player, "Sword", 0, 0, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(1, r["success"]);
+    ASSERT_EQ("Poring_Card", r["card"]);
+    ASSERT_EQ(1, player->query_item_count("Poring_Card"));
+    ASSERT_EQ(luk0, player->query_equip_bonus()["luk"]);
+    ASSERT_EQ(zeny0 - 10000, player->query_zeny());
+    // 卸卡失敗：卡片消失、裝備無損（card_config 預設）
+    r = item_d->remove_card(player, "Sword", 0, 9999, 0);
+    ASSERT_EQ(1, r["ok"]); ASSERT_EQ(0, r["success"]);
+    ASSERT_EQ(0, player->query_item_count("Fabre_Card"));
+    ASSERT_EQ(1, sizeof(player->query_cards("Sword")));
+    ASSERT_EQ(2, item_d->remove_card(player, "Sword", 5, 0, 0)["code"]);
+
+    // 持久化形狀：save_fields -> setup_char round-trip
+    mapping saved = player->save_fields();
+    ASSERT_EQ(8, saved["equip_state"]["Sword"]["refine"]);
+    object player2 = clone_object("/clone/player");
+    player2->setup_char(([ "char_id": 920002, "name": "RefineTester2",
+                           "hp": 100, "max_hp": 100, "exp": 0,
+                           "job": 1, "level": 10,
+                           "inventory": saved["inventory"],
+                           "equipment": saved["equipment"],
+                           "equip_state": saved["equip_state"],
+                           "skills": ([]) ]));
+    ASSERT_EQ(8, player2->query_refine("Sword"));
+    ASSERT_EQ(1, sizeof(player2->query_cards("Sword")));
+    ASSERT_EQ("Drops_Card", player2->query_cards("Sword")[0]);
+    // 壞形狀 equip_state 不炸：夾值/丟棄
+    player2->init_equip_state(([ "Sword": ([ "refine": 99,
+        "cards": ({ "Poring_Card", 5, "" }) ]),
+        "Bad": "junk" ]));
+    ASSERT_EQ(20, player2->query_refine("Sword"));
+    ASSERT_EQ(1, sizeof(player2->query_cards("Sword")));
+}

@@ -1,0 +1,67 @@
+// 互動 user 物件：讀玩家指令並分發。
+
+#include <globals.h>
+
+string name = "guest";
+object environment_room;
+int brief = 0;
+
+void create() {
+    seteuid("root");
+}
+
+void logon() {
+    write("Welcome to " + MUD_NAME + " (" + MUD_VERSION + ").\n");
+    write("You are " + name + ".\n");
+    move_object(this_object(), load_object(ROOM_OB));
+    environment_room = environment(this_object());
+    if (environment_room) environment_room->describe(this_object());
+}
+
+void net_dead() {
+    destruct(this_object());
+}
+
+void process_input(string line) {
+    string cmd, arg;
+    line = trim(line);
+    if (!line) return;
+    int sp = strsrch(line, " ");
+    if (sp < 0) { cmd = line; arg = ""; }
+    else { cmd = line[0..sp-1]; arg = line[sp+1..]; }
+    switch (cmd) {
+    case "look": case "l":
+        if (environment_room) environment_room->describe(this_object());
+        break;
+    case "say": case "'":
+        write("You say: " + arg + "\n");
+        say(name + " says: " + arg + "\n");
+        break;
+    case "quit":
+        write("Bye.\n");
+        destruct(this_object());
+        break;
+    case "who":
+        write("Players: " + implode(map(users(), (: file_name($1) :)), ", ") + "\n");
+        break;
+    case "goto":
+        {
+            object room = load_object(arg);
+            if (room) { move_object(this_object(), room); environment_room = room; room->describe(this_object()); }
+            else write("No such room.\n");
+        }
+        break;
+    case "time":
+        write(ctime(time()) + "\n");
+        break;
+    case "eval":
+        write(sprintf("%O\n", catch(evaluate(arg))));
+        break;
+    case "help":
+        write("Commands: look, say <text>, who, goto <room>, time, quit\n");
+        break;
+    default:
+        write("What?\n");
+        break;
+    }
+}

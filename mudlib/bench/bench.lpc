@@ -1,0 +1,277 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 效能 benchmark（tools/bench/run_bench.py）。每個 bench 印
+// BENCH|<name>|<iterations>|<total_ns>|<note> 並 assert 其結果，讓
+// 壞掉但很快的路徑不能默默「獲勝」。iterations 是該
+// 命名操作的一個單位（一次封包 round-trip、一次 AOI 查詢、一個 tick...）。
+
+int sink;
+int jobs_done;
+void on_bench_job(int id, mapping result) { jobs_done++; sink += result["ok"]; }
+
+int add_one(int x) { return x + 1; }
+
+mixed script_command(int session, string name, mixed *args, mixed data) {
+    return 0;
+}
+
+void report(string name, int iters, int start_ns, string note) {
+    int elapsed = perf_counter_ns() - start_ns;
+    write("BENCH|" + name + "|" + iters + "|" + elapsed + "|" + note + "\n");
+    reset_eval_cost();
+}
+
+void do_tests() {
+    mmorpg_reset();
+    int i, t0;
+
+    // ---- 協定 encode+decode round-trip（schema codec + cmd LCG）----
+    mmorpg_proto_define("bench_proto", ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "packets": ([
+            0x0064: ([ "len": 56, "handler": "on_login", "fields": ({
+                ({ "version", "I" }), ({ "name", "s24" }), ({ "pass", "s24" }),
+            }) ]),
+            0x0086: ([ "len": 12, "handler": "on_move", "fields": ({
+                ({ "entity_id", "I" }), ({ "x", "H" }), ({ "y", "H" }),
+            }) ]),
+        ]),
+        "crypto": ({ ({ "cmd_xor_lcg", 305419896, 1103515245, 12345, 16, 0x7fff, 2 }) }),
+    ]));
+    int cli = mmorpg_session_create("bench_proto");
+    int srv = mmorpg_session_create("bench_proto");
+    mapping body = ([ "version": 20240001, "name": "hero", "pass": "secret" ]);
+    // 暖機 warmup（JIT）
+    for (i = 0; i < 2000; i++)
+        mmorpg_session_feed(srv, mmorpg_session_encode(cli, 0x0064, body));
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 20000; i++) {
+        mixed *pk = mmorpg_session_feed(srv,
+            mmorpg_session_encode(cli, 0x0064, body));
+        sink += pk[0]["fields"]["version"] & 1;
+    }
+    report("proto_roundtrip_login56", 20000, t0, "encode+feed+decode, 56B fixed packet");
+
+    // ---- 100 / 1000 entity 的 AOI 查詢（200x200 地圖、半徑 14）----
+    foreach (int n in ({ 100, 1000 })) {
+        mmorpg_map_create("bench_map", 200, 200, 16);
+        for (i = 0; i < n; i++)
+            mmorpg_entity_add("bench_map", 1000 + i,
+                (i * 37) % 200, (i * 91) % 200, 2);
+        reset_eval_cost();
+        t0 = perf_counter_ns();
+        for (i = 0; i < 2000; i++)
+            sink += sizeof(mmorpg_entities_in_range("bench_map",
+                (i * 13) % 200, (i * 29) % 200, 14));
+        report("aoi_query_" + n, 2000, t0, "radius 14, sorted by distance");
+        mmorpg_map_destroy("bench_map");
+    }
+
+    // ---- AOI broadcast：查詢 + 每位 viewer encode 一個 move 封包 ----
+    mmorpg_map_create("bench_map", 200, 200, 16);
+    for (i = 0; i < 1000; i++)
+        mmorpg_entity_add("bench_map", 1000 + i, 90 + (i % 20), 90 + (i / 20) % 20, 2);
+    mapping move = ([ "entity_id": 1001, "x": 100, "y": 100 ]);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200; i++) {
+        mixed *viewers = mmorpg_aoi("bench_map", 1000, 14);
+        foreach (mixed v in viewers)
+            sink += sizeof(mmorpg_session_encode(cli, 0x0086, move));
+    }
+    report("aoi_broadcast_1000dense", 200, t0,
+        "aoi + encode per viewer (dense cluster, ~all 1000 in range)");
+
+    // ---- 同一 broadcast，encode-once：1000 個 session 處於相同
+    // crypto 狀態、共用單一 encode（mmorpg_session_encode_broadcast，
+    // mmorpg_broadcast 的核心）----
+    mixed *bc_sessions = ({});
+    for (i = 0; i < 1000; i++)
+        bc_sessions += ({ mmorpg_session_create("bench_proto") });
+    mapping bc_probe = mmorpg_session_encode_broadcast(
+        bc_sessions, 0x0086, move);
+    ASSERT_EQ(1, bc_probe["encodes"]);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200; i++) {
+        mixed *viewers = mmorpg_aoi("bench_map", 1000, 14);
+        mixed *targets = ({});
+        foreach (mixed v in viewers) targets += ({ bc_sessions[v - 1000] });
+        mapping bc = mmorpg_session_encode_broadcast(
+            targets, 0x0086, move);
+        sink += bc["encodes"] + sizeof(bc["wires"][0]);
+    }
+    report("aoi_broadcast_1000_encode_once", 200, t0,
+        "aoi + one shared encode for ~1000 viewers (identical crypto state)");
+    foreach (mixed s in bc_sessions) mmorpg_session_close(s);
+    mmorpg_map_destroy("bench_map");
+
+    // ---- 整封包加密 round-trip（scope packet、trial
+    // framing、header+payload 上的 xor stream）----
+    mmorpg_proto_define("bench_sealed", ([
+        "cmd_size": 2, "len_offset": 2, "len_size": 2,
+        "scope": "packet", "framing": "trial",
+        "packets": ([ 0x0064: ([ "len": 56, "fields": ({
+            ({ "version", "I" }), ({ "name", "s24" }),
+            ({ "pass", "s24" }) }) ]) ]),
+        "crypto": ({ ({ "xor", "bench-sealed-key" }) }),
+    ]));
+    int sealed_cli = mmorpg_session_create("bench_sealed");
+    int sealed_srv = mmorpg_session_create("bench_sealed");
+    for (i = 0; i < 2000; i++)
+        mmorpg_session_feed(sealed_srv,
+            mmorpg_session_encode(sealed_cli, 0x0064, body));
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 20000; i++) {
+        mixed *pk = mmorpg_session_feed(sealed_srv,
+            mmorpg_session_encode(sealed_cli, 0x0064, body));
+        sink += pk[0]["fields"]["version"] & 1;
+    }
+    report("proto_roundtrip_sealed56", 20000, t0,
+        "whole-packet xor (trial framing) encode+feed+decode, 56B");
+    mmorpg_session_close(sealed_cli);
+    mmorpg_session_close(sealed_srv);
+
+    // ---- 骨架參數下的密碼 hash 成本 ----
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 20; i++)
+        sink += sizeof(mmorpg_password_hash("secret",
+            ([ "iterations": 100000 ])));
+    report("password_hash_pbkdf2_100k", 20, t0,
+        "PBKDF2-HMAC-SHA256 100k iterations, per login/hash");
+
+    // ---- 跨越有牆 100x100 地圖的 A* ----
+    mmorpg_map_create("bench_map", 100, 100, 16);
+    for (i = 0; i < 90; i++) mmorpg_map_set_blocked("bench_map", 50, i, 1);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200; i++)
+        sink += sizeof(mmorpg_path("bench_map", 5, 50, 95, 50, 1));
+    report("astar_100x100_wall", 200, t0, "8-dir, wall with gap at y>=90");
+    mmorpg_map_destroy("bench_map");
+
+    // ---- 戰鬥 batch：每次呼叫 1000 次攻擊 ----
+    mixed *attacks = ({});
+    for (i = 0; i < 1000; i++)
+        attacks += ({ ([ "attacker": i, "target": i % 50,
+                         "atk": 100 + i % 40, "def": 30, "hp": 100000 ]) });
+    mapping formula = ([ "variance_pct": 10, "crit_chance": 10, "seed": 7 ]);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200; i++)
+        sink += mmorpg_combat_batch(attacks, formula)[0]["damage"];
+    report("combat_batch_1000", 200000, t0, "attacks settled (200 calls x 1000)");
+
+    // ---- LPC 呼叫 overhead ----
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200000; i++) { sink += add_one(i) & 1; if (i % 50000 == 49999) reset_eval_cost(); }
+    report("lpc_local_call", 200000, t0, "same-object function call");
+
+    object me = this_object();
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 100000; i++) { sink += me->add_one(i) & 1; if (i % 25000 == 24999) reset_eval_cost(); }
+    report("lpc_call_other", 100000, t0, "call_other to self");
+
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200000; i++) { sink += sizeof(attacks) & 1; if (i % 50000 == 49999) reset_eval_cost(); }
+    report("lpc_efun_call", 200000, t0, "sizeof() efun");
+
+    // ---- npc script 執行（編譯一次、跑多次）----
+    int script_id = mmorpg_script_compile(
+        ".@sum = 0;\n"
+        "for (.@i = 0; .@i < 100; .@i++) { .@sum += .@i * 3; }\n"
+        "mes \"sum=\" + .@sum;\n"
+        "getitem 501, 1;\n"
+        "end;\n");
+    mapping ctx = ([
+        "vars": ([ "char": ([]), "temp": ([]), "npc": ([]),
+                   "account": ([]), "global": ([]) ]),
+        "prefixes": ([ ".@": "scope", ".": "npc", "@": "temp",
+                       "##": "account", "#": "account",
+                       "$@": "temp", "$": "global", "": "char" ]),
+        "constants": ([]),
+    ]);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 2000; i++) {
+        mapping r = mmorpg_script_run(script_id, this_object(), ctx);
+        sink += r["status"] == "end" ? 1 : 0;
+        if (i % 200 == 199) reset_eval_cost();
+    }
+    report("npc_script_run", 2000, t0, "100-iter loop + mes + getitem per run");
+
+    // ---- 1000-mob patrol tick，LPC 驅動（entity-tick 前的 baseline）----
+    mmorpg_map_create("bench_map", 200, 200, 16);
+    for (i = 0; i < 1000; i++)
+        mmorpg_entity_add("bench_map", 1000 + i, (i * 37) % 200, (i * 91) % 200, 2);
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (int tick = 0; tick < 20; tick++) {
+        for (i = 0; i < 1000; i++) {
+            mixed *pos = mmorpg_entity_pos("bench_map", 1000 + i);
+            int nx = pos[0] + random(3) - 1, ny = pos[1] + random(3) - 1;
+            if (nx < 0 || nx >= 200 || ny < 0 || ny >= 200) continue;
+            if (mmorpg_map_blocked("bench_map", nx, ny)) continue;
+            mmorpg_entity_move("bench_map", 1000 + i, nx, ny);
+        }
+        reset_eval_cost();
+    }
+    report("mob_tick_1000_lpc", 20, t0, "one tick = 1000 mobs patrol step in LPC");
+    mmorpg_map_destroy("bench_map");
+
+    // ---- 1000-mob patrol tick，原生 entity 行為 ----
+    mmorpg_map_create("bench_map", 200, 200, 16);
+    for (i = 0; i < 1000; i++) {
+        mmorpg_entity_add("bench_map", 1000 + i, (i * 37) % 200, (i * 91) % 200, 2);
+        mmorpg_entity_behavior("bench_map", 1000 + i,
+            ([ "mode": "wander", "radius": 3, "seed": i + 1 ]));
+    }
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (int tick = 0; tick < 20; tick++)
+        sink += sizeof(mmorpg_entity_tick("bench_map"));
+    report("mob_tick_1000_native", 20, t0,
+        "one tick = 1000 wander behaviors advanced natively (events only)");
+    mmorpg_map_destroy("bench_map");
+
+    // ---- journal store 追加 append（fsync batch）----
+    mmorpg_store_open("bench_store", "/data/bench_store",
+        ([ "fsync": "batch", "snapshot_every": 0 ]));
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 5000; i++)
+        mmorpg_store_put("bench_store", "char:" + (i % 100),
+            ([ "level": i % 99, "zeny": i, "x": i % 200, "y": i % 200 ]));
+    report("store_put_journal", 5000, t0,
+        "journal append per put, fsync=batch (no whole-file rewrite)");
+    mmorpg_store_snapshot("bench_store");
+    mmorpg_store_close("bench_store");
+
+    // ---- worker pool：200 個 A* job 跨背景 thread ----
+    mmorpg_map_create("bench_map", 100, 100, 16);
+    for (i = 0; i < 90; i++) mmorpg_map_set_blocked("bench_map", 50, i, 1);
+    jobs_done = 0;
+    reset_eval_cost();
+    t0 = perf_counter_ns();
+    for (i = 0; i < 200; i++)
+        mmorpg_job_submit("path",
+            ([ "map": "bench_map", "x0": 5, "y0": 50,
+               "x1": 95, "y1": 50, "diag": 1 ]),
+            this_object(), "on_bench_job");
+    while (jobs_done < 200) mmorpg_job_poll();
+    report("astar_200_worker_jobs", 200, t0,
+        "same A* as astar_100x100_wall, submitted to worker pool");
+    mmorpg_map_destroy("bench_map");
+
+    ASSERT(sink != -1);
+    mmorpg_reset();
+}

@@ -1,0 +1,2 @@
+// 由 map_d 為每個地圖連線 clone（ES2 clone/ 式）。
+inherit "/std/char";

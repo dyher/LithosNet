@@ -1,0 +1,18 @@
+// 跨檔自訂函式 fixture A：全域 function 定義（rAthena 形狀）。
+// F_TestGreet 用自己的 .count（函式物件 scope）並在函式內
+// next 暫停對話；F_TestTriple 用 "- function" 變體形狀。
+function	script	F_TestGreet	{
+	.count++;
+	mes "[函式嚮導]";
+	mes "第 " + .count + " 次呼叫，參數 " + getarg(0, "無") + "。";
+	next;
+	return .count;
+}
+
+function	script	F_TestDouble	{
+	return getarg(0) * 2;
+}
+
+-	function	F_TestTriple	-1,{
+	return getarg(0) * 3;
+}

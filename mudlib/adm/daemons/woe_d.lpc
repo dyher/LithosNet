@@ -1,0 +1,1448 @@
+// 公會城戰（WoE）daemon：城堡/守護石/城門/華麗金屬/佔領/
+// 寶箱/攻城時段/PvP 開關/守城復活的規則與狀態。全部遊戲
+// 概念住本檔 LPC 設定與邏輯，driver 不含城戰概念；結構物
+// entity 由 map_d 以 mob 形狀生成（不可移動/不可攻擊），
+// 擊破時 map_d 回呼本檔 damage_structure 結算歸屬。
+//
+// 形狀比照 rAthena/Hercules WoE（只學形狀不複製內容）：
+// 城堡有歸屬公會/經濟/防禦、守護石未破時華麗金屬不可攻擊
+// （woe_emperium_guard 設定）、破華麗金屬者公會佔領、寶箱
+// 依經濟產出、守城公會成員在城內復活、攻城期間城堡地圖
+// GvG PvP 開啟。攻城時段在 adm/battle_config 的 woe 段
+// （woe_enabled/woe_day/woe_start_hour/woe_duration_min，
+// Hercules battle/guild.conf 形狀借鑒）；GM 可 @woe start/
+// stop 手動開關（manual override，重啟回排程）。
+//
+// 城戰深化段：城門動態格子阻擋（map_d 以原生
+// mmorpg_map_set_blocked 套用 gate_cells，破門開放/修復
+// 再擋）、守護者 NPC 召喚/強化等級/被擊破、城堡投資
+// （商業/防禦、每日次數、費用曲線）、稅收（城鎮商店買入
+// 加稅入金庫、會長領取）、寶箱產出表依經濟分級、同盟
+// 友軍判定（social_d 關係：同盟不可攻城/PvP、可守城
+// 復活/傳送）。
+//
+// 城堡同盟深化段：
+// - 協防快照：攻城開始時凍結各城「歸屬+同盟」協防名單；
+//   攻城中才結盟者不可立刻享守城復活/傳送（防臨時結盟
+//   空降協防），但不可攻盟友城堡/PvP 的禁令即時生效。
+//   佔領成功時快照改為新歸屬+其同盟（新守方）。
+// - 解盟冷卻：剛解盟（alliance_config ally_break_grace_sec
+//   內）不可攻原盟友城堡/守護者、城內不可 PvP（code 8），
+//   防守城復活點內解盟反打華麗金屬。
+// - 佔領歸屬：破華麗金屬者公會為歸屬（不因同盟協助而
+//   共享歸屬），同盟協助者記入 occupation 快照與公告。
+// - 寶箱/稅收分配：同盟總份額 ally_*_share_pct 由同盟
+//   公會均分（整數除法餘數歸歸屬公會），寶箱以
+//   chest_ledger 逐會記帳、稅收以 ally_payouts 記帳，
+//   各會會長自行領取（claim_treasure/collect_ally_payout）。
+//   已記帳份額不因事後解盟沒收；城堡被攻陷時未領寶箱
+//   併入新歸屬同盟池重新分配（戰利品形狀）。
+// - 敵對判定：guild_stance 分 owner/ally/enemy/neutral/
+//   former_ally/none；敵對與中立皆可攻城/PvP，差別在
+//   stance 顯示與 alliance_conflicts（同時同盟攻守雙方
+//   的公會列為衝突協防者，不享協防資格）。
+//
+// 誠實缺口：守護者無主動索敵 AI（被攻擊才反擊，mob
+// counter 形狀；主動追擊需原生 faction 過濾未做）、寶箱
+// 為領取形狀（非地面 entity）、WoE2 城堡未建模
+// （agitstart2 只開第二攻城旗標、共用同一批城堡）、
+// node 分圖時城堡狀態 coordinator 權威（remote 不落盤）；
+// woe_sync 快照套用形狀已備，廣播觸發點（佔領/稅收後
+// 主動推播）與同步回覆通道未接，同 social_d 誠實缺口。
+
+mapping castles;        // castle_id -> 城堡紀錄（持久化）
+nosave int manual;      // -1 跟隨排程、0 強制關、1 強制開
+nosave int manual2;     // WoE2 旗標（agitstart2；城堡共用）
+nosave int manual_started_at; // 手動/WoE2 攻城開始 epoch
+nosave mapping defender_snapshot; // castle_id -> ({ guild_id })
+nosave int snapshot_started_at;
+nosave int woe_sync_seq;
+nosave int remote;
+
+string save_path() { return "/data/woe"; }
+
+object battle_config() { return load_object("/adm/battle_config"); }
+object social_d() { return load_object("/adm/daemons/social_d"); }
+
+// 城堡定義（LPC 設定）：id/繁中名/地圖/入口/守城復活點/
+// 結構物（kind -> 名稱/位置/HP）。新增城堡加一筆 + d/<map>/
+// 格子 + map_d map_files 註冊。
+mapping definitions() {
+    return ([
+        1: ([ "id": 1, "client_id": 1, "name_zh": "普隆德拉城堡",
+              "map": "prtg_cas01", "tax_map": "prontera",
+              "gate_cells": ({ ({ 48, 75 }), ({ 49, 75 }),
+                               ({ 50, 75 }), ({ 51, 75 }),
+                               ({ 52, 75 }) }),
+              "entry_x": 50, "entry_y": 92,
+              "respawn_x": 50, "respawn_y": 18,
+              "structures": ([
+                  "gate": ([ "name_zh": "城門", "x": 50, "y": 75,
+                             "max_hp": 5000 ]),
+                  "guardian1": ([ "name_zh": "守護石一", "x": 35,
+                                  "y": 55, "max_hp": 3000 ]),
+                  "guardian2": ([ "name_zh": "守護石二", "x": 65,
+                                  "y": 55, "max_hp": 3000 ]),
+                  "emperium": ([ "name_zh": "華麗金屬", "x": 50,
+                                 "y": 25, "max_hp": 2000 ]),
+              ]),
+              "guardians": ([
+                  1: ([ "name_zh": "守護者·劍士", "x": 45, "y": 70,
+                        "base_hp": 8000, "attack": 300,
+                        "defense": 50 ]),
+                  2: ([ "name_zh": "守護者·弓手", "x": 55, "y": 70,
+                        "base_hp": 6000, "attack": 350,
+                        "defense": 30 ]),
+                  3: ([ "name_zh": "守護者·法師", "x": 40, "y": 40,
+                        "base_hp": 5000, "attack": 450,
+                        "defense": 20 ]),
+                  4: ([ "name_zh": "守護者·騎士", "x": 60, "y": 40,
+                        "base_hp": 12000, "attack": 400,
+                        "defense": 80 ]),
+              ]) ]),
+        2: ([ "id": 2, "client_id": 11, "name_zh": "吉芬城堡",
+              "map": "gefg_cas01", "tax_map": "geffen",
+              "gate_cells": ({ ({ 48, 75 }), ({ 49, 75 }),
+                               ({ 50, 75 }), ({ 51, 75 }),
+                               ({ 52, 75 }) }),
+              "entry_x": 50, "entry_y": 92,
+              "respawn_x": 50, "respawn_y": 18,
+              "structures": ([
+                  "gate": ([ "name_zh": "城門", "x": 50, "y": 75,
+                             "max_hp": 5000 ]),
+                  "guardian1": ([ "name_zh": "守護石一", "x": 35,
+                                  "y": 55, "max_hp": 3000 ]),
+                  "guardian2": ([ "name_zh": "守護石二", "x": 65,
+                                  "y": 55, "max_hp": 3000 ]),
+                  "emperium": ([ "name_zh": "華麗金屬", "x": 50,
+                                 "y": 25, "max_hp": 2000 ]),
+              ]),
+              "guardians": ([
+                  1: ([ "name_zh": "守護者·劍士", "x": 45, "y": 70,
+                        "base_hp": 8000, "attack": 300,
+                        "defense": 50 ]),
+                  2: ([ "name_zh": "守護者·弓手", "x": 55, "y": 70,
+                        "base_hp": 6000, "attack": 350,
+                        "defense": 30 ]),
+                  3: ([ "name_zh": "守護者·法師", "x": 40, "y": 40,
+                        "base_hp": 5000, "attack": 450,
+                        "defense": 20 ]),
+                  4: ([ "name_zh": "守護者·騎士", "x": 60, "y": 40,
+                        "base_hp": 12000, "attack": 400,
+                        "defense": 80 ]),
+              ]) ]),
+    ]);
+}
+
+// 寶箱內容表（LPC 設定，輪替給予）：aegis 名需存在於
+// item_db（sample 已含）。形狀比照 rAthena castle treasure
+// 掉落表，內容自寫骨架。
+mixed *treasure_table() { return treasure_table_for(0); }
+
+// 寶箱產出表依經濟投資分級：經濟越高，輪替池加入更高階
+// 內容（形狀比照 rAthena 經濟影響寶箱品質）。
+mixed *treasure_table_for(int econ) {
+    mixed *table = ({ ([ "aegis": "Emperium", "count": 1 ]),
+                      ([ "aegis": "Red_Potion", "count": 10 ]),
+                      ([ "aegis": "Blue_Potion", "count": 5 ]) });
+    if (econ >= 10)
+        table += ({ ([ "aegis": "White_Potion", "count": 10 ]),
+                    ([ "aegis": "Elunium", "count": 1 ]) });
+    if (econ >= 50)
+        table += ({ ([ "aegis": "Oridecon", "count": 2 ]),
+                    ([ "aegis": "Enriched_Elunium",
+                       "count": 1 ]) });
+    return table;
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+}
+
+// 結構物 HP 依 battle_config woe_structure_hp_pct 縮放
+// （100 = 定義值；測試/GM 可調低加速攻城驗證），再依城堡
+// 防禦投資加成（每點防禦 +1% 上限 HP，華麗金屬不加成
+// ——rAthena 防禦投資強化城門/守護石形狀）。
+int structure_max_hp(mapping castle, string kind, mapping sdef) {
+    int pct = battle_config()->query("woe_structure_hp_pct");
+    if (pct <= 0) pct = 100;
+    int hp = sdef["max_hp"] * pct / 100;
+    if (castle && kind != "emperium" && castle["defense"] > 0)
+        hp = hp * (100 + castle["defense"]) / 100;
+    return hp < 1 ? 1 : hp;
+}
+
+void reset_structures(mapping castle) {
+    mapping def = definitions()[castle["id"]];
+    castle["structures"] = ([]);
+    foreach (mixed kind in keys(def["structures"])) {
+        mapping sdef = def["structures"][kind];
+        int max_hp = structure_max_hp(castle, kind, sdef);
+        castle["structures"][kind] = ([
+            "hp": max_hp, "max_hp": max_hp ]);
+    }
+}
+
+// 依定義補齊城堡紀錄（舊存檔/新城堡相容）。
+void ensure_castles() {
+    if (!mapp(castles)) castles = ([]);
+    foreach (mixed id in keys(definitions())) {
+        if (!castles[id]) {
+            castles[id] = ([ "id": id, "owner_guild": 0,
+                             "econ": 0, "defense": 0,
+                             "chests": 0, "occupied_at": 0,
+                             "structures": ([]) ]);
+            reset_structures(castles[id]);
+        }
+        ensure_castle_fields(castles[id]);
+    }
+}
+
+// 舊存檔相容：補投資/稅收/守護者缺鍵。
+// 同盟分配/冷卻設定（LPC 設定，driver 無此概念）。
+mapping alliance_config() {
+    return ([ "ally_chest_share_pct": 30,  // 寶箱同盟總份額%
+              "ally_tax_share_pct": 30,    // 稅收同盟總份額%
+              "ally_break_grace_sec": 3600 ]); // 解盟冷卻秒數
+}
+
+void ensure_castle_fields(mapping castle) {
+    if (!intp(castle["tax_rate"])) castle["tax_rate"] = 0;
+    if (!intp(castle["treasury"])) castle["treasury"] = 0;
+    if (!intp(castle["guardian_level"]))
+        castle["guardian_level"] = 0;
+    if (!intp(castle["invest_day"])) castle["invest_day"] = 0;
+    if (!intp(castle["invested_econ_today"]))
+        castle["invested_econ_today"] = 0;
+    if (!intp(castle["invested_def_today"]))
+        castle["invested_def_today"] = 0;
+    if (!mapp(castle["guardians"])) castle["guardians"] = ([]);
+    if (!mapp(castle["structures"])) castle["structures"] = ([]);
+    if (!mapp(castle["chest_ledger"]))
+        castle["chest_ledger"] = ([]);
+    if (!mapp(castle["ally_payouts"]))
+        castle["ally_payouts"] = ([]);
+    if (!mapp(castle["occupation"])) castle["occupation"] = ([]);
+}
+
+void create() {
+    castles = ([]);
+    manual = -1;
+    manual2 = 0;
+    manual_started_at = 0;
+    defender_snapshot = ([]);
+    snapshot_started_at = 0;
+    woe_sync_seq = 0;
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    catch(restore_object(save_path()));
+    ensure_castles();
+    object node_d = load_object("/adm/daemons/node_d");
+    node_d->register_handler("woe_castle", this_object(),
+                             "on_node_woe");
+    node_d->register_handler("woe_sync", this_object(),
+                             "on_node_woe");
+    write("[woe] castles=" + sizeof(castles) + "\n");
+}
+
+mixed *node_topics() { return ({ "woe_castle", "woe_sync" }); }
+
+// ---- 攻城時段 ------------------------------------------------------
+// 排程判定（純函式，epoch 參數供測試）：battle_config woe
+// 段——woe_enabled 0 全關；woe_day 0..6（0=週日）、7=每日；
+// woe_start_hour 起 woe_duration_min 分鐘。
+int schedule_active(int epoch) {
+    object bc = battle_config();
+    if (!bc->query("woe_enabled")) return 0;
+    mapping lt = localtime(epoch);
+    int day = bc->query("woe_day");
+    if (day >= 0 && day <= 6 && lt["wday"] != day) return 0;
+    int start = bc->query("woe_start_hour") * 60;
+    int dur = bc->query("woe_duration_min");
+    int now = lt["hour"] * 60 + lt["min"];
+    return now >= start && now < start + dur ? 1 : 0;
+}
+
+int woe_active() {
+    if (manual2) return 1;
+    if (manual >= 0) return manual;
+    return schedule_active(time());
+}
+int woe2_active() { return manual2 ? 1 : 0; }
+int query_manual() { return manual; }
+
+// GM 手動開關：1 開、0 關、-1 回排程。回公告文字。
+string set_manual(int value) {
+    manual = value;
+    if (value == 1) {
+        manual_started_at = time();
+        refresh_defender_snapshot();
+        return "[城戰] 公會城戰開始！攻陷城堡、擊破華麗金屬者佔領城堡。";
+    }
+    if (value == 0) {
+        manual_started_at = 0;
+        defender_snapshot = ([]);
+        snapshot_started_at = 0;
+        return "[城戰] 公會城戰結束，城堡歸屬以現況為準。";
+    }
+    return "[城戰] 城戰時段回歸排程設定。";
+}
+
+// 本場攻城開始 epoch（手動以開啟時刻、排程以當日開始
+// 分鐘推算；非攻城時段回 0）。
+int woe_started_at() {
+    if (!woe_active()) return 0;
+    if (manual_started_at) return manual_started_at;
+    object bc = battle_config();
+    mapping lt = localtime(time());
+    int elapsed_min = lt["hour"] * 60 + lt["min"] -
+        bc->query("woe_start_hour") * 60;
+    return elapsed_min > 0 ? time() - elapsed_min * 60 : time();
+}
+
+// 凍結各城協防名單（歸屬 + 當下同盟）。排程攻城無開啟
+// 事件，首次判定時懶凍結（snapshot_started_at 對齊
+// woe_started_at）；手動開啟/佔領時主動刷新。
+void refresh_defender_snapshot() {
+    ensure_castles();
+    defender_snapshot = ([]);
+    foreach (mixed id in keys(definitions())) {
+        mapping castle = castles[id];
+        mixed *defenders = ({});
+        if (castle["owner_guild"]) {
+            defenders += ({ castle["owner_guild"] });
+            foreach (mixed ally in
+                     social_d()->guild_allies(
+                         castle["owner_guild"]))
+                if (social_d()->query_guild(ally))
+                    defenders += ({ ally });
+        }
+        defender_snapshot[id] = defenders;
+    }
+    snapshot_started_at = woe_started_at();
+    if (!snapshot_started_at) snapshot_started_at = time();
+}
+
+void ensure_defender_snapshot() {
+    if (!woe_active()) return;
+    if (!sizeof(defender_snapshot) ||
+        snapshot_started_at != woe_started_at())
+        refresh_defender_snapshot();
+}
+
+mixed *query_defender_snapshot(int castle_id) {
+    ensure_defender_snapshot();
+    return defender_snapshot[castle_id]
+        ? defender_snapshot[castle_id] + ({}) : ({});
+}
+
+// agitstart/agitend（WoE1）與 agitstart2/agitend2（WoE2）
+// script 形狀：回公告文字；已在該狀態回 ""（script handler
+// 以此回 0/1）。WoE2 城堡未建模，旗標與 WoE1 共用城堡
+// 攻城判定（誠實缺口見檔頭）。
+string agit_start(int second) {
+    if (second) {
+        if (manual2) return "";
+        manual2 = 1;
+        manual_started_at = time();
+        refresh_defender_snapshot();
+        return "[城戰] 第二公會城戰（WoE2）開始！";
+    }
+    if (manual == 1) return "";
+    return set_manual(1);
+}
+int agit_check(int second) {
+    if (second) return manual2 ? 1 : 0;
+    if (manual >= 0) return manual;
+    return schedule_active(time());
+}
+string agit_end(int second) {
+    if (second) {
+        if (!manual2) return "";
+        manual2 = 0;
+        if (manual != 1) {
+            manual_started_at = 0;
+            defender_snapshot = ([]);
+            snapshot_started_at = 0;
+        }
+        return "[城戰] 第二公會城戰（WoE2）結束，城堡歸屬以現況為準。";
+    }
+    if (manual == 0) return "";
+    return set_manual(0);
+}
+
+// ---- 城堡查詢 ------------------------------------------------------
+mapping query_castle(mixed castle_ref) {
+    ensure_castles();
+    if (intp(castle_ref)) return castles[castle_ref];
+    if (stringp(castle_ref)) {
+        foreach (mixed id in keys(definitions())) {
+            mapping def = definitions()[id];
+            if (def["map"] == castle_ref || def["name_zh"] == castle_ref)
+                return castles[id];
+        }
+    }
+    return 0;
+}
+mapping query_definition(int castle_id) {
+    return definitions()[castle_id];
+}
+int is_castle_map(string map) {
+    foreach (mixed id in keys(definitions()))
+        if (definitions()[id]["map"] == map) return 1;
+    return 0;
+}
+mapping castle_by_map(string map) { return query_castle(map); }
+mixed *query_castle_ids() { return keys(definitions()); }
+
+// 現代 client 城堡 UI（0x0b27 清單/0x0b2c 投資資訊/
+// 0x0b28 傳送請求）以 client_id 指稱城堡（rAthena
+// castle_db ClientId 形狀：prtg_cas01=1、gefg_cas01=11；
+// 本骨架只有兩城，其餘 client_id 查無回 0）。
+mapping castle_by_client_id(int client_id) {
+    ensure_castles();
+    foreach (mixed id in keys(definitions()))
+        if (definitions()[id]["client_id"] == client_id)
+            return castles[id];
+    return 0;
+}
+
+// 公會擁有的城堡 client_id 清單（0x0b27 推送形狀；
+// 無城堡回空陣列，呼叫端比照 rAthena 不送封包）。
+mixed *client_castle_ids_for_guild(int guild_id) {
+    mixed *out = ({});
+    if (!guild_id) return out;
+    ensure_castles();
+    foreach (mixed id in keys(definitions()))
+        if (castles[id]["owner_guild"] == guild_id &&
+            definitions()[id]["client_id"])
+            out += ({ definitions()[id]["client_id"] });
+    return out;
+}
+
+// 城堡傳送費用（rAthena WarpCost/WarpCostSiege 形狀，
+// 預設 100/100000，battle_config 旋鈕）。
+int castle_warp_cost() {
+    object bc = battle_config();
+    return woe_active() ? bc->query("woe_warp_cost_siege")
+                        : bc->query("woe_warp_cost");
+}
+
+string owner_name(mapping castle) {
+    if (!castle["owner_guild"]) return "無歸屬";
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    return guild ? guild["name"] : "已解散公會";
+}
+
+// ---- 同盟 / 敵對立場 -----------------------------------------------
+// guild_stance: "owner" 歸屬、"ally" 同盟協防、"enemy"
+// 宣告敵對、"former_ally" 解盟冷卻中、"neutral" 中立、
+// "none" 無公會/無歸屬城堡的無關者。
+int ally_break_grace_active(int guild_a, int guild_b) {
+    int broken = social_d()->former_ally_broken_at(guild_a,
+                                                   guild_b);
+    return broken &&
+        time() - broken < alliance_config()["ally_break_grace_sec"]
+        ? 1 : 0;
+}
+
+string guild_stance(int guild_id, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !guild_id) return "none";
+    if (!castle["owner_guild"]) return "neutral";
+    if (guild_id == castle["owner_guild"]) return "owner";
+    if (social_d()->are_allied(guild_id, castle["owner_guild"]))
+        return "ally";
+    if (ally_break_grace_active(guild_id, castle["owner_guild"]))
+        return "former_ally";
+    if (social_d()->are_enemies(guild_id, castle["owner_guild"]))
+        return "enemy";
+    return "neutral";
+}
+string char_stance(int char_id, int castle_id) {
+    return guild_stance(social_d()->guild_id_of(char_id),
+                        castle_id);
+}
+
+// 協防資格（守城復活/傳送）：歸屬恆可；同盟須在攻城
+// 開始快照內且目前仍同盟（攻城中結盟/解盟皆不享）。
+// 非攻城時段同盟可傳送回盟友城堡（日常形狀）。
+int is_castle_defender(int char_id, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !castle["owner_guild"]) return 0;
+    int guild_id = social_d()->guild_id_of(char_id);
+    if (!guild_id) return 0;
+    if (guild_id == castle["owner_guild"]) return 1;
+    if (!social_d()->are_allied(guild_id, castle["owner_guild"]))
+        return 0;
+    if (!woe_active()) return 1;
+    ensure_defender_snapshot();
+    return member_array(guild_id,
+                        defender_snapshot[castle_id]
+                            ? defender_snapshot[castle_id]
+                            : ({})) >= 0 ? 1 : 0;
+}
+
+// 協防名單（顯示/同步形狀）：歸屬 + 同盟，標示本場是否
+// 具協防資格（快照內）與是否衝突（同時同盟某敵對方）。
+mixed *castle_defenders(int castle_id) {
+    mapping castle = query_castle(castle_id);
+    mixed *out = ({});
+    if (!castle || !castle["owner_guild"]) return out;
+    ensure_defender_snapshot();
+    mixed *snapshot = defender_snapshot[castle_id]
+        ? defender_snapshot[castle_id] : ({});
+    mixed *ids = ({ castle["owner_guild"] }) +
+        social_d()->guild_allies(castle["owner_guild"]);
+    foreach (mixed guild_id in ids) {
+        mapping guild = social_d()->query_guild(guild_id);
+        if (!guild) continue;
+        out += ({ ([ "guild_id": guild_id,
+                     "name": guild["name"],
+                     "role": guild_id == castle["owner_guild"]
+                         ? "owner" : "ally",
+                     "eligible": !woe_active() ||
+                         member_array(guild_id, snapshot) >= 0
+                         ? 1 : 0 ]) });
+    }
+    return out;
+}
+
+// 敵對名單（歸屬公會的宣告敵對者；中立攻方不在此列）。
+mixed *castle_hostiles(int castle_id) {
+    mapping castle = query_castle(castle_id);
+    mixed *out = ({});
+    if (!castle || !castle["owner_guild"]) return out;
+    foreach (mixed guild_id in
+             social_d()->guild_enemies(castle["owner_guild"])) {
+        mapping guild = social_d()->query_guild(guild_id);
+        if (guild)
+            out += ({ ([ "guild_id": guild_id,
+                         "name": guild["name"],
+                         "role": "enemy" ]) });
+    }
+    return out;
+}
+
+// 同時同盟攻守雙方的衝突公會：對攻方是盟友、對守方也是
+// 盟友者不可攻城（code 7 已擋）也不應被算作任一方戰力，
+// 本函式供公告/戰報標示。
+mixed *alliance_conflicts(int attacker_guild, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    mixed *out = ({});
+    if (!castle || !castle["owner_guild"] || !attacker_guild)
+        return out;
+    foreach (mixed ally in social_d()->guild_allies(attacker_guild))
+        if (ally != castle["owner_guild"] &&
+            social_d()->are_allied(ally, castle["owner_guild"]))
+            out += ({ ally });
+    return out;
+}
+
+// ---- 同盟分配（寶箱/稅收共用形狀）---------------------------------
+// total 依 pct 切同盟總池、同盟均分（floor），餘數全歸
+// 歸屬公會。回 ([ guild_id: amount ])（含歸屬鍵）。
+mapping split_alliance_share(int total, int owner_guild,
+                             mixed *allies, int pct) {
+    mapping out = ([ owner_guild: total ]);
+    if (total <= 0 || !sizeof(allies) || pct <= 0) return out;
+    if (pct > 100) pct = 100;
+    int pool = total * pct / 100;
+    int each = pool / sizeof(allies);
+    if (each <= 0) return out;
+    out[owner_guild] = total - each * sizeof(allies);
+    foreach (mixed ally in allies) out[ally] = each;
+    return out;
+}
+
+mixed *existing_allies(int guild_id) {
+    mixed *out = ({});
+    foreach (mixed ally in social_d()->guild_allies(guild_id))
+        if (social_d()->query_guild(ally)) out += ({ ally });
+    return out;
+}
+
+mapping chest_distribution_preview(int castle_id, int total) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !castle["owner_guild"]) return ([]);
+    return split_alliance_share(
+        total, castle["owner_guild"],
+        existing_allies(castle["owner_guild"]),
+        alliance_config()["ally_chest_share_pct"]);
+}
+mapping tax_distribution_preview(int castle_id, int total) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !castle["owner_guild"]) return ([]);
+    return split_alliance_share(
+        total, castle["owner_guild"],
+        existing_allies(castle["owner_guild"]),
+        alliance_config()["ally_tax_share_pct"]);
+}
+
+// chest_ledger 與 chests 總數對齊：script setcastledata
+// 直接改總數時，差額歸歸屬公會（增）或先扣歸屬份額
+// （減，不足再依序扣其他會），帳本永遠加總等於總數。
+void sync_chest_ledger(mapping castle) {
+    ensure_castle_fields(castle);
+    int sum = 0;
+    foreach (mixed guild_id in keys(castle["chest_ledger"]))
+        sum += castle["chest_ledger"][guild_id];
+    int diff = castle["chests"] - sum;
+    if (diff > 0) {
+        int owner = castle["owner_guild"];
+        castle["chest_ledger"][owner] =
+            (castle["chest_ledger"][owner]
+                ? castle["chest_ledger"][owner] : 0) + diff;
+    } else if (diff < 0) {
+        int cut = -diff;
+        mixed *order = ({ castle["owner_guild"] }) +
+            keys(castle["chest_ledger"]);
+        foreach (mixed guild_id in order) {
+            if (cut <= 0) break;
+            int have = castle["chest_ledger"][guild_id]
+                ? castle["chest_ledger"][guild_id] : 0;
+            int take = have < cut ? have : cut;
+            if (take > 0) {
+                castle["chest_ledger"][guild_id] = have - take;
+                cut -= take;
+            }
+        }
+    }
+    foreach (mixed guild_id in keys(castle["chest_ledger"]))
+        if (castle["chest_ledger"][guild_id] <= 0)
+            map_delete(castle["chest_ledger"], guild_id);
+}
+
+// 繁中狀態摘要（@woe status / 城堡 NPC 共用）。
+string status_text() {
+    ensure_castles();
+    string out = "[城戰] " +
+        (woe_active() ? "攻城進行中" : "非攻城時段");
+    foreach (mixed id in keys(definitions())) {
+        mapping def = definitions()[id];
+        mapping castle = castles[id];
+        out += "\n" + def["name_zh"] + "（" + def["map"] +
+               "）歸屬：" + owner_name(castle) +
+               " 經濟 " + castle["econ"] +
+               " 防禦 " + castle["defense"] +
+               " 寶箱 " + castle["chests"] +
+               " 稅率 " + castle["tax_rate"] + "%" +
+               " 金庫 " + castle["treasury"] + "z" +
+               " 守護者強化 Lv" + castle["guardian_level"] +
+               "（存活 " + alive_guardians(castle["id"]) + "）";
+        mixed *defender_names = ({});
+        foreach (mixed d in castle_defenders(castle["id"]))
+            if (d["role"] == "ally")
+                defender_names += ({ d["name"] +
+                    (d["eligible"] ? "" : "（本場未具協防資格）") });
+        if (sizeof(defender_names))
+            out += "\n  同盟協防：" +
+                   implode(defender_names, "、");
+        mixed *hostile_names = ({});
+        foreach (mixed h in castle_hostiles(castle["id"]))
+            hostile_names += ({ h["name"] });
+        if (sizeof(hostile_names))
+            out += "\n  宣告敵對：" +
+                   implode(hostile_names, "、");
+        int payout_total = 0;
+        foreach (mixed guild_id in keys(castle["ally_payouts"]))
+            payout_total += castle["ally_payouts"][guild_id];
+        if (payout_total > 0)
+            out += "\n  同盟稅收待領：" + payout_total + "z";
+        foreach (mixed kind in ({ "gate", "guardian1",
+                                  "guardian2", "emperium" })) {
+            mapping st = castle["structures"][kind];
+            out += "\n  " + def["structures"][kind]["name_zh"] +
+                   " HP " + (st ? st["hp"] : 0) + "/" +
+                   (st ? st["max_hp"] : 0);
+        }
+    }
+    return out;
+}
+
+// ---- 結構物攻擊與佔領 ----------------------------------------------
+// 可否攻擊結構物。code: 0 可、1 非攻城時段、2 未入公會、
+// 3 守城方不可攻擊自家結構、4 守護石未破（華麗金屬保護）、
+// 5 結構物已破、6 未知城堡/結構、7 同盟友軍、
+// 8 解盟冷卻中（剛解盟不可反攻原盟友）。
+int check_attack_structure(int char_id, int castle_id, string kind) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !definitions()[castle_id]["structures"][kind])
+        return 6;
+    if (!woe_active()) return 1;
+    int guild_id = social_d()->guild_id_of(char_id);
+    if (!guild_id) return 2;
+    if (guild_id == castle["owner_guild"]) return 3;
+    if (castle["owner_guild"] &&
+        social_d()->are_allied(guild_id, castle["owner_guild"]))
+        return 7;
+    if (castle["owner_guild"] &&
+        ally_break_grace_active(guild_id, castle["owner_guild"]))
+        return 8;
+    mapping st = castle["structures"][kind];
+    if (!st || st["hp"] <= 0) return 5;
+    if (kind == "emperium" &&
+        battle_config()->query("woe_emperium_guard")) {
+        if (castle["structures"]["guardian1"]["hp"] > 0 ||
+            castle["structures"]["guardian2"]["hp"] > 0)
+            return 4;
+    }
+    return 0;
+}
+
+string attack_error_text(int code) {
+    switch (code) {
+        case 1: return "非攻城時段，城堡結構不可攻擊";
+        case 2: return "未加入公會者不可參與攻城";
+        case 3: return "守城方不可攻擊自家城堡結構";
+        case 4: return "守護石未破，華麗金屬受到保護";
+        case 5: return "該結構物已被擊破";
+        case 7: return "同盟公會不可攻擊盟友城堡";
+        case 8: return "剛解除同盟，冷卻期間不可攻擊原盟友城堡";
+        default: return "未知城堡或結構物";
+    }
+}
+
+// 結構物受擊結算（map_d 擊破/命中時呼叫；damage 為本次
+// 傷害）。回 ([ "ok":, "code":, "hp":, "dead":, "occupied":,
+// "announce": 繁中公告或 "" ])。破華麗金屬 -> 佔領：歸屬
+// 變更、經濟/防禦重置形狀（經濟歸 0、防禦歸 0，rAthena
+// 佔領重置形狀）、結構物全回復、寶箱產出（基礎數 +
+// 經濟/10，battle_config woe_treasure_base）。
+mapping damage_structure(int char_id, int castle_id, string kind,
+                         int damage) {
+    int code = check_attack_structure(char_id, castle_id, kind);
+    mapping castle = query_castle(castle_id);
+    if (code != 0)
+        return ([ "ok": 0, "code": code,
+                  "error": attack_error_text(code),
+                  "hp": castle && castle["structures"][kind]
+                        ? castle["structures"][kind]["hp"] : 0,
+                  "dead": 0, "occupied": 0, "announce": "" ]);
+    mapping def = definitions()[castle_id];
+    mapping st = castle["structures"][kind];
+    if (damage < 0) damage = 0;
+    st["hp"] -= damage;
+    if (st["hp"] < 0) st["hp"] = 0;
+    int dead = st["hp"] <= 0 ? 1 : 0;
+    string announce = "";
+    int occupied = 0;
+    if (dead && kind != "emperium")
+        announce = "[城戰] " + def["name_zh"] + "的" +
+                   def["structures"][kind]["name_zh"] +
+                   "被擊破了！";
+    if (dead && kind == "emperium") {
+        int guild_id = social_d()->guild_id_of(char_id);
+        mapping guild = social_d()->query_guild(guild_id);
+        int previous_owner = castle["owner_guild"];
+        mixed *allies = existing_allies(guild_id);
+        int chests = battle_config()->query("woe_treasure_base") +
+                     castle["econ"] / 10;
+        if (chests < 1) chests = 1;
+        castle["owner_guild"] = guild_id;
+        castle["econ"] = 0;
+        castle["defense"] = 0;
+        castle["tax_rate"] = 0;
+        castle["guardian_level"] = 0;
+        castle["guardians"] = ([]);
+        castle["invested_econ_today"] = 0;
+        castle["invested_def_today"] = 0;
+        // 未領寶箱併入新池，依新歸屬同盟重新分配記帳
+        castle["chests"] += chests;
+        castle["chest_ledger"] = split_alliance_share(
+            castle["chests"], guild_id, allies,
+            alliance_config()["ally_chest_share_pct"]);
+        sync_chest_ledger(castle);
+        castle["occupation"] = ([
+            "guild_id": guild_id, "breaker_char": char_id,
+            "previous_owner": previous_owner,
+            "allies": allies, "at": time(),
+            "chests_produced": chests,
+            "chest_distribution": castle["chest_ledger"] + ([]) ]);
+        castle["occupied_at"] = time();
+        reset_structures(castle);
+        // 新守方協防快照（歸屬+同盟即刻具協防資格）
+        if (woe_active()) {
+            defender_snapshot[castle_id] =
+                ({ guild_id }) + allies;
+            snapshot_started_at = woe_started_at();
+        }
+        // 佔領公會經驗（技能點來源：預設 3000 恰升至 Lv3，
+        // 可配公會認可 + 守護者研究）
+        social_d()->add_guild_exp(guild_id,
+            battle_config()->query("woe_occupy_guild_exp"));
+        occupied = 1;
+        announce = "[城戰] 公會「" +
+                   (guild ? guild["name"] : "?") + "」佔領了" +
+                   def["name_zh"] + "！寶箱產出 " + chests + " 箱。";
+        if (sizeof(allies)) {
+            mixed *ally_names = ({});
+            foreach (mixed ally in allies)
+                ally_names += ({ social_d()->query_guild(ally)
+                                 ["name"] });
+            announce += "同盟協助：" +
+                        implode(ally_names, "、") +
+                        "（寶箱同盟份額 " +
+                        alliance_config()["ally_chest_share_pct"] +
+                        "% 記帳待領）。";
+        }
+        write("[woe] castle " + castle_id + " occupied by guild " +
+              guild_id + " chests+" + chests + "\n");
+    }
+    persist();
+    return ([ "ok": 1, "code": 0, "hp": st["hp"], "dead": dead,
+              "occupied": occupied, "announce": announce,
+              "occupation": castle["occupation"],
+              "chest_ledger": castle["chest_ledger"] + ([]) ]);
+}
+
+// ---- 寶箱 ----------------------------------------------------------
+// 領取一只寶箱：有 chest_ledger 份額的公會會長（歸屬
+// 或同盟分配）。回 ([ "ok":, "code":, "aegis":, "count":,
+// "chests": 總剩餘, "guild_chests": 本會剩餘 ])；code:
+// 1 無份額/非會長、2 無寶箱、3 未知城堡。物品給予由呼叫端
+// （map_d）以 player 物件執行，本檔只結算資格與內容。
+mapping claim_treasure(int char_id, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 3 ]);
+    sync_chest_ledger(castle);
+    int guild_id = social_d()->guild_id_of(char_id);
+    mapping guild = social_d()->query_guild(guild_id);
+    if (!guild || guild["master"] != char_id)
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅有寶箱記帳份額的公會會長可領取" ]);
+    if (castle["chests"] <= 0)
+        return ([ "ok": 0, "code": 2, "error": "目前沒有寶箱" ]);
+    if (!castle["chest_ledger"][guild_id])
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅有寶箱記帳份額的公會會長可領取" ]);
+    mixed *table = treasure_table_for(castle["econ"]);
+    mapping entry = table[castle["chests"] % sizeof(table)];
+    castle["chests"]--;
+    castle["chest_ledger"][guild_id]--;
+    sync_chest_ledger(castle);
+    persist();
+    return ([ "ok": 1, "code": 0, "aegis": entry["aegis"],
+              "count": entry["count"], "chests": castle["chests"],
+              "guild_chests": castle["chest_ledger"][guild_id]
+                  ? castle["chest_ledger"][guild_id] : 0 ]);
+}
+
+// ---- PvP / 復活 / 傳送 ---------------------------------------------
+// 城戰期間 PvP 開關：城堡地圖 + 攻城進行中 + 雙方公會
+// 不同且非同盟（皆須入會）。非城堡地圖一律關閉（骨架：
+// 競技場/PvP 地圖未做）。
+int pvp_allowed(string map, int attacker_char, int target_char) {
+    if (!is_castle_map(map) || !woe_active()) return 0;
+    int a = social_d()->guild_id_of(attacker_char);
+    int t = social_d()->guild_id_of(target_char);
+    if (!a || !t || a == t) return 0;
+    if (social_d()->are_allied(a, t)) return 0;
+    if (ally_break_grace_active(a, t)) return 0;
+    return 1;
+}
+
+// 守城方復活點：攻城期間在自家城堡地圖死亡的歸屬公會成員
+// 於城內復活；其餘回 0（走存檔點）。回 ({ map, x, y })。
+mixed *respawn_point(int char_id, string map) {
+    mapping castle = castle_by_map(map);
+    if (!castle || !woe_active()) return 0;
+    if (!is_castle_defender(char_id, castle["id"])) return 0;
+    mapping def = definitions()[castle["id"]];
+    return ({ map, def["respawn_x"], def["respawn_y"] });
+}
+
+// 守城傳送形狀：歸屬公會成員可傳送回自家城堡入口（@woe
+// warp / 城堡 NPC）。回 ({ map, x, y }) 或 0。
+mixed *castle_warp_point(int char_id) {
+    int guild_id = social_d()->guild_id_of(char_id);
+    if (!guild_id) return 0;
+    ensure_castles();
+    foreach (mixed id in keys(definitions()))
+        if (is_castle_defender(char_id, id)) {
+            mapping def = definitions()[id];
+            return ({ def["map"], def["entry_x"], def["entry_y"] });
+        }
+    return 0;
+}
+
+// 管理重置（GM/script 形狀）：城堡回無歸屬、結構全回復。
+mapping admin_reset_castle(int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 6 ]);
+    castle["owner_guild"] = 0;
+    castle["econ"] = 0;
+    castle["defense"] = 0;
+    castle["chests"] = 0;
+    castle["occupied_at"] = 0;
+    castle["tax_rate"] = 0;
+    castle["treasury"] = 0;
+    castle["guardian_level"] = 0;
+    castle["guardians"] = ([]);
+    castle["invested_econ_today"] = 0;
+    castle["invested_def_today"] = 0;
+    castle["chest_ledger"] = ([]);
+    castle["ally_payouts"] = ([]);
+    castle["occupation"] = ([]);
+    reset_structures(castle);
+    if (woe_active()) refresh_defender_snapshot();
+    persist();
+    return ([ "ok": 1, "code": 0 ]);
+}
+
+// ---- 守護者 NPC ----------------------------------------------------
+// 城堡守護者（guardian）：歸屬公會會長召喚（需 GD_GUARD
+// RESEARCH 公會技能，battle_config 可關），每城堡 4 槽位
+// （definitions guardians 設定位置/基礎數值）。強化等級
+// guardian_level（會長付費升級）+ GD_GUARDUP 技能等級
+// 決定有效等級，每級 HP/攻擊 +20%。entity 由 map_d 以
+// mob 形狀生成（被攻擊反擊、無主動索敵，誠實缺口見檔頭），
+// HP 權威在本檔 guardians[slot] 紀錄。
+int guardian_effective_level(mapping castle) {
+    int skill = castle["owner_guild"]
+        ? social_d()->guild_skill_level(castle["owner_guild"],
+                                        10003) : 0;
+    return castle["guardian_level"] + skill;
+}
+
+mapping guardian_stats(int castle_id, int slot) {
+    mapping def = definitions()[castle_id];
+    mapping castle = query_castle(castle_id);
+    if (!def || !castle || !def["guardians"][slot]) return 0;
+    mapping gdef = def["guardians"][slot];
+    int level = guardian_effective_level(castle);
+    int pct = battle_config()->query("woe_guardian_hp_pct");
+    if (pct <= 0) pct = 100;
+    int hp = gdef["base_hp"] * (100 + 20 * level) / 100;
+    hp = hp * pct / 100;
+    return ([ "name_zh": gdef["name_zh"], "x": gdef["x"],
+              "y": gdef["y"],
+              "max_hp": hp < 1 ? 1 : hp,
+              "attack": gdef["attack"] * (100 + 20 * level) / 100,
+              "defense": gdef["defense"] + 5 * level,
+              "level": level ]);
+}
+
+int alive_guardians(int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return 0;
+    int n = 0;
+    foreach (mixed slot in keys(castle["guardians"]))
+        if (castle["guardians"][slot]["alive"]) n++;
+    return n;
+}
+
+mapping query_guardian(int castle_id, int slot) {
+    mapping castle = query_castle(castle_id);
+    return castle ? castle["guardians"][slot] : 0;
+}
+
+// 召喚結算（不含 entity 生成，map_d 負責）。player 為 0
+// 時為 script 無玩家形狀（免費用/技能檢查，castle NPC
+// OnInit 形狀）。code: 1 非歸屬會長 2 槽位已有存活守護者
+// 3 缺守護者研究技能 4 zeny 不足 6 未知城堡/槽位。
+mapping summon_guardian(object player, int castle_id, int slot) {
+    mapping castle = query_castle(castle_id);
+    mapping stats = guardian_stats(castle_id, slot);
+    if (!castle || !stats)
+        return ([ "ok": 0, "code": 6, "error": "未知城堡或守護者槽位" ]);
+    if (player) {
+        mapping guild = social_d()->query_guild(
+            castle["owner_guild"]);
+        if (!guild || guild["master"] != player->query_char_id())
+            return ([ "ok": 0, "code": 1,
+                      "error": "僅歸屬公會會長可召喚守護者" ]);
+        if (battle_config()->query("woe_guardian_require_skill") &&
+            !social_d()->guild_skill_level(castle["owner_guild"],
+                                           10002))
+            return ([ "ok": 0, "code": 3,
+                      "error": "需先學習公會技能「守護者研究」" ]);
+    }
+    mapping cur = castle["guardians"][slot];
+    if (cur && cur["alive"])
+        return ([ "ok": 0, "code": 2,
+                  "error": "該槽位守護者仍存活" ]);
+    int cost = battle_config()->query("woe_guardian_cost");
+    if (player && cost > 0 && !player->spend_zeny(cost))
+        return ([ "ok": 0, "code": 4, "error": "zeny 不足" ]);
+    castle["guardians"][slot] = ([
+        "slot": slot, "hp": stats["max_hp"],
+        "max_hp": stats["max_hp"], "alive": 1,
+        "level": stats["level"], "summoned_at": time() ]);
+    persist();
+    write("[woe] guardian castle=" + castle_id + " slot=" + slot +
+          " hp=" + stats["max_hp"] + " lv=" + stats["level"] + "\n");
+    return ([ "ok": 1, "code": 0, "castle_id": castle_id,
+              "slot": slot, "stats": stats, "cost": cost,
+              "announce": "[城戰] " +
+                  definitions()[castle_id]["name_zh"] + "的" +
+                  stats["name_zh"] + "被召喚了！" ]);
+}
+
+// 守護者強化：會長付費提升 guardian_level（上限 10；
+// 存活守護者 HP 上限同步提升、現有 HP 補差額）。
+mapping upgrade_guardians(object player, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 6,
+                           "error": "未知城堡" ]);
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    if (!guild || guild["master"] != player->query_char_id())
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅歸屬公會會長可強化守護者" ]);
+    if (castle["guardian_level"] >= 10)
+        return ([ "ok": 0, "code": 2, "error": "守護者強化已達上限" ]);
+    int cost = battle_config()->query("woe_guardian_upgrade_cost")
+        * (castle["guardian_level"] + 1);
+    if (cost > 0 && !player->spend_zeny(cost))
+        return ([ "ok": 0, "code": 4, "error": "zeny 不足" ]);
+    castle["guardian_level"]++;
+    foreach (mixed slot in keys(castle["guardians"])) {
+        mapping g = castle["guardians"][slot];
+        if (!g["alive"]) continue;
+        mapping stats = guardian_stats(castle_id, slot);
+        int delta = stats["max_hp"] - g["max_hp"];
+        g["max_hp"] = stats["max_hp"];
+        if (delta > 0) g["hp"] += delta;
+        g["level"] = stats["level"];
+    }
+    persist();
+    return ([ "ok": 1, "code": 0, "cost": cost,
+              "level": castle["guardian_level"] ]);
+}
+
+// 可否攻擊守護者：code 同 check_attack_structure 家族
+// （5 = 未召喚/已擊破）。
+int check_attack_guardian(int char_id, int castle_id, int slot) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !definitions()[castle_id]["guardians"][slot])
+        return 6;
+    if (!woe_active()) return 1;
+    int guild_id = social_d()->guild_id_of(char_id);
+    if (!guild_id) return 2;
+    if (guild_id == castle["owner_guild"]) return 3;
+    if (castle["owner_guild"] &&
+        social_d()->are_allied(guild_id, castle["owner_guild"]))
+        return 7;
+    if (castle["owner_guild"] &&
+        ally_break_grace_active(guild_id, castle["owner_guild"]))
+        return 8;
+    mapping g = castle["guardians"][slot];
+    if (!g || !g["alive"] || g["hp"] <= 0) return 5;
+    return 0;
+}
+
+mapping damage_guardian(int char_id, int castle_id, int slot,
+                        int damage) {
+    int code = check_attack_guardian(char_id, castle_id, slot);
+    mapping castle = query_castle(castle_id);
+    mapping g = castle ? castle["guardians"][slot] : 0;
+    if (code != 0)
+        return ([ "ok": 0, "code": code,
+                  "error": code == 5 ? "守護者未召喚或已被擊破"
+                           : attack_error_text(code),
+                  "hp": g ? g["hp"] : 0, "dead": 0,
+                  "announce": "" ]);
+    if (damage < 0) damage = 0;
+    g["hp"] -= damage;
+    if (g["hp"] < 0) g["hp"] = 0;
+    int dead = g["hp"] <= 0 ? 1 : 0;
+    string announce = "";
+    if (dead) {
+        g["alive"] = 0;
+        announce = "[城戰] " +
+            definitions()[castle_id]["name_zh"] + "的" +
+            definitions()[castle_id]["guardians"][slot]["name_zh"] +
+            "被擊破了！";
+    }
+    persist();
+    return ([ "ok": 1, "code": 0, "hp": g["hp"], "dead": dead,
+              "announce": announce ]);
+}
+
+// ---- 城堡投資 / 稅收 / 修復 ----------------------------------------
+// 投資（商業 econ / 防禦 defense）：歸屬會長、費用曲線
+// base + 目前值*step、增益 gain、上限 cap、每日每類次數
+// daily（0 不限）。防禦投資同步提升存活結構物 HP 上限與
+// 現有 HP；商業投資影響寶箱數（佔領結算）與產出表分級。
+// code: 1 非歸屬會長 2 已達上限 3 今日次數用完 4 zeny
+// 不足 6 未知城堡/種類。
+int invest_day_number() {
+    mapping lt = localtime(time());
+    return lt["year"] * 372 + lt["mon"] * 31 + lt["mday"];
+}
+
+mapping invest_castle(object player, int castle_id, string kind) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || (kind != "econ" && kind != "defense"))
+        return ([ "ok": 0, "code": 6, "error": "未知城堡或投資種類" ]);
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    if (!guild || guild["master"] != player->query_char_id())
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅歸屬公會會長可投資城堡" ]);
+    object bc = battle_config();
+    int cap = bc->query("woe_invest_cap");
+    if (castle[kind] >= cap)
+        return ([ "ok": 0, "code": 2, "error": "投資已達上限" ]);
+    int today = invest_day_number();
+    if (castle["invest_day"] != today) {
+        castle["invest_day"] = today;
+        castle["invested_econ_today"] = 0;
+        castle["invested_def_today"] = 0;
+    }
+    string counter = kind == "econ" ? "invested_econ_today"
+                                    : "invested_def_today";
+    int daily = bc->query("woe_invest_daily");
+    if (daily > 0 && castle[counter] >= daily)
+        return ([ "ok": 0, "code": 3,
+                  "error": "今日投資次數已用完" ]);
+    int cost = bc->query("woe_invest_cost_base") +
+        castle[kind] * bc->query("woe_invest_cost_step");
+    if (cost > 0 && !player->spend_zeny(cost))
+        return ([ "ok": 0, "code": 4, "error": "zeny 不足" ]);
+    int gain = bc->query("woe_invest_gain");
+    if (gain < 1) gain = 1;
+    castle[kind] += gain;
+    if (castle[kind] > cap) castle[kind] = cap;
+    castle[counter]++;
+    if (kind == "defense") {
+        mapping def = definitions()[castle_id];
+        foreach (mixed skind in keys(def["structures"])) {
+            mapping st = castle["structures"][skind];
+            if (!st) continue;
+            int new_max = structure_max_hp(castle, skind,
+                                           def["structures"][skind]);
+            if (st["hp"] > 0 && new_max > st["max_hp"])
+                st["hp"] += new_max - st["max_hp"];
+            st["max_hp"] = new_max;
+        }
+    }
+    persist();
+    write("[woe] invest castle=" + castle_id + " " + kind + "=" +
+          castle[kind] + " cost=" + cost + "\n");
+    return ([ "ok": 1, "code": 0, "kind": kind,
+              "value": castle[kind], "cost": cost,
+              "econ": castle["econ"], "defense": castle["defense"] ]);
+}
+
+// 稅率設定（會長；0..woe_tax_max_pct）。稅收來源：城鎮
+// （definitions tax_map）商店買入加稅，map_d 呼叫
+// apply_shop_tax 結算入金庫。
+mapping set_tax_rate(object player, int castle_id, int rate) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 6,
+                           "error": "未知城堡" ]);
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    if (!guild || guild["master"] != player->query_char_id())
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅歸屬公會會長可設定稅率" ]);
+    int max_rate = battle_config()->query("woe_tax_max_pct");
+    if (rate < 0) rate = 0;
+    if (rate > max_rate) rate = max_rate;
+    castle["tax_rate"] = rate;
+    persist();
+    return ([ "ok": 1, "code": 0, "tax_rate": rate ]);
+}
+
+// 商店買入稅額：回應加稅金額並入金庫（無歸屬/稅率 0 回
+// 0）。amount 為未稅總價。
+int apply_shop_tax(string map, int amount) {
+    if (amount <= 0) return 0;
+    ensure_castles();
+    foreach (mixed id in keys(definitions())) {
+        if (definitions()[id]["tax_map"] != map) continue;
+        mapping castle = castles[id];
+        if (!castle["owner_guild"] || castle["tax_rate"] <= 0)
+            return 0;
+        int tax = amount * castle["tax_rate"] / 100;
+        if (tax > 0) {
+            // 同盟份額逐會記帳待領，餘額入歸屬金庫
+            mapping dist = tax_distribution_preview(id, tax);
+            foreach (mixed guild_id in keys(dist)) {
+                if (guild_id == castle["owner_guild"])
+                    castle["treasury"] += dist[guild_id];
+                else
+                    castle["ally_payouts"][guild_id] =
+                        (castle["ally_payouts"][guild_id]
+                            ? castle["ally_payouts"][guild_id]
+                            : 0) + dist[guild_id];
+            }
+            persist();
+            write("[woe] tax castle=" + id + " +" + tax +
+                  " treasury=" + castle["treasury"] + "\n");
+        }
+        return tax;
+    }
+    return 0;
+}
+
+// 預覽稅額（不入金庫；map_d 先確認買家付得起含稅總價）。
+int preview_shop_tax(string map, int amount) {
+    if (amount <= 0) return 0;
+    ensure_castles();
+    foreach (mixed id in keys(definitions())) {
+        if (definitions()[id]["tax_map"] != map) continue;
+        mapping castle = castles[id];
+        if (!castle["owner_guild"] || castle["tax_rate"] <= 0)
+            return 0;
+        return amount * castle["tax_rate"] / 100;
+    }
+    return 0;
+}
+
+// 預覽某地圖商店稅的同盟分配（不記帳）：
+// ([ guild_id: 金額 ]) 或空表。
+mapping preview_shop_tax_distribution(string map, int amount) {
+    int tax = preview_shop_tax(map, amount);
+    if (tax <= 0) return ([]);
+    ensure_castles();
+    foreach (mixed id in keys(definitions()))
+        if (definitions()[id]["tax_map"] == map)
+            return tax_distribution_preview(id, tax);
+    return ([]);
+}
+
+// 同盟會長領取記帳稅收份額。code: 1 非有份額公會會長
+// 6 未知城堡。已記帳份額不因解盟沒收。
+mapping collect_ally_payout(object player, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 6,
+                           "error": "未知城堡" ]);
+    int guild_id = social_d()->guild_id_of(
+        player->query_char_id());
+    mapping guild = social_d()->query_guild(guild_id);
+    if (!guild || guild["master"] != player->query_char_id() ||
+        !castle["ally_payouts"][guild_id])
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅有同盟稅收份額的公會會長可領取" ]);
+    int amount = castle["ally_payouts"][guild_id];
+    map_delete(castle["ally_payouts"], guild_id);
+    player->gain_zeny(amount);
+    persist();
+    return ([ "ok": 1, "code": 0, "amount": amount,
+              "guild_id": guild_id ]);
+}
+
+// 會長領取金庫稅收。
+mapping collect_treasury(object player, int castle_id) {
+    mapping castle = query_castle(castle_id);
+    if (!castle) return ([ "ok": 0, "code": 6,
+                           "error": "未知城堡" ]);
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    if (!guild || guild["master"] != player->query_char_id())
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅歸屬公會會長可領取金庫" ]);
+    int amount = castle["treasury"];
+    castle["treasury"] = 0;
+    if (amount > 0) player->gain_zeny(amount);
+    persist();
+    return ([ "ok": 1, "code": 0, "amount": amount ]);
+}
+
+// 修復結構物（城門/守護石）：歸屬會長、非攻城時段、付費
+// 回滿。code: 1 非歸屬會長 2 攻城期間不可修復 3 未損壞
+// 4 zeny 不足 6 未知城堡/結構（華麗金屬不可修復）。
+mapping repair_structure(object player, int castle_id,
+                         string kind) {
+    mapping castle = query_castle(castle_id);
+    if (!castle || !definitions()[castle_id]["structures"][kind] ||
+        kind == "emperium")
+        return ([ "ok": 0, "code": 6,
+                  "error": "未知城堡或結構物（華麗金屬不可修復）" ]);
+    mapping guild = social_d()->query_guild(castle["owner_guild"]);
+    if (!guild || guild["master"] != player->query_char_id())
+        return ([ "ok": 0, "code": 1,
+                  "error": "僅歸屬公會會長可修復城堡結構" ]);
+    if (woe_active())
+        return ([ "ok": 0, "code": 2,
+                  "error": "攻城期間不可修復" ]);
+    mapping st = castle["structures"][kind];
+    if (st["hp"] >= st["max_hp"])
+        return ([ "ok": 0, "code": 3, "error": "結構物未損壞" ]);
+    int cost = battle_config()->query("woe_repair_cost");
+    if (cost > 0 && !player->spend_zeny(cost))
+        return ([ "ok": 0, "code": 4, "error": "zeny 不足" ]);
+    st["hp"] = st["max_hp"];
+    persist();
+    return ([ "ok": 1, "code": 0, "kind": kind, "cost": cost,
+              "hp": st["hp"], "max_hp": st["max_hp"] ]);
+}
+
+// ---- getcastledata / setcastledata（script 形狀）-------------------
+// type（CD_ 常數在 script_d script_constants）：
+// 1 歸屬公會 id、2 經濟、3 防禦、4 今日商業投資次數、
+// 5 今日防禦投資次數、6 稅率%、7 金庫、8 佔領時刻、
+// 9 守護者強化等級、10 寶箱數。未知城堡回 -1。
+int castle_data(mixed castle_ref, int type) {
+    mapping castle = query_castle(castle_ref);
+    if (!castle) return -1;
+    switch (type) {
+        case 1: return castle["owner_guild"];
+        case 2: return castle["econ"];
+        case 3: return castle["defense"];
+        case 4: return castle["invested_econ_today"];
+        case 5: return castle["invested_def_today"];
+        case 6: return castle["tax_rate"];
+        case 7: return castle["treasury"];
+        case 8: return castle["occupied_at"];
+        case 9: return castle["guardian_level"];
+        case 10: return castle["chests"];
+        default: return -1;
+    }
+}
+
+// setcastledata 可寫：1 歸屬（script 強制歸屬形狀）、
+// 2/3 經濟/防禦（夾上限；防禦同步結構 HP 上限）、6 稅率
+// （夾上限）、7 金庫、9 守護者強化、10 寶箱。回 1 成功。
+int set_castle_data(mixed castle_ref, int type, int value) {
+    mapping castle = query_castle(castle_ref);
+    if (!castle) return 0;
+    object bc = battle_config();
+    switch (type) {
+        case 1:
+            castle["owner_guild"] = value > 0 ? value : 0;
+            if (value > 0) castle["occupied_at"] = time();
+            if (woe_active()) refresh_defender_snapshot();
+            break;
+        case 2:
+            castle["econ"] = value < 0 ? 0
+                : (value > bc->query("woe_invest_cap")
+                   ? bc->query("woe_invest_cap") : value);
+            break;
+        case 3: {
+            castle["defense"] = value < 0 ? 0
+                : (value > bc->query("woe_invest_cap")
+                   ? bc->query("woe_invest_cap") : value);
+            mapping def = definitions()[castle["id"]];
+            foreach (mixed skind in keys(def["structures"])) {
+                mapping st = castle["structures"][skind];
+                if (!st) continue;
+                int new_max = structure_max_hp(
+                    castle, skind, def["structures"][skind]);
+                if (st["hp"] > new_max) st["hp"] = new_max;
+                st["max_hp"] = new_max;
+            }
+            break;
+        }
+        case 6: {
+            int max_rate = bc->query("woe_tax_max_pct");
+            castle["tax_rate"] = value < 0 ? 0
+                : (value > max_rate ? max_rate : value);
+            break;
+        }
+        case 7: castle["treasury"] = value < 0 ? 0 : value; break;
+        case 9: castle["guardian_level"] =
+                    value < 0 ? 0 : (value > 10 ? 10 : value);
+                break;
+        case 10:
+            castle["chests"] = value < 0 ? 0 : value;
+            sync_chest_ledger(castle);
+            break;
+        default: return 0;
+    }
+    persist();
+    return 1;
+}
+
+// ---- node 同步（分圖城戰狀態）-------------------------------------
+// coordinator 為城堡權威；woe_sync 快照廣播至 map node，
+// remote node apply 後更新本機唯讀城堡狀態（persist 已擋
+// remote 落盤）。woe_castle op 供 map node 向 coordinator
+// 查詢立場/狀態（回覆通道未接時供本機呼叫，誠實缺口）。
+mapping woe_sync_snapshot(int seq) {
+    ensure_castles();
+    mixed *list = ({});
+    foreach (mixed id in keys(definitions())) {
+        mapping castle = castles[id];
+        mixed *structures = ({});
+        foreach (mixed kind in keys(castle["structures"]))
+            structures += ({ ([ "kind": kind,
+                                "hp": castle["structures"]
+                                    [kind]["hp"],
+                                "max_hp": castle["structures"]
+                                    [kind]["max_hp"] ]) });
+        list += ({ ([ "id": id,
+                      "owner_guild": castle["owner_guild"],
+                      "econ": castle["econ"],
+                      "defense": castle["defense"],
+                      "chests": castle["chests"],
+                      "tax_rate": castle["tax_rate"],
+                      "treasury": castle["treasury"],
+                      "guardian_level":
+                          castle["guardian_level"],
+                      "occupied_at": castle["occupied_at"],
+                      "structures": structures,
+                      "defenders": castle_defenders(id),
+                      "hostiles": castle_hostiles(id) ]) });
+    }
+    return ([ "seq": seq, "at": time(),
+              "woe_active": woe_active(), "castles": list ]);
+}
+
+mapping apply_woe_sync(mapping snapshot) {
+    if (!mapp(snapshot) || !intp(snapshot["seq"]))
+        return ([ "ok": 0, "code": 99,
+                  "error": "woe_sync 快照形狀不合法" ]);
+    if (!remote)
+        return ([ "ok": 0, "code": 97,
+                  "error": "權威 node 不套用 woe_sync 快照" ]);
+    if (snapshot["seq"] <= woe_sync_seq)
+        return ([ "ok": 0, "code": 98, "stale": 1,
+                  "seq": woe_sync_seq,
+                  "error": "舊 woe_sync 快照，略過" ]);
+    woe_sync_seq = snapshot["seq"];
+    ensure_castles();
+    foreach (mixed entry in snapshot["castles"]) {
+        mapping castle = castles[entry["id"]];
+        if (!castle) continue;
+        castle["owner_guild"] = entry["owner_guild"];
+        castle["econ"] = entry["econ"];
+        castle["defense"] = entry["defense"];
+        castle["chests"] = entry["chests"];
+        castle["tax_rate"] = entry["tax_rate"];
+        castle["treasury"] = entry["treasury"];
+        castle["guardian_level"] = entry["guardian_level"];
+        castle["occupied_at"] = entry["occupied_at"];
+        foreach (mixed st in entry["structures"])
+            castle["structures"][st["kind"]] =
+                ([ "hp": st["hp"], "max_hp": st["max_hp"] ]);
+        sync_chest_ledger(castle);
+    }
+    return ([ "ok": 1, "seq": woe_sync_seq,
+              "castles": sizeof(snapshot["castles"]) ]);
+}
+
+mapping on_node_woe(mapping payload) {
+    string op = payload["op"];
+    write("[woe] node op " + op + "\n");
+    if (op == "sync_apply")
+        return apply_woe_sync(payload["snapshot"]);
+    if (op == "sync_snapshot")
+        return ([ "ok": 1,
+                  "snapshot": woe_sync_snapshot(payload["seq"]) ]);
+    if (op == "status")
+        return ([ "ok": 1, "woe_active": woe_active(),
+                  "text": status_text() ]);
+    if (op == "stance_query")
+        return ([ "ok": 1,
+                  "stance": char_stance(payload["char_id"],
+                                        payload["castle_id"]),
+                  "defender": is_castle_defender(
+                      payload["char_id"], payload["castle_id"]),
+                  "defenders": castle_defenders(
+                      payload["castle_id"]),
+                  "hostiles": castle_hostiles(
+                      payload["castle_id"]) ]);
+    if (op == "castle_query") {
+        mapping castle = query_castle(payload["castle_id"]);
+        if (!castle) return ([ "ok": 0, "code": 6,
+                               "error": "未知城堡" ]);
+        return ([ "ok": 1, "castle_id": castle["id"],
+                  "owner_guild": castle["owner_guild"],
+                  "owner_name": owner_name(castle),
+                  "chests": castle["chests"],
+                  "occupation": castle["occupation"] ]);
+    }
+    return ([ "ok": 0, "code": 99,
+              "error": "woe node op 未接：" + op ]);
+}

@@ -1,0 +1,263 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// Hercules 借鑒落地（段2）：libconfig .conf 通用解析
+// （item_db2.conf / battle.conf / atcommand.conf /
+// groups.conf 形狀樣本，自寫內容非複製）、npc script
+// 高頻指令缺口。GPL 注意：只學形狀。
+void do_tests() {
+    object resource_d = load_object("/adm/daemons/resource_d");
+
+    // item_db2.conf 形狀：root list of groups、巢狀 group、
+    // bool、字串、註解
+    string conf = "// 樣本\n"
+        "item_db: (\n"
+        "{\n"
+        "    Id: 1101\n"
+        "    AegisName: \"Sword\"\n"
+        "    Name: \"短劍\"\n"
+        "    Type: \"IT_WEAPON\"\n"
+        "    Buy: 100\n"
+        "    Weight: 500\n"
+        "    Slots: 3\n"
+        "    Job: { All: false Swordman: true }\n"
+        "    Trade: { NoTrade: true NoMail: false }\n"
+        "},\n"
+        "{\n"
+        "    Id: 501\n"
+        "    AegisName: \"Red_Potion\"\n"
+        "    Name: \"紅色藥水\"\n"
+        "    Type: \"IT_HEALING\"\n"
+        "    Buy: 10\n"
+        "}\n"
+        ")\n";
+    mixed *rows = resource_d->parse_conf_db(conf, "item_db");
+    ASSERT_EQ(2, sizeof(rows));
+    ASSERT_EQ(1101, rows[0]["Id"]);
+    ASSERT_EQ("Sword", rows[0]["AegisName"]);
+    ASSERT_EQ("短劍", rows[0]["Name"]);
+    ASSERT_EQ(1, rows[0]["Job"]["Swordman"]);
+    ASSERT_EQ(0, rows[0]["Job"]["All"]);
+    ASSERT_EQ(1, rows[0]["Trade"]["NoTrade"]);
+    ASSERT_EQ(501, rows[1]["Id"]);
+
+    // battle.conf 形狀：group + @include 標記 + 倍率值
+    mapping battle = resource_d->parse_libconfig(
+        "battle_configuration: {\n"
+        "    @include \"conf/map/battle/exp.conf\"\n"
+        "    @include \"conf/map/battle/drops.conf\"\n"
+        "    base_exp_rate: 200\n"
+        "    vending_tax: 200\n"
+        "    multi_level_up: false\n"
+        "}\n");
+    mapping bcfg = battle["battle_configuration"];
+    ASSERT_EQ(200, bcfg["base_exp_rate"]);
+    ASSERT_EQ(0, bcfg["multi_level_up"]);
+    ASSERT_EQ(2, sizeof(bcfg["@include"]));
+    ASSERT_EQ("conf/map/battle/exp.conf", bcfg["@include"][0]);
+
+    // atcommand.conf 形狀：符號、aliases array、nolog group
+    mapping at = resource_d->parse_libconfig(
+        "atcommand_symbol: \"@\"\n"
+        "aliases: {\n"
+        "    warp: [\"goto\", \"mapmove\"]\n"
+        "    help: [\"h\"]\n"
+        "}\n"
+        "nolog: { iteminfo: 1 }\n");
+    ASSERT_EQ("@", at["atcommand_symbol"]);
+    ASSERT_EQ("goto", at["aliases"]["warp"][0]);
+    ASSERT_EQ(1, at["nolog"]["iteminfo"]);
+
+    // groups.conf 形狀：list of groups、inherit list、
+    // commands group、= 賦值、區塊註解、字串串接
+    mapping groups = resource_d->parse_libconfig(
+        "/* 樣本 */\n"
+        "groups: (\n"
+        "  { id: 0 name: \"Player\" level: 0\n"
+        "    inherit: () commands: { help: true } },\n"
+        "  { id = 99 name: \"Ad\" \"min\" level: 99\n"
+        "    inherit: (\"Player\")\n"
+        "    commands: { item: true warp: true } }\n"
+        ")\n");
+    ASSERT_EQ(2, sizeof(groups["groups"]));
+    ASSERT_EQ("Admin", groups["groups"][1]["name"]);
+    ASSERT_EQ(99, groups["groups"][1]["level"]);
+    ASSERT_EQ("Player", groups["groups"][1]["inherit"][0]);
+    ASSERT_EQ(0, sizeof(groups["groups"][0]["inherit"]));
+
+    // 錯誤形狀：缺冒號應 throw（catch 驗證不靜默）
+    int threw = 0;
+    mixed err = catch(resource_d->parse_libconfig(
+        "broken { x: 1 }"));
+    if (err) threw = 1;
+    ASSERT_EQ(1, threw);
+
+    // ---- 全量 .conf 匯入量化後修的通用解析形狀 ----
+    // 角括號字串 <" ... ">（script 文字，含多行與跳脫引號）、
+    // 底線數字 1_000、數字開頭鍵名、引號鍵名、同鍵重複
+    // collect（Drops 同物品兩機率不遺失）、清單分號分隔、
+    // 值後緊貼 // 註解、BOM
+    mapping shapes = resource_d->parse_libconfig(
+        "﻿script: <\" itemheal rand(45,65),0; \">\n"
+        "multi: <\"\n"
+        "    mes \\\"hi\\\";\n"
+        "\">\n"
+        "cast: 1_000\n"
+        "weapon_types: { 1HSwords: true Daggers: true }\n"
+        "\"quoted key\": 7\n"
+        "drops: { Apple: 1000 Apple: 150 Jellopy: 7000 }\n"
+        "list: (1; 2; 3)\n"
+        "attached: 5//comment\n"
+        "bare: <\" monster \"this\",-1,-1; \">\n"
+        "objectives: { *1: { Count: 3 } *2: { Count: 5 } }\n");
+    ASSERT_EQ(" itemheal rand(45,65),0; ", shapes["script"]);
+    ASSERT_GT(strsrch(shapes["multi"], "mes"), -1);
+    ASSERT_EQ(" monster \"this\",-1,-1; ", shapes["bare"]);
+    ASSERT_EQ(3, shapes["objectives"]["*1"]["Count"]);
+    ASSERT_EQ(5, shapes["objectives"]["*2"]["Count"]);
+    ASSERT_EQ(1000, shapes["cast"]);
+    ASSERT_EQ(1, shapes["weapon_types"]["1HSwords"]);
+    ASSERT_EQ(7, shapes["quoted key"]);
+    ASSERT_EQ(2, sizeof(shapes["drops"]["Apple"]));
+    ASSERT_EQ(1000, shapes["drops"]["Apple"][0]);
+    ASSERT_EQ(150, shapes["drops"]["Apple"][1]);
+    ASSERT_EQ(7000, shapes["drops"]["Jellopy"]);
+    ASSERT_EQ(3, sizeof(shapes["list"]));
+    ASSERT_EQ(5, shapes["attached"]);
+    // duplicates 預設 last：driver 選項未開 collect 時後值勝
+    mapping last = mmorpg_parse_libconfig("a: 1 a: 2");
+    ASSERT_EQ(2, last["a"]);
+
+    // ---- .conf db 載入（item/mob/skill/tree/quest 三路+）----
+    // 小樣本在 data/*_conf_sample.conf（自寫、唯一 id）；
+    // 載完還原 YAML sample，避免污染其他測試的計數斷言。
+    object item_d2 = load_object("/adm/daemons/item_d");
+    ASSERT_EQ(2, item_d2->load_conf("/data/item_db_conf_sample.conf"));
+    mapping potion = item_d2->query_item(990501);
+    ASSERT_EQ("Herc_Red_Potion", potion["aegis"]);
+    ASSERT_EQ("Healing", potion["type"]);
+    ASSERT_EQ(50, potion["buy"]);
+    ASSERT_EQ(25, potion["sell"]);
+    ASSERT_GT(strsrch(potion["script"], "itemheal"), -1);
+    mapping sword = item_d2->query_item(9901101);
+    ASSERT_EQ("Weapon", sword["type"]);
+    ASSERT_EQ("1hSword", sword["sub_type"]);
+    ASSERT_EQ(25, sword["attack"]);
+    ASSERT_EQ("Right_Hand", item_d2->equip_slot(sword));
+    ASSERT_EQ(1, sword["jobs"]["Swordsman"]);
+    ASSERT_EQ(2, sword["equip_level_min"]);
+    ASSERT_EQ(1, sword["trade"]["NoDrop"]);
+    ASSERT_EQ(1, sword["trade"]["NoSell"]);
+    ASSERT_GT(strsrch(sword["equip_script"], "bonus"), -1);
+
+    object mob_d = load_object("/adm/daemons/mob_d");
+    ASSERT_EQ(1, mob_d->load_conf("/data/mob_db_conf_sample.conf"));
+    mapping poring = mob_d->query_mob(990002);
+    ASSERT_EQ("HERC_PORING", poring["aegis"]);
+    ASSERT_EQ(60, poring["hp"]);
+    ASSERT_EQ(36, poring["base_exp"]);
+    ASSERT_EQ("Plant", poring["race"]);
+    ASSERT_EQ("Water", poring["element"]);
+    ASSERT_EQ(1, poring["element_level"]);
+    ASSERT_EQ("Medium", poring["size"]);
+    ASSERT_EQ(8, poring["attack"]);
+    ASSERT_EQ(9, poring["attack2"]);
+    ASSERT_EQ(400, poring["walk_speed"]);
+    ASSERT_EQ(1, poring["modes"]["canmove"]);
+    // Drops 重複鍵 Apple 展開成兩筆
+    ASSERT_EQ(3, sizeof(poring["drops"]));
+
+    object skill_d = load_object("/adm/daemons/skill_d");
+    ASSERT_EQ(2, skill_d->load_conf("/data/skill_db_conf_sample.conf"));
+    mapping bash = skill_d->query_by_name("SM_BASH");
+    ASSERT_EQ(10, bash["max_level"]);
+    ASSERT_EQ("Attack", bash["target_type"]);
+    ASSERT_EQ(8, skill_d->query_sp_cost_at(bash, 1));
+    ASSERT_EQ(15, skill_d->query_sp_cost_at(bash, 6));
+    ASSERT_EQ(1, bash["requires"]["equipment"]["1hSword"]);
+    mapping magnum = skill_d->query_by_name("SM_MAGNUM");
+    ASSERT_EQ("Self", magnum["target_type"]);
+    ASSERT_EQ(2, skill_d->query_splash_range(magnum));
+    ASSERT_EQ(2000, magnum["cooldown_ms"]);
+    ASSERT_EQ("Fire", magnum["element"]);
+    ASSERT_EQ(0, magnum["cast_time_ms"]);   // FixedCastTime -1
+
+    ASSERT_EQ(4, skill_d->load_tree_conf(
+        "/data/skill_tree_conf_sample.conf"));
+    mapping magnum_entry = skill_d->query_tree_entry(
+        "Swordman", "SM_MAGNUM");
+    ASSERT_EQ(10, magnum_entry["max_level"]);
+    ASSERT_EQ("SM_BASH", magnum_entry["requires"][0]["name"]);
+    ASSERT_EQ(5, magnum_entry["requires"][0]["level"]);
+    ASSERT_EQ(9, skill_d->query_tree_entry(
+        "Swordman", "NV_BASIC")["max_level"]);
+    ASSERT_EQ(0, skill_d->query_tree_entry(
+        "Swordman", "NV_TRICKDEAD"));
+
+    object quest_d = load_object("/adm/daemons/quest_d");
+    ASSERT_EQ(1, quest_d->load_conf("/data/quest_db_conf_sample.conf"));
+    mapping quest = quest_d->query_quest(990100);
+    ASSERT_EQ("波利討伐（conf 樣本）", quest["title"]);
+    ASSERT_EQ(990002, quest["targets"][0]["mob_id"]);
+    ASSERT_EQ("HERC_PORING", quest["targets"][0]["mob"]);
+    ASSERT_EQ(20, quest["targets"][0]["count"]);
+
+    // 還原 YAML sample 狀態（後續測試計數斷言以 sample 為準）
+    item_d2->create();
+    item_d2->load_yaml("/data/item_db_sample.yml");
+    mob_d->create();
+    mob_d->load_yaml("/data/mob_db_sample.yml");
+    skill_d->create();
+    skill_d->load_yaml("/data/skill_db_sample.yml");
+    skill_d->load_tree_yaml("/data/skill_tree_db_sample.yml");
+    quest_d->create();
+    quest_d->load_yaml("/data/quest_db_sample.yml");
+
+    // ---- npc script 高頻指令 ----
+    object script_d = load_object("/adm/daemons/script_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    item_d->load_yaml("/data/item_db_sample.yml");
+    object player = clone_object("/clone/player");
+    player->setup_char(([ "char_id": 960001,
+                          "account_id": 960100,
+                          "name": "HercTester", "hp": 100,
+                          "max_hp": 100, "exp": 0, "job": 1,
+                          "level": 10, "zeny": 1000,
+                          "inventory": ([]), "skills": ([]) ]));
+    mapping ctx = ([ "conn": 0, "kind": "event", "npc": "test",
+                     "p": ([ "ob": player, "char_id": 960001,
+                             "account_id": 960100,
+                             "name": "HercTester",
+                             "map": "prontera", "conn": 0 ]) ]);
+    // known_commands 含新指令
+    mapping known = script_d->known_commands();
+    foreach (mixed cmd in ({ "gettime", "openmail",
+            "checkvending", "getpartyname", "mesf" }))
+        ASSERT_EQ(1, known[cmd]);
+    int year = script_d->script_command(
+        0, "gettime", ({ 7 }), ctx, 0);
+    ASSERT_GT(year, 2020);
+    ASSERT_EQ(5, script_d->script_command(
+        0, "getstrlen", ({ "hello" }), ctx, 0));
+    ASSERT_EQ("ell", script_d->script_command(
+        0, "substr", ({ "hello", 1, 3 }), ctx, 0));
+    ASSERT_EQ(42, script_d->script_command(
+        0, "atoi", ({ "42" }), ctx, 0));
+    ASSERT_EQ(3, script_d->script_command(
+        0, "getitemslots", ({ 1101 }), ctx, 0));
+    ASSERT_EQ("", script_d->script_command(
+        0, "getpartyname", ({}), ctx, 0));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "getpartymember", ({ 1 }), ctx, 0));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "checkvending", ({}), ctx, 0));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "checkcart", ({}), ctx, 0));
+    ASSERT_EQ(0, script_d->script_command(
+        0, "mesf", ({ "值 %d 與 %s", 7, "x" }), ctx, 0));
+    // atcommand 權限來源：demo hero 帳號 GM 99、mage 0
+    object account_d = load_object("/adm/daemons/account_d");
+    ASSERT_EQ("hero", account_d->query_account_name(2000001));
+    ASSERT_EQ(99, account_d->query_group_level(2000001));
+    ASSERT_EQ(0, account_d->query_group_level(2000002));
+}

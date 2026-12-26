@@ -1,0 +1,30 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+int twice(int x) { return x * 2; }
+int add(int a, int b) { return a + b; }
+int apply_to(int v, function f) { return (*f)(v); }
+int counter = 0;
+void inc() { counter++; }
+int with_default(int a, int b) { return a + (b || 100); }
+
+void do_tests() {
+    ASSERT_EQ(10, twice(5));
+    ASSERT_EQ(7, add(3, 4));
+    function f = (: twice :);
+    ASSERT_EQ(8, (*f)(4));
+    ASSERT_EQ(8, evaluate(f, 4));
+    function g = (: add, 10 :);
+    ASSERT_EQ(13, (*g)(3));
+    ASSERT_EQ(4, apply_to(2, (: twice :)));
+    function h = (: $1 + $2 :);
+    ASSERT_EQ(5, evaluate(h, 2, 3));
+    function h2 = (: $1 * $1 :)
+        ;
+    ASSERT_EQ(9, evaluate(h2, 3));
+    counter = 0;
+    map(({ 1, 2, 3 }), (: inc :));
+    ASSERT_EQ(3, counter);
+    ASSERT_EQ(105, with_default(5));
+    ASSERT_EQ(8, with_default(5, 3));
+}

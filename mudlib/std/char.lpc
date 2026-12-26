@@ -1,0 +1,602 @@
+// 玩家角色基底（ES2 std/ 風格）：身分 + feature mixins。
+// map_d 每條連線 clone 一個 /clone/player（繼承本檔）；
+// 持久化紀錄在 account_d，本物件只是執行期狀態。
+// 職業/等級/經驗規則在 adm/daemons/job_d（純函式），本檔只
+// 負責把結果落到角色欄位：升級給點、轉職重算 HP/SP 上限。
+inherit "/feature/inventory";
+inherit "/feature/combat";
+inherit "/feature/skill";
+inherit "/feature/quest";
+
+int char_id;
+int account_id;
+string char_name;
+mapping base_stats;    // 裝備 bonus 前的 str/agi/vit/int/dex/luk
+int base_exp;
+int job_exp;
+int zeny;
+int job;
+int level;             // base level（基本等級）
+int job_level;         // 職業等級（轉職後重置為 1）
+int stat_points;       // 未分配素質點（base 升級給）
+mapping script_vars;   // npc script char 永久變數（bare name）
+int skill_points;      // 未花的技能樹點數
+string save_map;       // 死亡重生點（choice 0）
+int save_x;
+int save_y;
+string gender;         // "male" / "female"（裝備 Gender 限制用）
+string char_class;     // "Normal" / "Upper" / "Baby"（裝備 Classes
+                       // 限制用；由 job_d 職業 class_type 推導，
+                       // set_job/setup_char 同步，舊存檔相容）
+string race;           // "human" 人類 / "doram" 喵族（建角決定，
+                       // 轉職不改；舊存檔無欄位依 job 4218/4308
+                       // 推導 doram，見 setup_char）
+int rebirth_count;     // 轉生次數（0/1；轉生標記持久化，轉生
+                       // 後進階系職業本身亦為標記）
+int reborn_from;       // 轉生前二轉職業 id（0 = 未轉生）
+mapping trait_stats;   // 特性素質 pow/sta/wis/spl/con/crt（四轉
+                       // 配點，job_d 定義、formula_d 結算）
+int trait_points;      // 未分配特性點（雙來源見 job_d
+                       // trait_point_sources）
+int trait_points_granted; // 已發放特性點累計（對帳防重複發放；
+                       // 舊存檔無欄位以應得總額遷移）
+
+// 性別欄位正規化：接受 male/female、Male/Female、M/F、男/女，
+// 以及帳號 sex 的數字形狀（rAthena 慣例 1=男、0=女）；
+// 無法辨識回 0，呼叫端給預設。
+string normalize_gender(mixed raw) {
+    if (intp(raw)) return raw ? "male" : "female";
+    if (!stringp(raw)) return 0;
+    string g = lower_case(raw);
+    if (g == "male" || g == "m" || g == "男" || g == "1") return "male";
+    if (g == "female" || g == "f" || g == "女" || g == "0")
+        return "female";
+    return 0;
+}
+
+// Classes 欄位正規化：Normal/Upper/Baby（大小寫不敏感）；
+// 無法辨識回 0。rAthena 的 Upper 指轉生職業、Baby 指養子職業，
+// 本 mudlib 職業表已含兩系（job_d class_type），char_class
+// 以職業推導為準，存檔欄位僅舊存檔相容。
+string normalize_char_class(mixed raw) {
+    if (!stringp(raw)) return 0;
+    string c = lower_case(raw);
+    if (c == "normal") return "Normal";
+    if (c == "upper") return "Upper";
+    if (c == "baby") return "Baby";
+    return 0;
+}
+
+// 種族欄位正規化："human"/"doram"（大小寫不敏感，亦接受
+// 繁中名）；無法辨識回 0，呼叫端依職業推導。
+string normalize_race(mixed raw) {
+    if (!stringp(raw)) return 0;
+    string r = lower_case(raw);
+    if (r == "human" || r == "人類") return "human";
+    if (r == "doram" || r == "喵族") return "doram";
+    return 0;
+}
+
+void setup_char(mapping ch) {
+    char_id = ch["char_id"];
+    account_id = ch["account_id"] ? ch["account_id"] : 0;
+    char_name = ch["name"];
+    base_stats = ([]);
+    foreach (mixed stat in ({ "str", "agi", "vit", "int", "dex", "luk" }))
+        base_stats[stat] = ch[stat] ? ch[stat] : 10;
+    // save point 存在前儲存的紀錄預設 prontera
+    save_map = ch["save_map"] ? ch["save_map"] : "prontera";
+    save_x = member_array("save_x", keys(ch)) >= 0 ? ch["save_x"] : 50;
+    save_y = member_array("save_y", keys(ch)) >= 0 ? ch["save_y"] : 50;
+    base_exp = ch["exp"] ? ch["exp"] : 0;
+    // zeny 存在前儲存的紀錄以 seed 金額起步
+    // （缺 key 在 LPC 讀作 0，所以要測 key 是否存在）
+    zeny = member_array("zeny", keys(ch)) >= 0 ? ch["zeny"] : 1000;
+    job_exp = ch["job_exp"] ? ch["job_exp"] : 0;
+    job = ch["job"] ? ch["job"] : 0;
+    level = ch["level"] ? ch["level"] : 1;
+    // 舊存檔相容：無 job_level 視為 1；無 stat_points 視為
+    // 「升級素質點從未分配」，補累計至目前 base level 的點數
+    // （舊角色素質是建立時的預設值，未曾花過這些點）。
+    // 不合法的 job id（舊資料/未實作職業）退回初心者。
+    object job_d0 = load_object("/adm/daemons/job_d");
+    if (job_d0->query_job_id(job) < 0) job = 0;
+    if (level < 1) level = 1;
+    if (level > job_d0->query_max_base_level_for(job))
+        level = job_d0->query_max_base_level_for(job);
+    job_level = member_array("job_level", keys(ch)) >= 0
+        ? ch["job_level"] : 1;
+    if (job_level < 1) job_level = 1;
+    if (job_level > job_d0->query_max_job_level(job))
+        job_level = job_d0->query_max_job_level(job);
+    if (member_array("stat_points", keys(ch)) >= 0) {
+        stat_points = ch["stat_points"];
+    } else {
+        stat_points = 0;
+        for (int lv = 2; lv <= level; lv++)
+            stat_points += job_d0->stat_points_for_level(lv);
+    }
+    // 舊存檔相容：無 gender 時退而讀 sex（帳號形狀 1=男、0=女），
+    // 都沒有預設 "male"；無 char_class 預設 "Normal"。
+    gender = member_array("gender", keys(ch)) >= 0
+        ? normalize_gender(ch["gender"]) : 0;
+    if (!gender && member_array("sex", keys(ch)) >= 0)
+        gender = normalize_gender(ch["sex"]);
+    if (!gender) gender = "male";
+    char_class = normalize_char_class(ch["char_class"]);
+    if (!char_class) char_class = "Normal";
+    // 職業推導優先：進階系 -> Upper、養子系 -> Baby、其餘
+    // Normal（舊存檔 char_class 與職業不一致時以職業為準）。
+    string job_class = job_d0->query_class_type(job);
+    if (job_class) char_class = job_class;
+    // 種族：存檔 race 欄位優先（建角決定、轉職不改，人類
+    // 骨架轉職召喚師仍為 human）；舊存檔無欄位依職業推導
+    // （4218 召喚師/4308 靈魂使者 -> doram，其餘 human）。
+    race = normalize_race(ch["race"]);
+    if (!race) race = job == 4218 || job == 4308
+        ? "doram" : "human";
+    // 轉生標記：舊存檔無欄位視為未轉生；進階系職業視為已轉生
+    // （標記欄位遺失時由職業補回，不可重複轉生）。
+    rebirth_count = member_array("rebirth_count", keys(ch)) >= 0
+        ? ch["rebirth_count"] : 0;
+    reborn_from = member_array("reborn_from", keys(ch)) >= 0
+        ? ch["reborn_from"] : 0;
+    if (char_class == "Upper" && rebirth_count < 1)
+        rebirth_count = 1;
+    // 素質夾逐職上限（養子 80、一/二轉與進階 99、三/四轉 130、
+    // 影狼/朧/叛亂者 125）
+    int stat_cap = job_d0->query_max_stat_for(job);
+    if (stat_cap)
+        foreach (mixed stat in
+                 ({ "str", "agi", "vit", "int", "dex", "luk" }))
+            if (base_stats[stat] > stat_cap)
+                base_stats[stat] = stat_cap;
+    // 特性素質：舊存檔無 trait_stats/trait_points 視為未配點，
+    // 依目前職業/等級應得總額補發（job_d trait_points_total）；
+    // 有配點紀錄但無 trait_points 時以應得減已花費遷移；
+    // 有 trait_points 但無 trait_points_granted 時視為已對帳。
+    trait_stats = ([]);
+    mapping saved_traits = mapp(ch["trait_stats"])
+        ? ch["trait_stats"] : ([]);
+    int trait_spent = 0;
+    foreach (mixed tname in job_d0->trait_stat_names()) {
+        int tv = intp(saved_traits[tname]) ? saved_traits[tname] : 0;
+        if (tv < 0) tv = 0;
+        if (tv > 100) tv = 100;
+        trait_stats[tname] = tv;
+        trait_spent += tv;
+    }
+    int trait_entitled = job_d0->trait_points_total(job, level,
+                                                    job_level);
+    if (member_array("trait_points", keys(ch)) >= 0) {
+        trait_points = ch["trait_points"] > 0
+            ? ch["trait_points"] : 0;
+        trait_points_granted =
+            member_array("trait_points_granted", keys(ch)) >= 0
+            ? ch["trait_points_granted"] : trait_entitled;
+    } else {
+        trait_points = trait_entitled > trait_spent
+            ? trait_entitled - trait_spent : 0;
+        trait_points_granted = trait_entitled;
+    }
+    if (trait_points_granted < 0) trait_points_granted = 0;
+    script_vars = mapp(ch["script_vars"]) ? ch["script_vars"] : ([]);
+    set_combat(ch["hp"] ? ch["hp"] : 100, 20, 2);
+    if (ch["max_hp"]) set_max_hp(ch["max_hp"]);
+    init_inventory(ch["inventory"]);
+    init_equipment(ch["equipment"], ch["status_effects"]);
+    init_equip_state(ch["equip_state"]);   // 舊存檔無此鍵 -> 空狀態
+    // 逐件裝備實例：新存檔 item_instances 為準；舊存檔由
+    // inventory 裝備計數 + equipment slot->aegis + equip_state
+    // 遷移（feature/inventory），不遺失精煉/卡片/穿著狀態
+    init_item_instances(ch["item_instances"]);
+    skill_points = member_array("skill_points", keys(ch)) >= 0
+        ? ch["skill_points"] : 10;
+    init_quests(ch["quests"]);
+    // 沒有儲存技能的角色得到 skill_d 的預設組
+    // （尚無技能樹匯入）；sp 預設滿 pool
+    mapping saved_skills = ch["skills"];
+    if (!mapp(saved_skills) || !sizeof(saved_skills)) {
+        saved_skills = ([]);
+        mapping defaults = load_object("/adm/daemons/skill_d")
+            ->query_default_skills();
+        foreach (mixed name in keys(defaults))
+            saved_skills[name] = defaults[name];
+    }
+    int saved_max_sp = ch["max_sp"] ? ch["max_sp"] : 30;
+    int saved_sp = member_array("sp", keys(ch)) >= 0
+        ? ch["sp"] : saved_max_sp;
+    init_skills(saved_skills, saved_sp, saved_max_sp);
+}
+
+int query_char_id() { return char_id; }
+int query_account_id() { return account_id; }
+void set_account_id(int id) { account_id = id; }
+int query_base_stat(string stat) {
+    return base_stats && base_stats[stat] ? base_stats[stat] : 10;
+}
+object job_d() { return load_object("/adm/daemons/job_d"); }
+
+// 職業素質加成（job_d 固定滿額，骨架近似）；無此素質回 0。
+int query_job_stat_bonus(string stat) {
+    mapping def = job_d()->query_job(job);
+    if (!def) return 0;
+    return def["stat_bonus"][stat] ? def["stat_bonus"][stat] : 0;
+}
+// 有效素質：base + 職業加成 + EquipScript 加成（item_d 彙總）。
+int query_stat(string stat) {
+    return query_base_stat(stat) + query_job_stat_bonus(stat) +
+        query_equip_bonus()[stat];
+}
+mapping query_stats() {
+    mapping bonus = query_equip_bonus();
+    mapping out = ([]);
+    foreach (mixed stat in ({ "str", "agi", "vit", "int", "dex", "luk" }))
+        out[stat] = query_base_stat(stat) + query_job_stat_bonus(stat) +
+            (bonus[stat] ? bonus[stat] : 0);
+    return out;
+}
+string query_name() { return char_name; }
+int query_base_exp() { return base_exp; }
+int query_job_exp() { return job_exp; }
+int query_zeny() { return zeny; }
+int query_job() { return job; }
+int query_level() { return level; }
+int query_job_level() { return job_level; }
+string query_gender() { return gender ? gender : "male"; }
+void set_gender(mixed raw) {
+    string g = normalize_gender(raw);
+    if (g) gender = g;
+}
+string query_race() { return race ? race : "human"; }
+int query_is_doram() { return query_race() == "doram" ? 1 : 0; }
+// 種族變更（GM/script 修正用；正常流程建角後不變）。
+int set_race(mixed raw) {
+    string r = normalize_race(raw);
+    if (!r) return 0;
+    race = r;
+    return 1;
+}
+string query_char_class() { return char_class ? char_class : "Normal"; }
+void set_char_class(mixed raw) {
+    string c = normalize_char_class(raw);
+    if (c) char_class = c;
+}
+int query_stat_points() { return stat_points; }
+// ---- 特性素質配點（定義/成本/來源在 job_d，結算在 formula_d）----
+// 全部六項的複本（缺值補 0，呼叫端改不壞角色欄位）。
+mapping query_trait_stats() {
+    mapping out = ([]);
+    foreach (mixed tname in
+             ({ "pow", "sta", "wis", "spl", "con", "crt" }))
+        out[tname] = trait_stats && intp(trait_stats[tname])
+            ? trait_stats[tname] : 0;
+    return out;
+}
+// 單項特性值；名稱大小寫不敏感、亦接受繁中名，不合法回 0。
+int query_trait_stat(string stat) {
+    mapping def = job_d()->query_trait_stat_def(stat);
+    if (!def) return 0;
+    return query_trait_stats()[def["name"]];
+}
+int query_trait_points() { return trait_points; }
+// 外部給點（任務/道具/script 獎勵）：只加正數，回新總量；
+// 不影響 trait_points_granted 對帳（升級應得另行補發）。
+int grant_trait_points(int amount) {
+    if (amount > 0) trait_points += amount;
+    return trait_points;
+}
+// 單項升 1 級的目前成本；無資格/已達上限/名稱不合法回 0。
+int query_trait_cost(string stat) {
+    mapping def = job_d()->query_trait_stat_def(stat);
+    if (!def) return 0;
+    return job_d()->trait_cost_for(job, level,
+                                   query_trait_stat(def["name"]));
+}
+// 花特性點把單項特性升 1 級（成本 job_d trait_cost_for）。
+// 無資格（非四轉系且 BaseLv < 200）/點數不足/已達上限/
+// 名稱不合法回 0 且不扣點；成功回 1。STA/WIS 變動即時
+// 重算 HP/SP 上限（保留比例）。
+int spend_trait_point(string stat) {
+    mapping def = job_d()->query_trait_stat_def(stat);
+    if (!def) return 0;
+    string tname = def["name"];
+    int cost = query_trait_cost(tname);
+    if (!cost || trait_points < cost) return 0;
+    trait_points -= cost;
+    trait_stats = query_trait_stats();
+    trait_stats[tname] = trait_stats[tname] + 1;
+    if (tname == "sta" || tname == "wis") recompute_pools(0);
+    return 1;
+}
+// 特性點對帳：應得總額（job_d trait_points_total）超過已發
+// 放累計時補發差額，回本次補發點數。升級/轉職後呼叫；
+// 轉職使 job level 重置造成應得下降時不回收已發點數。
+int reconcile_trait_points() {
+    int entitled = job_d()->trait_points_total(job, level,
+                                               job_level);
+    if (entitled <= trait_points_granted) return 0;
+    int gained = entitled - trait_points_granted;
+    trait_points += gained;
+    trait_points_granted = entitled;
+    return gained;
+}
+int query_rebirth_count() { return rebirth_count; }
+int query_reborn_from() { return reborn_from; }
+// 繁中職業名（顯示用）；job 不合法時回 0。
+mixed query_job_name_zh() { return job_d()->query_name_zh(job); }
+int query_skill_points() { return skill_points; }
+int spend_skill_point() {
+    if (skill_points <= 0) return 0;
+    skill_points--;
+    return 1;
+}
+mapping query_script_vars() { return script_vars; }
+string query_save_map() { return save_map; }
+int query_save_x() { return save_x; }
+int query_save_y() { return save_y; }
+void set_save_point(string map, int x, int y) {
+    save_map = map; save_x = x; save_y = y;
+}
+// 依職業成長 + VIT/INT（base + 職業加成，不含裝備加成池）
+// 重算 max_hp/max_sp，再乘特性 STA/WIS 的 max_hp_pct/
+// max_sp_pct（formula_d trait_effects 純函式、只讀
+// query_trait_stats 複本，不回呼本物件，無遞迴）。
+// fill=1 補滿 HP/SP（升級用，RO 慣例）；fill=0 保留目前
+// HP/SP 比例（轉職/配點用，不當免費治療）。
+void recompute_pools(int fill) {
+    int hp_pct = query_max_hp() > 0
+        ? query_hp() * 100 / query_max_hp() : 100;
+    int sp_pct = query_max_sp() > 0
+        ? query_sp() * 100 / query_max_sp() : 100;
+    int vit = query_base_stat("vit") + query_job_stat_bonus("vit");
+    int int_stat = query_base_stat("int") + query_job_stat_bonus("int");
+    mapping trait_fx = load_object("/adm/daemons/formula_d")
+        ->trait_effects(query_trait_stats());
+    set_max_hp(job_d()->max_hp(job, level, vit) *
+               (100 + trait_fx["max_hp_pct"]) / 100);
+    set_max_sp(job_d()->max_sp(job, level, int_stat) *
+               (100 + trait_fx["max_sp_pct"]) / 100);
+    if (fill) {
+        set_hp(query_max_hp());
+        set_sp(query_max_sp());
+    } else {
+        set_hp(query_max_hp() * hp_pct / 100);
+        set_sp(query_max_sp() * sp_pct / 100);
+    }
+}
+
+// 套用職業（npc script jobchange / Class 寫入走這裡；轉職
+// 條件由 script 或呼叫端先以 job_d->can_change 驗證，本函式
+// 不重複把關，比照 rAthena jobchange 本身不檢查條件）。
+// 換職業時 job level 重置 1、job 經驗歸零（RO 規則），
+// HP/SP 保留比例重算上限；同職業重複套用不重置。
+// 不合法 job id 回 0 且不更動，成功回 1。
+int set_job(int j) {
+    if (job_d()->query_job_id(j) < 0) return 0;
+    if (j != job) {
+        job = j;
+        job_level = 1;
+        job_exp = 0;
+    }
+    string job_class = job_d()->query_class_type(job);
+    if (job_class) char_class = job_class;
+    // 轉入特性資格職業（四轉系）時補發 BaseLv 來源應得點數
+    reconcile_trait_points();
+    recompute_pools(0);
+    return 1;
+}
+
+// 轉生（script rebirth 指令 / 轉生使者 NPC 走這裡）：一般二轉
+// BaseLv 99 + JobLv 50（job_d check_rebirth 把關）且未曾轉生
+// 者，重置為進階初心者 BaseLv 1/JobLv 1、經驗歸零、六圍重置
+// 為本 mudlib 初心者基準 10、素質點 = 轉生獎勵 52、技能重置
+// 為預設組與技能點 10（骨架預設；rAthena 素質重置為 1 並給
+// 點池、任務技能保留，誠實近似）。裝備/背包/zeny/任務保留
+// （穿著裝備條件不符者加成歸零，同 item_d 既有形狀）。
+// 回 ([ "ok": 1, "from":, "to": 4001, "stat_point_bonus": 52 ])
+// 或 ([ "ok": 0, "code": check_rebirth 碼 / 4 已轉生 ])。
+mapping apply_rebirth() {
+    object jd = job_d();
+    if (rebirth_count >= 1) return ([ "ok": 0, "code": 4 ]);
+    int code = jd->check_rebirth(job, level, job_level);
+    if (code) return ([ "ok": 0, "code": code ]);
+    mapping req = jd->rebirth_requirements();
+    int from = job;
+    reborn_from = from;
+    rebirth_count = 1;
+    job = req["target"];
+    char_class = "Upper";
+    level = 1;
+    job_level = 1;
+    base_exp = 0;
+    job_exp = 0;
+    base_stats = ([ "str": 10, "agi": 10, "vit": 10,
+                    "int": 10, "dex": 10, "luk": 10 ]);
+    stat_points = req["stat_point_bonus"];
+    // 特性素質一併重置（轉生後非四轉，重新累計應得）
+    trait_stats = ([ "pow": 0, "sta": 0, "wis": 0,
+                     "spl": 0, "con": 0, "crt": 0 ]);
+    trait_points = 0;
+    trait_points_granted = 0;
+    skill_points = 10;
+    mapping defaults = load_object("/adm/daemons/skill_d")
+        ->query_default_skills();
+    mapping fresh = ([]);
+    foreach (mixed name in keys(defaults)) fresh[name] = defaults[name];
+    init_skills(fresh, 0, 30);
+    recompute_pools(1);
+    return ([ "ok": 1, "from": from, "to": job,
+              "stat_point_bonus": req["stat_point_bonus"],
+              "rebirth_count": rebirth_count ]);
+}
+
+// 把單項素質升 1 點的目前成本（job_d stat_cost）；素質名
+// 不合法或已達上限回 0。
+int query_stat_cost(string stat) {
+    if (member_array(stat,
+            ({ "str", "agi", "vit", "int", "dex", "luk" })) < 0)
+        return 0;
+    return job_d()->stat_cost_for(job, query_base_stat(stat));
+}
+
+// 花素質點把單項 base 素質升 1 點，成本依 rAthena 遞增
+// （見 job_d stat_cost）。點數不足/已達上限/素質名不合法
+// 回 0 且不扣點；成功回 1。VIT/INT 變動即時重算 HP/SP
+// 上限（保留比例）。
+int spend_stat_point(string stat) {
+    int cost = query_stat_cost(stat);
+    if (!cost || stat_points < cost) return 0;
+    if (!base_stats) base_stats = ([]);
+    stat_points -= cost;
+    base_stats[stat] = query_base_stat(stat) + 1;
+    if (stat == "vit" || stat == "int") recompute_pools(0);
+    return 1;
+}
+// resetstatus：六圍回到本 mudlib 基準 10、特性回到 0，依
+// 原配點成本退還素質點與特性點；回退還總點數。裝備加成
+// 不受影響，HP/SP 上限保留比例重算。
+int reset_status() {
+    int refunded = 0;
+    foreach (mixed stat in
+             ({ "str", "agi", "vit", "int", "dex", "luk" })) {
+        int current = query_base_stat(stat);
+        for (int value = 10; value < current; value++)
+            refunded += job_d()->stat_cost(value);
+        if (!base_stats) base_stats = ([]);
+        base_stats[stat] = 10;
+    }
+    stat_points += refunded;
+    mapping traits = query_trait_stats();
+    int trait_refund = 0;
+    foreach (mixed name in keys(traits))
+        trait_refund += traits[name];
+    trait_stats = ([ "pow": 0, "sta": 0, "wis": 0,
+                     "spl": 0, "con": 0, "crt": 0 ]);
+    trait_points += trait_refund;
+    recompute_pools(0);
+    return refunded + trait_refund;
+}
+
+// resetskill：已學技能回到 skill_d 預設組，預設組以外與
+// 超出預設等級的技能等級退還技能點；回退還點數。
+int reset_skills() {
+    mapping defaults = load_object("/adm/daemons/skill_d")
+        ->query_default_skills();
+    int refunded = 0;
+    foreach (mixed name in keys(query_skills())) {
+        int learned = query_skill_level(name);
+        int keep = defaults[name] ? defaults[name] : 0;
+        if (learned > keep) refunded += learned - keep;
+    }
+    mapping fresh = ([]);
+    foreach (mixed name in keys(defaults))
+        fresh[name] = defaults[name];
+    init_skills(fresh, query_sp(), query_base_max_sp());
+    skill_points += refunded;
+    return refunded;
+}
+
+void set_zeny(int z) { zeny = z < 0 ? 0 : z; }
+
+// 花／賺貨幣；餘額不足時花費失敗（0）。
+int spend_zeny(int amount) {
+    if (amount < 0 || zeny < amount) return 0;
+    zeny -= amount;
+    return 1;
+}
+int gain_zeny(int amount) {
+    if (amount > 0) zeny += amount;
+    return zeny;
+}
+
+// 獲得經驗（mob_db BaseExp/JobExp 或 script getexp）：
+// base_exp/job_exp 是「目前等級內的進度」，達 job_d 曲線
+// 門檻即升級並扣掉門檻（可一次連升多級）。base 升級給
+// 素質點（stat_points_for_level）、job 升級給 1 技能點；
+// 特性資格職業升級另給特性點（四轉 JobLv 每級 1 點、
+// BaseLv 201..275 每級 2 點，reconcile_trait_points 對帳
+// 補發，trait_points_gained 供通知）；
+// 任一升級即依新上限補滿 HP/SP（RO 慣例）。滿級後該軌
+// 經驗不再累積（歸零）。回傳新總量與本次升級資訊，
+// levels_gained/job_levels_gained 供 map_d 做升級通知。
+mapping gain_exp(int base_gain, int job_gain) {
+    object jd = job_d();
+    int levels_gained = 0;
+    int job_levels_gained = 0;
+    int stat_points_gained = 0;
+    int max_base = jd->query_max_base_level_for(job);
+    if (level >= max_base) base_exp = 0;
+    if (job_level >= jd->query_max_job_level(job)) job_exp = 0;
+    if (base_gain > 0 && level < max_base) {
+        base_exp += base_gain;
+        int need = jd->base_exp_next(level);
+        while (need > 0 && base_exp >= need) {
+            base_exp -= need;
+            level++;
+            levels_gained++;
+            int pts = jd->stat_points_for_level(level);
+            stat_points += pts;
+            stat_points_gained += pts;
+            need = jd->base_exp_next(level);
+        }
+        if (level >= max_base) base_exp = 0;
+    }
+    if (job_gain > 0 && job_level < jd->query_max_job_level(job)) {
+        job_exp += job_gain;
+        int need = jd->job_exp_next(job, job_level);
+        while (need > 0 && job_exp >= need) {
+            job_exp -= need;
+            job_level++;
+            job_levels_gained++;
+            skill_points++;
+            need = jd->job_exp_next(job, job_level);
+        }
+        if (job_level >= jd->query_max_job_level(job)) job_exp = 0;
+    }
+    int trait_points_gained = (levels_gained || job_levels_gained)
+        ? reconcile_trait_points() : 0;
+    if (levels_gained || job_levels_gained) recompute_pools(1);
+    return ([ "base_exp": base_exp, "job_exp": job_exp,
+              "level": level, "job_level": job_level,
+              "levels_gained": levels_gained,
+              "job_levels_gained": job_levels_gained,
+              "stat_points_gained": stat_points_gained,
+              "skill_points_gained": job_levels_gained,
+              "trait_points_gained": trait_points_gained,
+              "stat_points": stat_points,
+              "skill_points": skill_points,
+              "trait_points": trait_points ]);
+}
+
+// 失去 base exp（死亡懲罰），下限 0；回傳失去量。
+int lose_base_exp(int amount) {
+    if (amount <= 0) return 0;
+    if (amount > base_exp) amount = base_exp;
+    base_exp -= amount;
+    return amount;
+}
+
+// 要合併回持久化 account_d 紀錄的欄位。
+mapping save_fields() {
+    return ([ "hp": query_hp(), "max_hp": query_base_max_hp(),
+              "str": query_base_stat("str"), "agi": query_base_stat("agi"),
+              "vit": query_base_stat("vit"), "int": query_base_stat("int"),
+              "dex": query_base_stat("dex"), "luk": query_base_stat("luk"),
+              "exp": base_exp, "job_exp": job_exp,
+              "zeny": zeny, "job": job, "level": level,
+              "job_level": job_level, "stat_points": stat_points,
+              "script_vars": script_vars,
+              "sp": query_sp(), "max_sp": query_base_max_sp(),
+              "inventory": query_stack_inventory(), "skills": query_skills(),
+              "skill_points": skill_points,
+              "save_map": save_map, "save_x": save_x, "save_y": save_y,
+              "gender": query_gender(), "char_class": query_char_class(),
+              "race": query_race(),
+              "rebirth_count": rebirth_count,
+              "reborn_from": reborn_from,
+              "trait_stats": query_trait_stats(),
+              "trait_points": trait_points,
+              "trait_points_granted": trait_points_granted,
+              "quests": query_quests() ]) + equip_fields();
+}

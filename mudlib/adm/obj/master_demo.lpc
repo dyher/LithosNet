@@ -1,0 +1,53 @@
+// NeolithSharp demo mudlib 的 master 物件。
+// 對應 FluffOS 在啟動與連線時呼叫的 apply。
+
+#include <globals.h>
+
+string get_root_uid() { return "root"; }
+string get_bb_uid() { return "backbone"; }
+string creator_file(string str) { return "root"; }
+string author_file(string str) { return "root"; }
+string domain_file(string str) { return "root"; }
+
+object connect() {
+    object ob = clone_object(USER_OB);
+    return ob;
+}
+
+void shut_down(int code) {
+    write("Shutting down: " + code + "\n");
+}
+
+void epilog(int load_empty) {
+    // master 物件載入後呼叫：暖機世界。
+    if (load_empty) return;
+}
+
+void preload(string file) { }
+
+object compile_object(string file) { return 0; }
+mixed error_handler(string err, string where, int line) {
+    write("Error: " + err + " in " + where + "\n");
+    return 0;
+}
+void log_error(string file, string message) { }
+
+mixed valid_read(string file, string uid, string euid) { return 1; }
+mixed valid_write(string file, string uid, string euid) { return 1; }
+mixed valid_shadow(object ob) { return 1; }
+mixed valid_object(object ob) { return 1; }
+mixed valid_bind(object ob) { return 1; }
+mixed valid_socket(object ob, int fd) { return 1; }
+mixed valid_hide(object ob) { return 1; }
+mixed valid_exec(string prog) { return 1; }
+mixed valid_override(string file, string fun) { return 1; }
+mixed valid_save_binary(string file) { return 1; }
+mixed valid_seteuid(object ob, string uid) { return 1; }
+mixed valid_database(object ob, string action, mixed *info) { return 1; }
+mixed valid_crash(string file) { return 1; }
+string object_name(object ob) { return file_name(ob); }
+int apply_light(object ob, int n) { return 0; }
+
+void move_shadow(object from, object to) { }
+void remove_shadow(object ob) { }
+object shadow_object(object ob) { return 0; }
