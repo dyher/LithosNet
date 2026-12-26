@@ -1,0 +1,80 @@
+# LithosNet 跨平台 Release：推 tag v* 觸發，自動打包五平台並上傳 Release 資產。
+# 打包邏輯沿用 tools/build_all.sh（桌面四平台 self-contained single-file
+# + Android arm64/x64 APK debug 簽名），CI 只負責備環境與上傳。
+# 手動觸發（workflow_dispatch）只打包上傳 artifact，不建 Release。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Ensure Android SDK platform 34 / build-tools 34
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          echo "ANDROID_SDK_DIR=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build all platforms
+        env:
+          DOTNET: dotnet
+        run: bash tools/build_all.sh
+
+      - name: Checksums
+        run: |
+          cd dist/pkg
+          sha256sum neolithsharp-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload artifacts (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lithosnet-packages
+          path: dist/pkg/
+
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }} 跨平台 driver
+          body: |
+            C# 跨平台 MUD/MMORPG driver，Android/Windows/Linux arm64+x64，內建 RO mudlib。
+            APK 為 debug 簽名，可直接安裝；正式分發請自備 keystore 重簽。
+            Linux 需系統 libicu。
+          files: |
+            dist/pkg/neolithsharp-android-arm64.apk
+            dist/pkg/neolithsharp-android-x64.apk
+            dist/pkg/neolithsharp-linux-arm64.tar.gz
+            dist/pkg/neolithsharp-linux-x64.tar.gz
+            dist/pkg/neolithsharp-win-arm64.zip
+            dist/pkg/neolithsharp-win-x64.zip
+            dist/pkg/SHA256SUMS.txt
