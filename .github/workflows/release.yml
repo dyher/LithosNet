@@ -50,7 +50,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist/pkg
-          sha256sum neolithsharp-* > SHA256SUMS.txt
+          sha256sum neolithsharp-*.apk neolithsharp-*.tar.gz neolithsharp-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
