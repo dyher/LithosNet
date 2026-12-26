@@ -1,21 +1,21 @@
-# 編譯產物
-*.bin
-*.exe
-*.dll
-*.pdb
 bin/
 obj/
-.vs/
 *.user
-*.log
-# mudlib 運行檔
-base.c
-MS_*
-.bak_v4/
-*.b
-*.bak
-code
-es2.conf
-# 測試產物
-src/tests/*.bin
-archive/
+mudlib/log/*
+!mudlib/log/README.md
+mudlib/data/*.o
+!mudlib/adm/obj/
+!mudlib/adm/obj/*.lpc
+mudlib/data/bench_store/
+mudlib/data/*.journal
+mudlib/data/*.snapshot
+__pycache__/
+dist/
+src/NeolithSharp.Android/Assets/mudlib.zip
+mudlib/data/modernuo/
+examples/ao-lib/data/*.db
+examples/ao-lib/log/*
+!examples/ao-lib/log/README.md
+examples/shenjian-lib/data/*.db
+examples/shenjian-lib/log/*
+!examples/shenjian-lib/log/README.md

@@ -1,0 +1,25 @@
+# Neolith-Sharp config pointing at the FluffOS testsuite mudlib.
+name : FluffOS-Testsuite
+mud ip : 127.0.0.1
+port number : 4000
+mudlib directory : /root/Documents/deepseek-harness/WorkArea/fluffos/testsuite
+master file : /single/master
+simulated efun file : /single/simul_efun
+log directory : /log
+include directories : /include
+global include file : <globals.h>
+default fail message : What?
+maximum evaluation cost : 300000000
+maximum call depth : 30
+heartbeat interval : 1000
+external_port_2: websocket 4001
+external_port_3: websocket 4002
+external_port_3_tls: cert=etc/cert.pem key=etc/key.pem
+external_port_4: telnet 4003
+external_port_4_tls: cert=etc/cert.pem key=etc/key.pem
+maximum array size : 100000
+maximum mapping size : 100000
+maximum string length : 200000
+sane explode string : 1
+reversible explode string : 0
+mudlib error handler : 1

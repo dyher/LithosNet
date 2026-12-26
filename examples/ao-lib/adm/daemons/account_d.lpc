@@ -1,0 +1,242 @@
+// AO 帳號/角色持久化：SQLite（driver db_* efun），取代原版
+// MSSQL blob 倉庫。表形狀對應原 Account/Character 概念：
+// accounts(id,name,pw,status)；status 0 正常、4 封號、0x12 暫封
+// （封包表 S2C cmd17/18 條件）。chars 每帳號 3 slot × 92B 列表形狀。
+// 密碼原版明文比對；骨架沿用明文（本機測試），正式化再雜湊。
+
+int db;
+
+string esc(string s) {
+    // SQL 字串跳脫：單引號加倍（帳號另做字元白名單檢查）
+    return replace_string(s, "'", "''");
+}
+
+int valid_name(string s) {
+    if (!s || s == "" || strlen(s) > 20) return 0;
+    for (int i = 0; i < strlen(s); i++) {
+        int c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+void setup() {
+    if (db) return;
+    db = db_connect("", "/data/ao.db");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS accounts("
+        "id INTEGER PRIMARY KEY, name TEXT UNIQUE, pw TEXT, "
+        "status INTEGER DEFAULT 0)");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS chars("
+        "id INTEGER PRIMARY KEY, account_id INTEGER, slot INTEGER, "
+        "name TEXT, level INTEGER DEFAULT 1, job INTEGER DEFAULT 0, "
+        "race INTEGER DEFAULT 0, sex INTEGER DEFAULT 0, "
+        "map INTEGER DEFAULT 0, x INTEGER DEFAULT 0, y INTEGER DEFAULT 0, "
+        "UNIQUE(account_id, slot))");
+    // 示範帳號（首次開機種入）：hero/secret + 一名角色
+    if (db_exec(db, "SELECT id FROM accounts WHERE name='hero'") == 0) {
+        db_exec(db, "INSERT INTO accounts(name,pw) VALUES('hero','secret')");
+        int aid = query_account_id("hero");
+        db_exec(db, "INSERT INTO chars(account_id,slot,name,level) "
+            "VALUES(" + aid + ",0,'Hero',1)");
+        write("[ao] seeded demo account hero/secret\n");
+    }
+}
+
+int query_account_id(string name) {
+    if (db_exec(db, "SELECT id FROM accounts WHERE name='"
+                + esc(name) + "'") < 1)
+        return 0;
+    return db_fetch(db, 1)[0];
+}
+
+// 回傳 ([ "id":, "status": ]) 或 0（帳密錯誤/帳號不存在）。
+// AO_AUTOREGISTER=1 時未知帳號自動註冊（骨架測試便利；
+// 原版走註冊網頁，預設關閉）。
+mapping check_login(string name, string pw) {
+    setup();
+    if (!valid_name(name)) return 0;
+    int rows = db_exec(db, "SELECT id,pw,status FROM accounts "
+        "WHERE name='" + esc(name) + "'");
+    if (rows < 1) {
+        if (mmorpg_env("AO_AUTOREGISTER", "") != "1") return 0;
+        db_exec(db, "INSERT INTO accounts(name,pw) VALUES('"
+            + esc(name) + "','" + esc(pw) + "')");
+        write("[ao] auto-registered account " + name + "\n");
+        return ([ "id": query_account_id(name), "status": 0 ]);
+    }
+    mixed *row = db_fetch(db, 1);
+    if (row[1] != pw) return 0;
+    return ([ "id": row[0], "status": row[2] ]);
+}
+
+// 3 slot 角色列表（空 slot name=""），形狀對 protocols cmd30。
+mixed *query_chars(int account_id) {
+    setup();
+    mixed *chars = ({ 0, 0, 0 });
+    int rows = db_exec(db, "SELECT slot,name,level,job,race,sex,map,x,y "
+        "FROM chars WHERE account_id=" + account_id + " ORDER BY slot");
+    for (int r = 1; r <= rows; r++) {
+        mixed *row = db_fetch(db, r);
+        if (row[0] >= 0 && row[0] < 3)
+            chars[row[0]] = ([
+                "name": row[1], "level": row[2], "job": row[3],
+                "race": row[4], "sex": row[5],
+                "map": row[6], "x": row[7], "y": row[8],
+                "slot": row[0],
+            ]);
+    }
+    for (int s = 0; s < 3; s++)
+        if (!chars[s])
+            chars[s] = ([ "name": "", "level": 0, "job": 0,
+                          "race": 0, "sex": 0, "map": 0,
+                          "x": 0, "y": 0, "slot": s ]);
+    return chars;
+}
+
+mapping query_char(int account_id, int slot) {
+    mixed *chars = query_chars(account_id);
+    if (slot < 0 || slot > 2 || chars[slot]["name"] == "") return 0;
+    return chars[slot];
+}
+
+// 創角：找第一個空 slot；回 slot 或 -1（滿/重名/名稱不合法）。
+int create_char(int account_id, string name) {
+    setup();
+    if (!name || name == "" || strlen(name) > 20) return -1;
+    mixed *chars = query_chars(account_id);
+    for (int s = 0; s < 3; s++) {
+        if (chars[s]["name"] == name) return -1;
+        if (chars[s]["name"] == "") {
+            mixed r = db_exec(db, "INSERT INTO chars(account_id,slot,name) "
+                "VALUES(" + account_id + "," + s + ",'" + esc(name) + "')");
+            return stringp(r) ? -1 : s;
+        }
+    }
+    return -1;
+}
+
+int delete_char(int account_id, int slot) {
+    setup();
+    if (!query_char(account_id, slot)) return 0;
+    db_exec(db, "DELETE FROM chars WHERE account_id=" + account_id
+        + " AND slot=" + slot);
+    return 1;
+}
+
+// 移動持久化（進圖批）：更新角色地圖座標。
+void update_char_pos(int account_id, int slot, int map, int x, int y) {
+    setup();
+    db_exec(db, "UPDATE chars SET map=" + map + ",x=" + x + ",y=" + y
+        + " WHERE account_id=" + account_id + " AND slot=" + slot);
+}
+
+// ---- 戰鬥背包批：角色狀態/背包/裝備/技能持久化 ----
+// char_state(exp/hp/mp/money)、inventory(背包格)、equipment(裝備格)、
+// char_skills。格號 idx 0..29 背包、0..9 裝備【推斷上限，
+// 依 op266 count<=30 / op265 count<=10】。
+
+void setup_state_tables() {
+    db_exec(db, "CREATE TABLE IF NOT EXISTS char_state("
+        "account_id INTEGER, slot INTEGER, exp INTEGER DEFAULT 0, "
+        "hp INTEGER DEFAULT 100, mp INTEGER DEFAULT 100, "
+        "money INTEGER DEFAULT 0, UNIQUE(account_id, slot))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS inventory("
+        "account_id INTEGER, slot INTEGER, idx INTEGER, "
+        "item_id INTEGER, amount INTEGER, "
+        "UNIQUE(account_id, slot, idx))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS equipment("
+        "account_id INTEGER, slot INTEGER, idx INTEGER, "
+        "item_id INTEGER, amount INTEGER, "
+        "UNIQUE(account_id, slot, idx))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS char_skills("
+        "account_id INTEGER, slot INTEGER, skill_id INTEGER, "
+        "level INTEGER DEFAULT 1, UNIQUE(account_id, slot, skill_id))");
+}
+
+// 新手包【推斷種子】：蘋果x5、獸人錘x1、技能奮力一擊/火球 Lv1。
+// 首次查詢背包時懶種入（既有角色亦適用），只種一次。
+void seed_starter(int account_id, int slot) {
+    setup(); setup_state_tables();
+    if (db_exec(db, "SELECT idx FROM inventory WHERE account_id="
+                + account_id + " AND slot=" + slot) > 0)
+        return;
+    if (db_exec(db, "SELECT exp FROM char_state WHERE account_id="
+                + account_id + " AND slot=" + slot) > 0)
+        return;
+    // 新手金錢 1000【推斷種子】（原版起始金錢未標定）
+    db_exec(db, "INSERT INTO char_state(account_id,slot,money) VALUES("
+        + account_id + "," + slot + ",1000)");
+    db_exec(db, "INSERT INTO inventory VALUES(" + account_id + ","
+        + slot + ",0,100,5)");
+    db_exec(db, "INSERT INTO inventory VALUES(" + account_id + ","
+        + slot + ",1,1000,1)");
+    db_exec(db, "INSERT INTO char_skills VALUES(" + account_id + ","
+        + slot + ",7,1)");
+    db_exec(db, "INSERT INTO char_skills VALUES(" + account_id + ","
+        + slot + ",46,1)");
+}
+
+mapping query_state(int account_id, int slot) {
+    seed_starter(account_id, slot);
+    int rows = db_exec(db, "SELECT exp,hp,mp,money FROM char_state "
+        "WHERE account_id=" + account_id + " AND slot=" + slot);
+    if (rows < 1)
+        return ([ "exp": 0, "hp": 100, "mp": 100, "money": 0 ]);
+    mixed *row = db_fetch(db, 1);
+    return ([ "exp": row[0], "hp": row[1], "mp": row[2],
+              "money": row[3] ]);
+}
+
+void update_state(int account_id, int slot, mapping st) {
+    setup(); setup_state_tables();
+    db_exec(db, "INSERT OR REPLACE INTO char_state VALUES("
+        + account_id + "," + slot + "," + st["exp"] + ","
+        + st["hp"] + "," + st["mp"] + "," + st["money"] + ")");
+}
+
+// 回傳 ({ ({idx,item_id,amount}), ... })，area 0=背包 1=裝備
+mixed *query_items(int account_id, int slot, int area) {
+    seed_starter(account_id, slot);
+    string tbl = area ? "equipment" : "inventory";
+    mixed *out = ({});
+    int rows = db_exec(db, "SELECT idx,item_id,amount FROM " + tbl
+        + " WHERE account_id=" + account_id + " AND slot=" + slot
+        + " ORDER BY idx");
+    for (int r = 1; r <= rows; r++)
+        out += ({ db_fetch(db, r) });
+    return out;
+}
+
+void set_item(int account_id, int slot, int area, int idx,
+              int item_id, int amount) {
+    setup(); setup_state_tables();
+    string tbl = area ? "equipment" : "inventory";
+    if (amount <= 0 || item_id <= 0) {
+        db_exec(db, "DELETE FROM " + tbl + " WHERE account_id="
+            + account_id + " AND slot=" + slot + " AND idx=" + idx);
+        return;
+    }
+    db_exec(db, "INSERT OR REPLACE INTO " + tbl + " VALUES("
+        + account_id + "," + slot + "," + idx + "," + item_id
+        + "," + amount + ")");
+}
+
+mixed *query_skills(int account_id, int slot) {
+    seed_starter(account_id, slot);
+    mixed *out = ({});
+    int rows = db_exec(db, "SELECT skill_id,level FROM char_skills "
+        "WHERE account_id=" + account_id + " AND slot=" + slot
+        + " ORDER BY skill_id");
+    for (int r = 1; r <= rows; r++)
+        out += ({ db_fetch(db, r) });
+    return out;
+}
+
+// NPC GET_SKILL 事件學技能（已學不重複）
+void add_skill(int account_id, int slot, int skill_id) {
+    setup(); setup_state_tables();
+    db_exec(db, "INSERT OR IGNORE INTO char_skills VALUES("
+        + account_id + "," + slot + "," + skill_id + ",1)");
+}

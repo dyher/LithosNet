@@ -1,0 +1,17 @@
+# AO 幻境奇緣重寫骨架（NeolithSharp driver + LPC）。
+# 啟動（在 ao-lib 目錄）：
+#   dotnet <NeolithSharp>/neolith-sharp.dll -f config.ao
+# Login :11031  Game :2000（AO 原生 port，無 telnet port）
+name : AO-Aglaia
+mud ip : 0.0.0.0
+port number : 0
+mudlib directory : .
+master file : /adm/obj/master
+simulated efun file : /adm/simul_efun
+log directory : /log
+include directories : /include
+global include file : <globals.h>
+default fail message : What?
+maximum evaluation cost : 3000000
+maximum call depth : 100
+heartbeat interval : 1

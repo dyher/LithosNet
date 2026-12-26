@@ -1,0 +1,73 @@
+// AO Login server（:11031）：HELLO 版本檢查 → 帳密驗證 →
+// 伺服器列表（cmd16）。流程依 ../封包表.md 第 6 節。
+// wire format 全在 adm/protocols.lpc；本檔純邏輯。
+
+#include <ao.h>
+
+mapping sessions;   // conn -> ([ "hello": 1 ])
+
+void create() { sessions = ([]); }
+
+void on_connect(int conn, mapping info) {
+    sessions[conn] = ([]);
+    write("[ao-login] connect " + info["remote"] + "\n");
+}
+
+void on_disconnect(int conn, string reason) {
+    map_delete(sessions, conn);
+    write("[ao-login] disconnect " + conn + " " + reason + "\n");
+}
+
+void on_error(int conn, string message) {
+    write("[ao-login] error conn=" + conn + " " + message + "\n");
+}
+
+void fail_close(int conn, int cmd) {
+    mmorpg_conn_send(conn, cmd, ([]));
+    mmorpg_conn_flush(conn);
+    mmorpg_conn_close(conn, "login_rejected");
+}
+
+void on_idle(int conn, mapping packet) {
+    mmorpg_conn_send(conn, 1, ([]));
+}
+
+void on_idle_return(int conn, mapping packet) { }
+
+void on_hello(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    // 版本須 ≥ 2.2.3【實測初值】，舊版 cmd23 斷線
+    int ver = f["major"] * 10000 + f["minor"] * 100 + f["patch"];
+    if (f["hello"] != "AglaiaClient" || ver < 20203) {
+        write("[ao-login] bad hello/version " + f["hello"] + " "
+            + f["major"] + "." + f["minor"] + "." + f["patch"] + "\n");
+        fail_close(conn, 23);
+        return;
+    }
+    sessions[conn]["hello"] = 1;
+    mmorpg_conn_send(conn, 6, ([ "hello": "KIWIOnline" ]));
+}
+
+void on_check(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    mapping acct = load_object(ACCOUNT_D)->check_login(f["id"], f["pw"]);
+    if (!acct) {
+        write("[ao-login] " + f["id"] + " login failed\n");
+        fail_close(conn, 15);
+        return;
+    }
+    if (acct["status"] == 4) { fail_close(conn, 17); return; }
+    if (acct["status"] == 0x12) { fail_close(conn, 18); return; }
+    write("[ao-login] " + f["id"] + " ok, account " + acct["id"] + "\n");
+    // 伺服器列表一台：本機 Game:2000（AO_PUBLIC_IP 覆寫對外 IP）
+    string ip = mmorpg_env("AO_PUBLIC_IP", "127.0.0.1");
+    int game_port = 2000;
+    sscanf(mmorpg_env("AO_GAME_PORT", "2000"), "%d", game_port);
+    mmorpg_conn_send(conn, 16, ([
+        "count": 1,
+        "servers": ({ ([
+            "name": "AO-Aglaia", "ip": ip,
+            "port": game_port, "users": 0,
+        ]) }),
+    ]));
+}

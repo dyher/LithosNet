@@ -1,0 +1,74 @@
+// AO 骨架開機：註冊協定、開 SQLite 帳號、啟動 Login/Game
+// 兩個 listener（同一 driver 程序，取代原版四 exe），
+// 再加 www 靜態 HTTP + wsproxy（瀏覽器 client 經 WebSocket
+// binary frame 原樣承載 AO 協定串流，白名單路由到 login/game）。
+// port 可由 env 覆寫（測試用）：AO_LOGIN_PORT / AO_GAME_PORT /
+// AO_WWW_PORT（預設 18081，0 停用）/ AO_WS_PORT（預設 5998，0 停用）。
+
+#include <ao.h>
+
+mapping listeners;
+
+int env_port(string name, int dflt) {
+    string v = mmorpg_env(name, "");
+    int n;
+    if (v != "" && sscanf(v, "%d", n) && n > 0) return n;
+    return dflt;
+}
+
+// 同 env_port，但 0 是合法值（停用該 listener）
+int env_port0(string name, int dflt) {
+    string v = mmorpg_env(name, "");
+    int n;
+    if (v != "" && sscanf(v, "%d", n) && n >= 0) return n;
+    return dflt;
+}
+
+void start() {
+    load_object("/adm/protocols")->define_protocols();
+    load_object(ACCOUNT_D)->setup();
+
+    int login_port = env_port("AO_LOGIN_PORT", 11031);
+    int game_port = env_port("AO_GAME_PORT", 2000);
+    object login_d = load_object(LOGIN_D);
+    object game_d = load_object(GAME_D);
+    listeners = ([]);
+    listeners["login"] = mmorpg_listen(login_port, "ao_login",
+        login_d, ([ "idle_timeout_ms": 60000 ]));
+    listeners["game"] = mmorpg_listen(game_port, "ao_game",
+        game_d, ([ "idle_timeout_ms": 120000 ]));
+    // 實際 port（env 覆寫後以 listener 為準，wsproxy 白名單用它）
+    login_port = mmorpg_listener_info(listeners["login"])["port"];
+    game_port = mmorpg_listener_info(listeners["game"])["port"];
+
+    int www_port = env_port0("AO_WWW_PORT", 18081);
+    int ws_port = env_port0("AO_WS_PORT", 5998);
+    if (www_port > 0) {
+        listeners["www"] = mmorpg_http_listen(www_port, "/www",
+            ([ "idle_timeout_ms": 30000 ]));
+        www_port = mmorpg_listener_info(listeners["www"])["port"];
+    }
+    if (ws_port > 0) {
+        // 白名單：127.0.0.1 / localhost / AO_PUBLIC_IP 三種寫法
+        // × login/game 實際 port；client 連
+        // ws://<host>:<ws_port>/<目標host:port>
+        mapping routes = ([]);
+        string public_ip = mmorpg_env("AO_PUBLIC_IP", "127.0.0.1");
+        foreach (string host in ({ "127.0.0.1", "localhost", public_ip })) {
+            routes[host + ":" + login_port] = ({ "ao_login", login_d });
+            routes[host + ":" + game_port] = ({ "ao_game", game_d });
+        }
+        listeners["ws"] = mmorpg_wsproxy_listen(ws_port, routes,
+            ([ "idle_timeout_ms": 120000, "flush": "coalesce" ]));
+        ws_port = mmorpg_listener_info(listeners["ws"])["port"];
+    }
+
+    write("[ao] login :" + login_port + " game :" + game_port
+        + " (SQLite /data/ao.db)\n");
+    if (www_port > 0)
+        write("[ao] www http://127.0.0.1:" + www_port + "/"
+            + (ws_port > 0 ? " (wsproxy :" + ws_port + ")" : "")
+            + "\n");
+    else if (ws_port > 0)
+        write("[ao] wsproxy :" + ws_port + " (www disabled)\n");
+}

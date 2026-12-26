@@ -1,0 +1,121 @@
+// AO 協定定義——所有 AO 專屬 wire 選擇都在這裡的 LPC 設定，
+// driver 只提供通用協定引擎（framing/schema/crypto pipeline）。
+// 依據 ../封包表.md（反組譯還原，未抓包）：
+//   header 4B：u16le ~payload_len + u8 ~rand_seed + u8 0
+//   payload 加密：enc[i] = (~plain[i] + KEY[i%len] + seed) & 0xff
+//   明文首欄 u32le cmd，其後 struct 欄位
+// Login 金鑰 "LOGIN"、Game 金鑰 "AGLAIA"。
+// 欄位偏移未逐欄標定者標【推斷】，真 client 實測後校準。
+
+mapping legacy_frame(string key, mapping packets) {
+    return ([
+        "endian": "<",
+        "cmd_size": 4, "cmd_in_payload": 1,
+        "header_size": 4,
+        "len_offset": 0, "len_size": 2, "len_bias": 4, "len_invert": 1,
+        "seed_offset": 2, "seed_invert": 1,
+        "max_packet": 8192,
+        "unknown": "error",
+        "packets": packets,
+        "crypto": ({ ({ "addkey", key }) }),
+    ]);
+}
+
+void define_protocols() {
+    // ---- Login（client ↔ Login:11031，KEY=LOGIN）----
+    mmorpg_proto_define("ao_login", legacy_frame("LOGIN", ([
+        0:  ([ "handler": "on_idle", "fields": ({}) ]),
+        1:  ([ "handler": "on_idle_return", "fields": ({}) ]),
+        // C→S HELLO："AglaiaClient" + 版本 3 bytes（須 ≥ 2.2.3）
+        5:  ([ "handler": "on_hello", "fields": ({
+            ({ "hello", "s12" }), ({ "major", "B" }),
+            ({ "minor", "B" }), ({ "patch", "B" }),
+        }) ]),
+        // S→C HELLO 成功："KIWIOnline"
+        6:  ([ "fields": ({ ({ "hello", "s10" }) }) ]),
+        // C→S 帳密：id char[20] + pw char[10] 明文固定長度
+        7:  ([ "handler": "on_check", "fields": ({
+            ({ "id", "s20" }), ({ "pw", "s10" }),
+        }) ]),
+        15: ([ "fields": ({}) ]),   // S→C ID/密碼錯誤，斷線
+        // S→C 登入成功：u8 伺服器數 + 每台 72B【推斷欄位佈局】
+        16: ([ "fields": ({
+            ({ "count", "B" }),
+            ([ "name": "servers", "type": "array", "count": "count",
+               "fields": ({
+                   ({ "name", "s32" }), ({ "ip", "s16" }),
+                   ({ "port", "I" }), ({ "users", "I" }),
+                   ({ "pad", "x16" }),
+               }) ]),
+        }) ]),
+        17: ([ "fields": ({}) ]),   // S→C 封號，斷線
+        18: ([ "fields": ({}) ]),   // S→C 暫時封號，斷線
+        23: ([ "fields": ({}) ]),   // S→C 版本太舊，斷線
+    ])));
+
+    // ---- Game（client ↔ Game:2000，KEY=AGLAIA）----
+    mmorpg_proto_define("ao_game", legacy_frame("AGLAIA", ([
+        0:  ([ "handler": "on_idle", "fields": ({}) ]),
+        1:  ([ "handler": "on_idle_return", "fields": ({}) ]),
+        2:  ([ "handler": "on_error_close", "fields": ({}) ]),
+        // C→S HELLO 同 Login 形狀；S→C cmd5 "AglaiaGameServer"
+        // 由 game_d 以 raw buffer 送出（同 cmd 雙向形狀不同）
+        5:  ([ "handler": "on_hello", "fields": ({
+            ({ "hello", "s12" }), ({ "major", "B" }),
+            ({ "minor", "B" }), ({ "patch", "B" }),
+        }) ]),
+        6:  ([ "fields": ({ ({ "hello", "s10" }) }) ]),
+        7:  ([ "handler": "on_check", "fields": ({
+            ({ "id", "s20" }), ({ "pw", "s10" }),
+        }) ]),
+        15: ([ "fields": ({}) ]),
+        // S→C 選角結果【實測 cmd31 回 21；欄位推斷】
+        21: ([ "fields": ({ ({ "result", "B" }) }) ]),
+        23: ([ "fields": ({}) ]),
+        // S→C 角色列表：3 角色 × 92B【實測總長；欄位推斷】
+        // name s20 + 其餘外觀/數值欄位先以 pad 佔位，實測校準
+        30: ([ "fields": ({
+            ([ "name": "chars", "type": "array",
+               "fields": ({
+                   ({ "name", "s20" }), ({ "level", "H" }),
+                   ({ "job", "H" }), ({ "race", "B" }),
+                   ({ "sex", "B" }), ({ "pad", "x66" }),
+               }) ]),
+        }) ]),
+        // C→S 選角【推斷首欄 slot】；多餘 byte 解碼忽略
+        31: ([ "handler": "on_select", "fields": ({
+            ({ "slot", "B" }),
+        }) ]),
+        // C→S 創角【推斷 name 首欄；種族/職業/性別偏移未標定】
+        32: ([ "handler": "on_create", "fields": ({
+            ({ "name", "s20" }), ({ "rest", "bytes" }),
+        }) ]),
+        33: ([ "handler": "on_request_chars", "fields": ({}) ]),
+        // C→S 刪角【推斷 slot】，S→C 回 38【實測】
+        34: ([ "handler": "on_delete", "fields": ({
+            ({ "slot", "B" }),
+        }) ]),
+        38: ([ "fields": ({ ({ "result", "B" }) }) ]),
+        // 狀態 20 載入中（選角後）：42 分頁請求資料（byte 1..4）、
+        // 43 請求 addmainsimple、44 LOADCOMPLETE 進世界
+        // 【實測更正：前批誤記 50=LOADCOMPLETE，見 ../封包表.md】
+        42: ([ "handler": "on_page_request", "fields": ({
+            ({ "page", "B" }), ({ "rest", "bytes" }),
+        }) ]),
+        43: ([ "handler": "on_request_simple", "fields": ({}) ]),
+        44: ([ "handler": "on_load_complete", "fields": ({
+            ({ "rest", "bytes" }),
+        }) ]),
+        // C→S 遊戲內訊息（狀態 21）：內層子封包批次
+        // u32 opcode 100..150（100 聊天/101 移動/102 攻擊/
+        // 104 NPC 點擊/112 技能…），game_d 手工解析
+        50: ([ "handler": "on_game_message", "fields": ({
+            ({ "rest", "bytes" }),
+        }) ]),
+        // S→C EVENT_SERVERMESSAGE：內層 record 批次
+        // u32 opcode 200..337（210 addmain/212 addplayer/
+        // 213 addeventnpc/214 addmonster/220 聊天/221 移動…），
+        // game_d 以 raw buffer 組包送出
+        51: ([ "fields": ({ ({ "rest", "bytes" }) }) ]),
+    ])));
+}

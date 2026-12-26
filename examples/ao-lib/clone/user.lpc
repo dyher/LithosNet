@@ -1,0 +1,4 @@
+// telnet 連線物件佔位：AO 走 binary 協定（port 11031/2000），
+// config 未開 telnet port，本檔僅滿足 master connect() 形狀。
+
+void logon() { }
