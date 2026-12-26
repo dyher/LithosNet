@@ -1,0 +1,587 @@
+// MMORPG 骨架的帳號／角色儲存。
+// 兩種持久化：journal+snapshot store（mmorpg_store_*，
+// /data/accounts.journal/.snapshot——每次變更 append，crash
+// recovery 時重播）以及相容／檢視用的傳統
+// save_object 檔 /data/accounts.o。開機時 store 有資料
+// 就以 store 為準；否則載入 .o 檔（或 seed 帳號）並
+// 寫入 store。auth code 只存在執行期。
+//
+// 密碼永不以明文儲存：紀錄的 "pass" 放
+// driver PBKDF2 hash（"$pbkdf2-sha256$i=<iters>$<salt>$<hash>"，
+// mmorpg_password_hash/verify）。舊明文紀錄在載入時
+// 遷移（登入時再檢查一次，雙重保險）。
+
+mapping accounts;   // name -> ([ "id":, "pass": <hash>, "sex":, "chars": ({ char, ... }) ])
+mapping by_id;      // account_id -> 名稱
+int next_account_id;
+int next_char_id;
+// 逐件裝備實例 uid 序號（item instance registry 的序號權威）：
+// 隨 meta journal + save_object 持久化。alloc 不單獨 persist——
+// 實例本身落盤的每條路徑（update_char/storage_add/persist）都
+// 同時寫 meta，故已落盤實例的 uid 必小於落盤的 next_item_uid，
+// crash 後不重用；未落盤實例隨 crash 一併消失，不構成重複。
+int next_item_uid;
+nosave int uid_block_next;   // remote（map node）uid 區塊池
+nosave int uid_block_end;    // handoff 時 coordinator 預留，見下
+nosave int uid_fallback_seq;
+nosave mapping auths;      // account_id -> ([ "auth":, "login2": ])
+nosave int next_auth;
+nosave int store_ready;
+// 新／遷移 hash 的 PBKDF2 work factor（本遊戲的 LPC
+// 設定；verify 從儲存字串讀 iteration 數，
+// 所以調高只影響之後寫入的 hash）。
+nosave int password_iterations;
+// Remote 模式（多 process map node，NEOLITH_NODE_ROLE=map）：本
+// process 永不開 journal store、不寫 save 檔。
+// coordinator 是唯一寫入者；char snapshot 經 node_d
+// handoff token 送達，update_char 經 node 通道
+// 把欄位送回，由 coordinator 寫 journal。
+nosave int remote;
+nosave mapping remote_chars;   // char_id -> char 紀錄（snapshot）
+nosave mapping remote_vars;    // account_id -> account script 變數
+
+string save_path() { return "/data/accounts"; }
+
+string hash_password(string pass) {
+    return mmorpg_password_hash(pass,
+        ([ "iterations": password_iterations ]));
+}
+
+int is_hashed(string pass) {
+    return pass && sizeof(pass) >= 8 && pass[0..7] == "$pbkdf2-";
+}
+
+// 就地 hash 全部明文密碼並持久化；回傳遷移了
+// 幾筆。每條載入路徑後都跑，舊 save
+// （journal store 或 .o）永不在磁碟留明文。
+int migrate_passwords() {
+    int migrated = 0;
+    foreach (mixed name in keys(accounts)) {
+        mapping acct = accounts[name];
+        if (!is_hashed(acct["pass"])) {
+            acct["pass"] = hash_password(acct["pass"]);
+            migrated++;
+        }
+    }
+    if (migrated) {
+        persist();
+        write("[account] migrated " + migrated +
+              " plaintext password(s) to pbkdf2 hash\n");
+    }
+    return migrated;
+}
+
+int is_remote() { return remote; }
+
+// store 被外部關閉（mmorpg_reset/測試順序）時懶重開：
+// persist 不因 store 未開而整批失敗，資料仍落 journal。
+void ensure_store() {
+    if (remote || !store_ready) return;
+    if (member_array("accounts", mmorpg_store_list()) >= 0) return;
+    catch(mkdir("/data"));
+    mmorpg_store_open("accounts", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ]));
+}
+
+void persist() {
+    if (remote) return;   // coordinator 擁有 store
+    catch(mkdir("/data"));
+    save_object(save_path());
+    if (!store_ready) return;
+    ensure_store();
+    // 每帳號 + meta 各 append 一筆 journal：crash 最多遺失
+    // 正在 append 的那筆紀錄（recovery 時偵測並丟棄），
+    // 永不遺失整個帳號檔。
+    mmorpg_store_put("accounts", "meta",
+        ([ "next_account_id": next_account_id,
+           "next_char_id": next_char_id,
+           "next_item_uid": next_item_uid ]));
+    foreach (mixed name in keys(accounts))
+        mmorpg_store_put("accounts", "account:" + name, accounts[name]);
+}
+
+// 從 journal store 載入；有帳號資料時回 1。
+int restore_from_store() {
+    mapping all = mmorpg_store_all("accounts");
+    if (!mapp(all["meta"])) return 0;
+    accounts = ([]);
+    by_id = ([]);
+    foreach (mixed key in keys(all)) {
+        if (key[0..7] != "account:") continue;
+        string name = key[8..];
+        accounts[name] = all[key];
+        by_id[all[key]["id"]] = name;
+    }
+    if (!sizeof(accounts)) return 0;
+    next_account_id = all["meta"]["next_account_id"];
+    next_char_id = all["meta"]["next_char_id"];
+    // 舊 journal 無此鍵 -> 從 1 起（舊存檔尚無實例 uid）
+    next_item_uid = all["meta"]["next_item_uid"]
+        ? all["meta"]["next_item_uid"] : 1;
+    return 1;
+}
+
+// 種族（race）形狀："human" 人類 / "doram" 喵族。喵族為
+// 建角專屬種族（召喚師 4218 / 靈魂使者 4308），人類角色
+// 轉職召喚師是骨架簡化路徑、不改種族（見 job_d can_change
+// 註記）。舊存檔無 race 欄位時依職業推導（race_of_record）。
+string race_for_job(int job) {
+    return job == 4218 || job == 4308 ? "doram" : "human";
+}
+string normalize_race(mixed raw) {
+    if (!stringp(raw)) return 0;
+    string r = lower_case(raw);
+    if (r == "human" || r == "人類") return "human";
+    if (r == "doram" || r == "喵族") return "doram";
+    return 0;
+}
+// 角色紀錄的種族：race 欄位優先，舊存檔依 job 4218/4308
+// 推導 doram、其餘 human。
+string race_of_record(mapping ch) {
+    if (!ch) return "human";
+    string race = normalize_race(ch["race"]);
+    return race ? race : race_for_job(ch["job"] ? ch["job"] : 0);
+}
+string query_char_race(int char_id) {
+    return race_of_record(char_by_id(char_id));
+}
+
+mapping make_char(string name, int job, int level, int x, int y) {
+    // save_map/save_x/save_y：死亡重生點（choice 0）；
+    // 在 save-point NPC 移動它之前，預設 prontera 50,50。
+    // race 預設 human；喵族建角由 create_char/create_char_race
+    // 依職業/種族覆寫（種子角色皆人類）。
+    return ([ "char_id": next_char_id++, "name": name, "job": job,
+              "level": level, "job_level": level,
+              "gender": "male", "char_class": "Normal",
+              "race": "human",
+              "map": "prontera", "x": x, "y": y,
+              "save_map": "prontera", "save_x": 50, "save_y": 50,
+              "hp": 100, "max_hp": 100, "exp": 0, "zeny": 1000 ]);
+}
+
+void seed() {
+    next_account_id = 2000001;
+    next_char_id = 150001;
+    if (!next_item_uid) next_item_uid = 1;
+    accounts = ([]);
+    by_id = ([]);
+    mapping hero = ([ "id": next_account_id++,
+                      "pass": hash_password("secret"), "sex": 1,
+                      "chars": ({}) ]);
+    hero["chars"] += ({ make_char("Hero", 1, 10, 50, 50) });
+    hero["chars"] += ({ make_char("Knight", 7, 5, 48, 52) });  // 騎士（job 7）
+    accounts["hero"] = hero;
+    by_id[hero["id"]] = "hero";
+    mapping mage = ([ "id": next_account_id++,
+                      "pass": hash_password("secret"), "sex": 0,
+                      "chars": ({}) ]);
+    mapping mage_char = make_char("Mage", 2, 10, 52, 50);
+    mage_char["gender"] = "female";   // 帳號 sex 0
+    mage["chars"] += ({ mage_char });
+    accounts["mage"] = mage;
+    by_id[mage["id"]] = "mage";
+    // 三轉試煉 demo 種子（測試輔助，誠實註明）：騎士
+    // BaseLv 99/JobLv 50 + 獸人獠牙 x10，登入即可走
+    // 三轉轉職官盧恩騎士試煉全流程（e2e 驗證用；正式
+    // 營運應移除或改密碼）。
+    mapping rune = ([ "id": next_account_id++,
+                      "pass": hash_password("secret"), "sex": 1,
+                      "chars": ({}) ]);
+    mapping rune_char = make_char("RuneHope", 7, 99, 50, 52);
+    rune_char["job_level"] = 50;
+    rune_char["inventory"] = ([ "Orcish_Voucher": 10 ]);
+    rune["chars"] += ({ rune_char });
+    accounts["rune"] = rune;
+    by_id[rune["id"]] = "rune";
+    // 四轉 demo 種子（測試輔助，誠實註明）：盧恩騎士
+    // BaseLv 200/JobLv 70，登入即可走四轉轉職官龍騎士
+    // 轉職流程（e2e 驗證用；正式營運應移除或改密碼）。
+    mapping dragon = ([ "id": next_account_id++,
+                        "pass": hash_password("secret"), "sex": 1,
+                        "chars": ({}) ]);
+    mapping dragon_char = make_char("DragonHope", 4054, 200, 48, 52);
+    dragon_char["job_level"] = 70;
+    dragon["chars"] += ({ dragon_char });
+    accounts["dragon"] = dragon;
+    by_id[dragon["id"]] = "dragon";
+    // 轉生 demo 種子（測試輔助，誠實註明）：騎士 BaseLv 99/
+    // JobLv 50，登入即可走轉生使者轉生流程（e2e 驗證用；
+    // 正式營運應移除或改密碼）。
+    mapping reborn = ([ "id": next_account_id++,
+                        "pass": hash_password("secret"), "sex": 1,
+                        "chars": ({}) ]);
+    mapping reborn_char = make_char("RebornHope", 7, 99, 50, 52);
+    reborn_char["job_level"] = 50;
+    reborn["chars"] += ({ reborn_char });
+    accounts["reborn"] = reborn;
+    by_id[reborn["id"]] = "reborn";
+    // 擴充職業 demo 種子（測試輔助，誠實註明）：初心者
+    // JobLv 10（轉跆拳道）+ 忍者 BaseLv 99/JobLv 50（轉影狼），
+    // e2e 驗證擴充職業導師流程。
+    mapping expanded = ([ "id": next_account_id++,
+                          "pass": hash_password("secret"), "sex": 0,
+                          "chars": ({}) ]);
+    mapping exp_char = make_char("ExpandedHope", 0, 10, 50, 52);
+    exp_char["job_level"] = 10;
+    expanded["chars"] += ({ exp_char });
+    mapping ninja_char = make_char("NinjaHope", 25, 99, 48, 52);
+    ninja_char["job_level"] = 50;
+    expanded["chars"] += ({ ninja_char });
+    accounts["expanded"] = expanded;
+    by_id[expanded["id"]] = "expanded";
+    persist();
+}
+
+void create() {
+    auths = ([]);
+    next_auth = 1000;
+    next_item_uid = 1;
+    uid_block_next = 0;
+    uid_block_end = 0;
+    uid_fallback_seq = 0;
+    password_iterations = 100000;
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    remote_chars = ([]);
+    remote_vars = ([]);
+    if (remote) {
+        accounts = ([]);
+        by_id = ([]);
+        write("[account] remote mode (map node): coordinator owns " +
+              "the journal store\n");
+        return;
+    }
+    catch(mkdir("/data"));
+    mapping info = mmorpg_store_open("accounts", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ]));
+    store_ready = 1;
+    if (restore_from_store()) {
+        write("[account] restored " + sizeof(accounts) +
+              " accounts from journal store (recovered=" +
+              info["recovered_records"] + " dropped_tail=" +
+              info["dropped_tail_bytes"] + ")\n");
+        migrate_passwords();
+        return;
+    }
+    if (file_size(save_path() + ".o") > 0 && restore_object(save_path())
+        && accounts && sizeof(accounts)) {
+        write("[account] restored " + sizeof(accounts) + " accounts\n");
+        // 先遷移明文（它會持久化），讓 journal
+        // store 永不收到明文密碼
+        if (!migrate_passwords())
+            persist(); // 遷移進 journal store
+        return;
+    }
+    seed();
+    write("[account] seeded demo accounts\n");
+}
+
+// ---- 裝備實例 uid 分配 -------------------------------------------
+// 單機/coordinator：序號遞增。remote（map node）：自 handoff 時
+// coordinator 預留的區塊池分配（reserve_item_uid_block 寫進
+// snapshot、adopt_uid_block 在 map-enter 採用），不需回覆通道
+// 也不與 coordinator 序號相撞。區塊耗盡（極端長駐/大量掉落）
+// 退回 time 高位區間——跨 node 同秒理論相撞，誠實缺口，正常
+// 路徑每 handoff 預留 100000 個。
+int alloc_item_uid() {
+    if (remote) {
+        if (uid_block_next && uid_block_next < uid_block_end)
+            return uid_block_next++;
+        uid_fallback_seq++;
+        return 900000000000 + time() * 1000 +
+            (uid_fallback_seq % 1000);
+    }
+    if (!next_item_uid || next_item_uid < 1) next_item_uid = 1;
+    return next_item_uid++;
+}
+
+int query_next_item_uid() { return next_item_uid; }
+
+// 預留一段 uid 給即將 handoff 的 map node；回
+// ([ "base":, "end": ]) 或 0（remote 且池已耗盡）。
+// coordinator 預留即 persist meta，區塊永不重發。
+mapping reserve_item_uid_block(int count) {
+    if (count <= 0) count = 100000;
+    if (remote) {
+        if (!uid_block_next ||
+            uid_block_end - uid_block_next < count)
+            return 0;
+        mapping block = ([ "base": uid_block_next,
+                           "end": uid_block_next + count ]);
+        uid_block_next += count;
+        return block;
+    }
+    if (!next_item_uid || next_item_uid < 1) next_item_uid = 1;
+    mapping block = ([ "base": next_item_uid,
+                       "end": next_item_uid + count ]);
+    next_item_uid += count;
+    persist();
+    return block;
+}
+
+// map node 採用 snapshot 帶來的 uid 區塊（與既有池取聯集上界：
+// 新區塊 base 必大於舊池已用段，直接擴池即可）。
+void adopt_uid_block(mapping block) {
+    if (!mapp(block) || !block["base"] || !block["end"]) return;
+    if (!uid_block_next || block["base"] > uid_block_next)
+        uid_block_next = block["base"];
+    if (block["end"] > uid_block_end) uid_block_end = block["end"];
+}
+
+mapping check_login(string name, string pass) {
+    mapping acct = accounts[name];
+    if (!acct) return 0;
+    if (is_hashed(acct["pass"]))
+        return mmorpg_password_verify(pass, acct["pass"]) ? acct : 0;
+    // 不知怎地躲過載入遷移的舊明文：
+    // 密碼正確就登入並當場 hash。
+    if (acct["pass"] != pass) return 0;
+    acct["pass"] = hash_password(pass);
+    persist();
+    write("[account] migrated plaintext password for " + name +
+          " at login\n");
+    return acct;
+}
+
+mapping issue_auth(int account_id) {
+    next_auth++;
+    mapping a = ([ "auth": next_auth * 7919, "login2": next_auth * 104729 ]);
+    auths[account_id] = a;
+    return a;
+}
+
+int verify_auth(int account_id, int auth, int login2) {
+    mapping a = auths[account_id];
+    if (!a) return 0;
+    if (a["auth"] != auth) return 0;
+    if (login2 && a["login2"] != login2) return 0;
+    return 1;
+}
+
+mapping account_by_id(int account_id) {
+    string name = by_id[account_id];
+    return name ? accounts[name] : 0;
+}
+
+// 帳號的全部角色，依 slot 順序。
+mixed *chars_of(int account_id) {
+    mapping acct = account_by_id(account_id);
+    return acct ? acct["chars"] : ({});
+}
+
+// 某 slot 的角色；省略 slot／-1 時為第一個角色。
+mapping char_of(int account_id, int slot) {
+    mixed *chars = chars_of(account_id);
+    if (!sizeof(chars)) return 0;
+    if (slot < 0 || slot >= sizeof(chars)) return 0;
+    return chars[slot];
+}
+
+mapping char_by_id(int char_id) {
+    if (remote) return remote_chars[char_id];
+    foreach (mixed name in keys(accounts))
+        foreach (mixed ch in accounts[name]["chars"])
+            if (ch["char_id"] == char_id) return ch;
+    return 0;
+}
+
+// 以角色名找角色紀錄（郵件收件者解析，含離線角色）。
+mapping char_by_name(string name) {
+    if (!name || name == "") return 0;
+    foreach (mixed acct_name in keys(accounts))
+        foreach (mixed ch in accounts[acct_name]["chars"])
+            if (lower_case(ch["name"]) == lower_case(name))
+                return ch;
+    return 0;
+}
+string query_account_name(int account_id) {
+    return by_id[account_id] ? by_id[account_id] : "";
+}
+// 權限等級（atcommand，Hercules groups 形狀）：帳號紀錄
+// group_level 欄位優先，否則 battle_config gm_accounts。
+int query_group_level(int account_id) {
+    mapping acct = account_by_id(account_id);
+    if (acct && member_array("group_level", keys(acct)) >= 0)
+        return acct["group_level"];
+    mapping gm = load_object("/adm/battle_config")->gm_accounts();
+    string name = query_account_name(account_id);
+    return gm[name] ? gm[name] : 0;
+}
+
+// 建立角色；回傳它，或 0（名稱不合法／slot 滿／名稱重複）。
+// 種族依職業：job 4218（召喚師，喵族建角專屬）/ 4308
+// （靈魂使者）建角即 race "doram"，其餘 "human"。起始地圖
+// 形狀：喵族起於 lasagna（喵族村，d/lasagna 已建圖），
+// map/save_map 皆 lasagna 50,50；人類起於 prontera。
+mapping create_char(int account_id, string name, int job) {
+    mapping acct = account_by_id(account_id);
+    if (!acct || !name || name == "") return 0;
+    if (sizeof(acct["chars"]) >= 9) return 0;
+    foreach (mixed ch in acct["chars"])
+        if (lower_case(ch["name"]) == lower_case(name)) return 0;
+    mapping ch = make_char(name, job, 1, 50, 50);
+    // 性別預設跟帳號 sex（1=男、0=女，rAthena 慣例）
+    ch["gender"] = acct["sex"] ? "male" : "female";
+    ch["race"] = race_for_job(job);
+    if (ch["race"] == "doram") {
+        ch["map"] = "lasagna"; ch["x"] = 50; ch["y"] = 50;
+        ch["save_map"] = "lasagna";
+        ch["save_x"] = 50; ch["save_y"] = 50;
+    }
+    acct["chars"] += ({ ch });
+    persist();
+    return ch;
+}
+
+// 依種族建角（建角介面形狀）：doram -> 召喚師 4218、
+// human -> 初心者 0；種族不合法回 0。回傳同 create_char。
+mapping create_char_race(int account_id, string name, string race) {
+    string normalized = normalize_race(race);
+    if (!normalized) return 0;
+    return create_char(account_id, name,
+                       normalized == "doram" ? 4218 : 0);
+}
+
+int delete_char(int account_id, int slot) {
+    mapping acct = account_by_id(account_id);
+    if (!acct || slot < 0 || slot >= sizeof(acct["chars"])) return 0;
+    acct["chars"] = acct["chars"][0..slot-1] + acct["chars"][slot+1..];
+    persist();
+    return 1;
+}
+
+// NPC script 帳號永久變數（#name）：帳號紀錄內的
+// live mapping，首次使用時建立。script_d 就地修改
+// 它，並在每段對話後呼叫 persist()。
+mapping account_vars(int account_id) {
+    if (remote) {
+        if (!mapp(remote_vars[account_id]))
+            remote_vars[account_id] = ([]);
+        return remote_vars[account_id];
+    }
+    mapping acct = account_by_id(account_id);
+    if (!acct) return ([]);
+    if (!mapp(acct["script_vars"])) acct["script_vars"] = ([]);
+    return acct["script_vars"];
+}
+
+// 把欄位合併進角色紀錄並持久化（位置、hp、exp...）。
+// Remote 模式：合併進本地 snapshot 並轉送
+// coordinator，由它寫 journal（單一寫入者）。
+int update_char(int char_id, mapping fields) {
+    mapping ch = char_by_id(char_id);
+    if (!ch) return 0;
+    foreach (mixed k in keys(fields)) ch[k] = fields[k];
+    if (remote) {
+        load_object("/adm/daemons/node_d")
+            ->forward_char_update(ch["account_id"], char_id, fields,
+                                  remote_vars[ch["account_id"]]);
+        return 1;
+    }
+    persist();
+    return 1;
+}
+
+// 帶 handoff token 進入地圖：採用 snapshot 作為本地
+// char 紀錄（蓋上 account_id 供 update 轉送）。
+void set_remote_snapshot(int account_id, mapping ch, mapping vars) {
+    ch["account_id"] = account_id;
+    remote_chars[ch["char_id"]] = ch;
+    remote_vars[account_id] = mapp(vars) ? vars : ([]);
+}
+
+// 帳號共享倉庫（storage）：帳號紀錄 "storage": ([ aegis: count ])
+// 為堆疊物品、"storage_items": ({ 實例 mapping, ... }) 為逐件
+// 裝備實例（形狀見 feature/inventory），
+// 同帳號所有角色共用，隨帳號 journal 持久化。規則（容量/費用/
+// 開倉 session）在 social_d；本檔只做存取與持久化。map node
+// （remote）不持有帳號紀錄，倉庫操作經 coordinator 路由
+// （node topic 預留見 social_d 檔頭），remote 直接回 0。
+mapping storage_of(int account_id) {
+    if (remote) return 0;
+    mapping acct = account_by_id(account_id);
+    if (!acct) return 0;
+    if (!mapp(acct["storage"])) acct["storage"] = ([]);
+    return acct["storage"];
+}
+
+// 增減倉庫物品；結果為負或 remote/未知帳號回 -1，成功回新數量。
+int storage_add(int account_id, string aegis, int delta) {
+    mapping storage = storage_of(account_id);
+    if (!storage) return -1;
+    int n = (storage[aegis] ? storage[aegis] : 0) + delta;
+    if (n < 0) return -1;
+    if (n == 0) map_delete(storage, aegis);
+    else storage[aegis] = n;
+    persist();
+    return n;
+}
+
+// 倉庫實例陣列（live，呼叫端勿直接改；存取走下方函式）。
+// 舊帳號無此鍵 -> 空陣列，舊 storage 裝備計數由 social_d
+// 遷移進來（需 item_d 分類，故不在本檔做）。
+mixed *storage_items_of(int account_id) {
+    if (remote) return 0;
+    mapping acct = account_by_id(account_id);
+    if (!acct) return 0;
+    if (!arrayp(acct["storage_items"])) acct["storage_items"] = ({});
+    return acct["storage_items"];
+}
+
+// 存入一件實例（原 uid 保留）；成功回 1 並 persist。
+int storage_add_instance(int account_id, mapping inst) {
+    mixed *items = storage_items_of(account_id);
+    if (!items || !mapp(inst) || !inst["uid"]) return 0;
+    foreach (mixed old in items)
+        if (old["uid"] == inst["uid"]) return 0;   // 重複 uid 拒收
+    mapping acct = account_by_id(account_id);
+    acct["storage_items"] = items + ({ inst });
+    persist();
+    return 1;
+}
+
+// 取出一件實例（自倉庫移除並回傳）；查無回 0。
+mapping storage_take_instance(int account_id, int uid) {
+    mixed *items = storage_items_of(account_id);
+    if (!items) return 0;
+    for (int i = 0; i < sizeof(items); i++)
+        if (items[i]["uid"] == uid) {
+            mapping inst = items[i];
+            mapping acct = account_by_id(account_id);
+            acct["storage_items"] =
+                items[0..i-1] + items[i+1..];
+            persist();
+            return inst;
+        }
+    return 0;
+}
+
+mapping storage_query_instance(int account_id, int uid) {
+    mixed *items = storage_items_of(account_id);
+    if (!items) return 0;
+    foreach (mixed inst in items)
+        if (inst["uid"] == uid) return inst;
+    return 0;
+}
+
+// node_d char_update 的 coordinator 端：套用 + 寫 journal。
+int apply_remote_update(int account_id, int char_id, mapping fields,
+                        mapping vars) {
+    mapping ch = char_by_id(char_id);
+    if (!ch) return 0;
+    foreach (mixed k in keys(fields)) ch[k] = fields[k];
+    // map node 區塊 uid 落盤後，coordinator 序號不得倒退重用
+    if (arrayp(fields["item_instances"]))
+        foreach (mixed inst in fields["item_instances"])
+            if (mapp(inst) && intp(inst["uid"]) &&
+                inst["uid"] >= next_item_uid &&
+                inst["uid"] < 900000000000)
+                next_item_uid = inst["uid"] + 1;
+    if (mapp(vars)) {
+        mapping acct = account_by_id(account_id);
+        if (acct) acct["script_vars"] = vars;
+    }
+    persist();
+    write("[account] remote update char=" + char_id + " journaled\n");
+    return 1;
+}

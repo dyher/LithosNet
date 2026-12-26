@@ -1,0 +1,267 @@
+// 戰鬥/經濟設定（Hercules conf/map/battle.conf 形狀借鑒，
+// 只學形狀不複製內容）：一張扁平 key -> 值表，倍率以
+// 100 = 1 倍（Hercules base_exp_rate 形狀），稅率以萬分比
+// （10000 = 100%，Hercules vending_tax 形狀）。全部遊戲
+// 數值住本檔 LPC 設定，driver 不含概念；map_d（經驗/掉落/
+// 死亡懲罰）、formula_d（倍率結算）、item_d（精煉加成）、
+// trade_d（交易/露天/郵件上限與稅）真讀取。
+//
+// 執行期覆寫（@battle 管理指令 / 測試）：set_override 只改
+// 本 process 記憶體、不落盤，重啟回本檔預設（Hercules
+// @reloadbattleconf 形狀的骨架；改檔後 reload 需重啟或
+// 未來接檔案監看，誠實註明）。
+//
+// 運維差分（auriga conf/import 形狀借鑒）：預設值住本檔，
+// 運維者只寫差分檔 mudlib/conf/import/battle_conf.txt
+// （key: value，// 註解，yes/no 與整數皆可），開機/首次查詢
+// 時自動載入覆寫預設；檔案不存在不報錯、完全用預設。
+// 優先序：set_override（執行期）> conf/import 差分 > 本檔預設。
+// 範例：mudlib/conf/import/battle_conf_sample.txt（複製改名
+// 為 battle_conf.txt 才生效，預設不啟用、不改 e2e 數字）；
+// 說明見 mudlib/conf/README.md。未知 key 與非整數值忽略並
+// log（不靜默套用、不中斷開機）。
+//
+// atcommand 形狀（Hercules conf/atcommand.conf +
+// conf/groups.conf 借鑒）：符號 "@"、別名表、每指令最低
+// 權限等級（group level）。帳號等級來源：account 紀錄
+// group_level 欄位優先，否則 gm_accounts 帳號名對照
+// （demo 種子 hero 為 99，正式營運請移除或改帳號欄位）。
+
+// 新手旋鈕索引（Fusion/Weiss 單一 INI 形狀借鑒：旋鈕
+// 不搬家，先給一張地圖。改值優先寫 conf/import 差分檔
+// （見上），或改本檔 config() 內對應行；重啟生效，
+// @battle 可執行期暫時覆寫）
+//   經驗倍率     base_exp_rate / job_exp_rate（100=1倍）
+//   掉落倍率     drop_rate（100=1倍）
+//   死亡懲罰     death_exp_loss_pct（%）
+//   精煉加成     refine_rate_bonus（萬分比）
+//   露天稅       vending_tax（萬分比，200=2%）
+//   拍賣         auction_fee / auction_tax（萬分比）/
+//                auction_max_hours
+//   城戰開關     woe_enabled / woe_day / woe_start_hour
+//   監聽 port    mudlib/config.mmorpg（driver 設定）
+//   封包/協定    adm/protocols.lpc
+//   出生/地圖    d/ 各地圖與 adm/daemons/map_d.lpc
+//   範例 NPC     mudlib/examples/（複製改名即用）
+
+nosave mapping overrides;
+nosave mapping import_values;  // conf/import 差分（key -> int）
+nosave string import_path;     // 差分檔路徑（可 set_import_path 改）
+nosave int import_loaded;      // 是否已嘗試載入（懶載入旗標）
+
+void create() {
+    overrides = ([]);
+    import_values = ([]);
+    import_path = "/conf/import/battle_conf.txt";
+    import_loaded = 0;
+}
+
+// 載入 conf/import 差分檔：不存在回 0 不報錯；存在回套用筆數。
+// 形狀：auriga conf 的 `key: value` + `//` 註解（driver 通用
+// mmorpg_parse_kv，separator=":"、comment="//"；yes/no 在 kv
+// 型別推斷是字串，本層轉 1/0）。只接受 config() 已知 key 的
+// 整數值；其餘忽略並 log 一行（防筆誤靜默失效）。
+int load_import() {
+    import_loaded = 1;
+    import_values = ([]);
+    if (!import_path || import_path == "" ||
+        file_size(import_path) < 0)
+        return 0;
+    string data = read_file(import_path);
+    if (!data) return 0;
+    mapping doc = mmorpg_parse_kv(data,
+        ([ "separator": ":", "comment": "//", "sections": 0 ]));
+    mapping cfg = config();
+    int applied = 0;
+    foreach (mixed key in keys(doc)) {
+        mixed v = doc[key];
+        if (stringp(v)) {
+            string low = lower_case(v);
+            if (low == "yes" || low == "true") v = 1;
+            else if (low == "no" || low == "false") v = 0;
+        }
+        if (member_array(key, keys(cfg)) < 0 || !intp(v)) {
+            write("[battle] import 忽略未知/非整數設定 " + key + "\n");
+            continue;
+        }
+        import_values[key] = v;
+        applied++;
+    }
+    if (applied)
+        write("[battle] import " + import_path + " 套用 " +
+              applied + " 項差分\n");
+    return applied;
+}
+
+void ensure_import() { if (!import_loaded) load_import(); }
+
+// 改差分檔路徑並立即重載（測試/運維工具用）；回套用筆數。
+int set_import_path(string path) {
+    import_path = path;
+    return load_import();
+}
+string query_import_path() { return import_path; }
+mapping query_import_values() {
+    ensure_import();
+    return import_values ? import_values : ([]);
+}
+
+mapping config() {
+    return ([
+        // 經驗倍率（100 = 1 倍；Hercules exp.conf 形狀）
+        "base_exp_rate": 100,
+        "job_exp_rate": 100,
+        "mvp_exp_rate": 100,
+        "quest_exp_rate": 100,
+        // 掉落倍率（100 = 1 倍；Hercules drops.conf 的
+        // item_rate_* 分類形狀簡化為總倍率 + 裝備/卡片分項，
+        // 分項 0 = 跟隨總倍率）
+        "drop_rate": 100,
+        "drop_rate_equip": 0,
+        "drop_rate_card": 0,
+        // 精煉成功率加成（萬分比，疊加在 item_d refine
+        // 表上、安全值內仍必成、封頂 10000）
+        "refine_rate_bonus": 0,
+        // 死亡經驗懲罰（目前等級經驗百分比）
+        "death_exp_loss_pct": 1,
+        // 交易/露天/郵件（trade_d 讀取）
+        "max_zeny": 1000000000,     // 持有上限（Hercules
+                                     // vending_max_value 形狀）
+        "trade_max_items": 10,       // 單方交易格數
+        "trade_tax": 0,              // 交易 zeny 稅（萬分比）
+        "vending_max_items": 12,     // 露天攤位格數
+        "vending_tax": 200,          // 露天稅 2%（萬分比）
+        "vending_max_price": 1000000000,
+        "mail_fee": 100,             // 寄信手續費（zeny）
+        "mail_max_zeny": 100000000,  // 單封附件 zeny 上限
+        "mail_expire_days": 30,      // 過期天數（退回寄件者）
+        "mail_max_items": 5,         // 單封附件格數
+        "invite_ttl_sec": 60,        // 交易邀請有效秒數
+        // 拍賣（trade_d 讀取）：上架費、成交稅（萬分比，
+        // 500 = 5%，自賣家得款扣）、最長刊登時數
+        "auction_fee": 100,          // 上架手續費（zeny，不退）
+        "auction_tax": 500,          // 成交稅 5%（萬分比）
+        "auction_max_hours": 24,     // 最長刊登時數
+        // 公會城戰（woe_d 讀取；Hercules battle/guild.conf
+        // 形狀借鑒）：攻城排程與結構/寶箱/PvP 數值
+        "woe_enabled": 1,            // 城戰總開關
+        "woe_day": 6,                // 攻城星期（0=週日..6=週六，7=每日）
+        "woe_start_hour": 20,        // 開始時刻（時）
+        "woe_duration_min": 120,     // 持續分鐘
+        "woe_emperium_guard": 1,     // 守護石未破時華麗金屬不可攻擊
+        "woe_structure_hp_pct": 100, // 結構物 HP 縮放（100=定義值）
+        "woe_treasure_base": 4,      // 佔領寶箱基礎數（+經濟/10）
+        "woe_pvp_damage_pct": 100,   // 城戰 PvP 傷害倍率（100=正常）
+        // 城堡投資/守護者/稅收（woe_d 讀取，城戰深化段）：
+        // 投資費用 = base + 目前值*step，增益 gain，上限 cap，
+        // 每日每類次數 daily（0 = 不限，測試/GM override 用）
+        "woe_invest_cost_base": 10000,
+        "woe_invest_cost_step": 1000,
+        "woe_invest_gain": 1,        // 每次投資經濟/防禦 +1
+        "woe_invest_cap": 100,       // 經濟/防禦上限
+        "woe_invest_daily": 1,       // 每日每類投資次數
+        "woe_repair_cost": 5000,     // 修復城門/守護石費用
+        "woe_guardian_cost": 20000,  // 召喚守護者費用
+        "woe_guardian_upgrade_cost": 30000, // 守護者強化費用/級
+        "woe_guardian_hp_pct": 100,  // 守護者 HP 縮放（測試調低）
+        "woe_guardian_require_skill": 1, // 召喚需 GD_GUARDRESEARCH
+        "woe_tax_max_pct": 20,       // 城堡稅率上限（%）
+        "woe_warp_cost": 100,        // 城堡傳送費（平時）
+        "woe_warp_cost_siege": 100000, // 城堡傳送費（攻城中）
+        "woe_occupy_guild_exp": 3000, // 佔領給歸屬公會經驗
+        "renewal_hard_defense": 1,   // 硬防百分比減傷（0=線性扣除）
+    ]);
+}
+
+int query(string key) {
+    if (mapp(overrides) && member_array(key, keys(overrides)) >= 0)
+        return overrides[key];
+    ensure_import();
+    if (mapp(import_values) &&
+        member_array(key, keys(import_values)) >= 0)
+        return import_values[key];
+    mapping cfg = config();
+    return intp(cfg[key]) ? cfg[key] : 0;
+}
+
+// 全部旋鈕現值一覽（預設 + import 差分 + 執行期覆寫合併後）：
+// dump 工具/文件產生用，key 排序由呼叫端決定。
+mapping query_all() {
+    ensure_import();
+    mapping out = config();
+    if (mapp(import_values))
+        foreach (mixed k in keys(import_values)) out[k] = import_values[k];
+    if (mapp(overrides))
+        foreach (mixed k in keys(overrides)) out[k] = overrides[k];
+    return out;
+}
+
+// 倍率結算：value * rate / 100（rate 缺省 100）。
+int apply_rate(int value, string key) {
+    int rate = query(key);
+    if (rate == 100) return value;
+    return value * rate / 100;
+}
+
+// 稅額：amount * tax_bp / 10000（無條件捨去）。
+int tax_of(int amount, string key) {
+    int bp = query(key);
+    if (bp <= 0 || amount <= 0) return 0;
+    return amount * bp / 10000;
+}
+
+int set_override(string key, int value) {
+    if (member_array(key, keys(config())) < 0) return 0;
+    if (!mapp(overrides)) overrides = ([]);
+    overrides[key] = value;
+    write("[battle] override " + key + "=" + value + "\n");
+    return 1;
+}
+void clear_overrides() { overrides = ([]); }
+mapping query_overrides() { return overrides ? overrides : ([]); }
+
+// ---- atcommand 設定（Hercules atcommand.conf/groups 形狀）----
+string atcommand_symbol() { return "@"; }
+
+// 指令 -> 最低權限等級（0 = 一般玩家可用；Hercules
+// groups.conf commands 形狀簡化為等級門檻，繼承形狀
+// 文件化於 docs/COMPAT-rAthena.md，未建模 group 繼承）。
+mapping atcommand_levels() {
+    return ([
+        "help": 0, "where": 0, "time": 0, "who": 0, "woe": 0,
+        "guild": 0, "storage": 0, "vending": 0, "auction": 0,
+        "pet": 0,
+        "heal": 10, "item": 50, "zeny": 50, "warp": 50,
+        "cashpoints": 50,
+        "levelup": 50, "jobchange": 50, "battle": 99,
+        "reloadbattleconf": 99,
+    ]);
+}
+
+// 別名 -> 正式指令（Hercules aliases 形狀）。
+mapping atcommand_aliases() {
+    return ([
+        "h": "help", "date": "time", "servertime": "time",
+        "whois": "who", "goto": "warp", "mapmove": "warp",
+        "blvl": "levelup", "lvup": "levelup",
+        "job": "jobchange",
+    ]);
+}
+
+string resolve_atcommand(string name) {
+    string lower = lower_case(name);
+    string alias = atcommand_aliases()[lower];
+    return alias ? alias : lower;
+}
+int atcommand_level(string name) {
+    mapping levels = atcommand_levels();
+    string cmd = resolve_atcommand(name);
+    return member_array(cmd, keys(levels)) >= 0
+        ? levels[cmd] : -1;
+}
+
+// demo GM 帳號（帳號名 -> 等級）；account 紀錄 group_level
+// 欄位優先（account_d query_group_level）。
+mapping gm_accounts() {
+    return ([ "hero": 99 ]);
+}

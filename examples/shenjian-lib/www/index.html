@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>神劍 Online — www client</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif;
+         background:#1a1d24; color:#e8e4d8; }
+  .screen { display:none; min-height:100vh; }
+  .screen.on { display:block; }
+  #loginScreen { background:#2a2f3a center/cover no-repeat; }
+  .card { max-width:380px; margin:12vh auto; background:rgba(20,22,28,.88);
+          border:1px solid #8a7a4a; border-radius:10px; padding:28px; }
+  .card h1 { margin:0 0 4px; font-size:26px; color:#e8c97a; text-align:center; }
+  .card .sub { text-align:center; color:#a89f8a; margin-bottom:20px; font-size:13px; }
+  label { display:block; font-size:13px; color:#cbbf9e; margin:12px 0 4px; }
+  input[type=text], input[type=password] { width:100%; padding:9px 10px;
+    background:#101216; color:#e8e4d8; border:1px solid #55503e; border-radius:6px; }
+  button { cursor:pointer; background:#6d5a2a; color:#fff7e0; border:1px solid #a8894a;
+           border-radius:6px; padding:9px 16px; font-size:15px; }
+  button:hover { background:#856f33; }
+  button:disabled { opacity:.45; cursor:default; }
+  .big { width:100%; margin-top:20px; }
+  .err { color:#ff9a8a; min-height:20px; font-size:14px; margin-top:10px; text-align:center; }
+  .list { max-width:520px; margin:10vh auto; background:rgba(20,22,28,.92);
+          border:1px solid #8a7a4a; border-radius:10px; padding:24px; }
+  .list h2 { margin:0 0 16px; color:#e8c97a; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:10px;
+         padding:12px; margin:8px 0; background:#23262f; border:1px solid #44403a;
+         border-radius:8px; }
+  .row .meta { color:#a89f8a; font-size:13px; }
+  #gameScreen.on { display:flex; }
+  #mapWrap { flex:1; display:flex; align-items:center; justify-content:center;
+             background:#111318; min-width:0; }
+  canvas { background:#3a4a2f; border:1px solid #55503e; max-width:100%; height:auto; }
+  #side { width:320px; display:flex; flex-direction:column; background:#1e2129;
+          border-left:1px solid #44403a; padding:12px; gap:10px; height:100vh; }
+  #meName { font-size:18px; color:#e8c97a; }
+  .bar { height:16px; background:#101216; border:1px solid #55503e; border-radius:4px;
+         overflow:hidden; position:relative; }
+  .bar > div { height:100%; transition:width .2s; }
+  .bar span { position:absolute; inset:0; text-align:center; font-size:11px;
+              line-height:16px; color:#fff; text-shadow:0 0 3px #000; }
+  #hpFill { background:#b03a2e; } #mpFill { background:#2e5ab0; }
+  .tabs { display:flex; gap:6px; }
+  .tabs button { flex:1; padding:6px 0; font-size:14px; }
+  #panel { background:#23262f; border:1px solid #44403a; border-radius:8px;
+           padding:10px; min-height:110px; max-height:220px; overflow:auto; font-size:14px; }
+  #panel .item { padding:3px 4px; border-bottom:1px solid #33363f; cursor:pointer; }
+  #panel .empty { color:#8a8574; }
+  #chatLog { flex:1; overflow:auto; background:#14161c; border:1px solid #44403a;
+             border-radius:8px; padding:8px; font-size:14px; line-height:1.5; }
+  #chatLog .sys { color:#9ab0d8; } #chatLog .npc { color:#a8d89a; }
+  #chatRow { display:flex; gap:6px; }
+  #chatRow input { flex:1; }
+  #status { font-size:12px; color:#8a8574; }
+  .hint { font-size:12px; color:#8a8574; line-height:1.6; }
+</style>
+</head>
+<body>
+
+<div id="loginScreen" class="screen on">
+  <div class="card">
+    <h1>神劍 Online</h1>
+    <div class="sub">www client（NeolithSharp + LPC 重寫骨架）</div>
+    <label>帳號</label>
+    <input id="acct" type="text" value="hero" maxlength="20" autocomplete="username">
+    <label>密碼</label>
+    <input id="pw" type="password" value="secret" maxlength="20" autocomplete="current-password">
+    <button id="loginBtn" class="big">登入</button>
+    <div id="loginErr" class="err"></div>
+  </div>
+</div>
+
+<div id="serverScreen" class="screen">
+  <div class="list"><h2>選擇伺服器</h2><div id="serverList"></div>
+    <div id="serverErr" class="err"></div></div>
+</div>
+
+<div id="charScreen" class="screen">
+  <div class="list"><h2>選擇角色</h2><div id="charList"></div>
+    <label>新角色名稱（創角，12 bytes 內，建議英數字）</label>
+    <div style="display:flex;gap:6px">
+      <input id="newName" type="text" maxlength="12" placeholder="角色名稱">
+      <button id="createBtn">創角</button>
+    </div>
+    <div id="charErr" class="err"></div></div>
+</div>
+
+<div id="gameScreen" class="screen">
+  <div id="mapWrap"><canvas id="map" width="900" height="648"></canvas></div>
+  <div id="side">
+    <div><span id="meName">—</span> <span id="meMeta" class="hint"></span></div>
+    <div class="bar"><div id="hpFill" style="width:100%"></div><span id="hpText">HP</span></div>
+    <div class="bar"><div id="mpFill" style="width:100%"></div><span id="mpText">MP</span></div>
+    <div id="targetInfo" class="hint">未選取目標（點怪物攻擊、點 NPC 對話）</div>
+    <div class="tabs">
+      <button data-panel="inv">背包</button>
+      <button data-panel="equip">裝備</button>
+      <button data-panel="skill">技能</button>
+      <button data-panel="destiny">天命/陣營</button>
+    </div>
+    <div style="display:flex;gap:4px;flex-wrap:wrap;margin:4px 0">
+      <button onclick="sendCmd('/fortune')">算命</button>
+      <button onclick="sendCmd('/reroll')">天命石改命</button>
+      <button onclick="sendCmd('/shop')">商店</button>
+      <button onclick="sendCmd('/faction blue')">加入俠客</button>
+      <button onclick="sendCmd('/faction red')">加入強盜</button>
+      <button onclick="sendCmd('/status')">狀態</button>
+    </div>
+    <div id="panel"><div class="empty">載入中…</div></div>
+    <div id="chatLog"></div>
+    <div id="chatRow">
+      <input id="chatInput" type="text" maxlength="120" placeholder="輸入聊天，Enter 送出">
+      <button id="chatBtn">送出</button>
+    </div>
+    <div class="hint">移動：點格子或方向鍵 / WASD。點怪物攻擊、點 NPC 對話
+      （算命師揭天命、武器店商店、陣營總管）。聊天指令 /help：
+      /learn id 學技能、/equipskill id 裝技能格(25格)、/buy n、/sell id、
+      /use id、/pickup gid、/faction blue|red。</div>
+    <div id="status"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// 神劍 www client：協定照 ../神劍封包表.md + server 實作
+// （adm/daemons/{login,game}_d.lpc 實際送的欄位）。
+// 與 AO 差異：Login :11042、Game 金鑰 GODSWORD、marker
+// Login 0xff / Game 0x00、hello "GodSword Player"+版本 3.0.8、
+// 回覆 "KIWI"、帳密 id[20]+pw[20]、角色 2 槽×32B、
+// 創角 cmd31 / 選角 cmd32（與 AO 相反）、210 payload 356、
+// 211 payload 252、213 payload 24、220 payload 20+len。
+// 設定可用 URL 參數覆寫：?ws=5997&loginPort=11042&host=127.0.0.1
+const qs = new URLSearchParams(location.search);
+const WS_PORT = parseInt(qs.get("ws") || "5997", 10);
+const LOGIN_PORT = parseInt(qs.get("loginPort") || "11042", 10);
+const PAGE_HOST = location.hostname || "127.0.0.1";
+// 登入目標 host 須在 wsproxy 白名單（127.0.0.1/localhost/SJ_PUBLIC_IP）；
+// 區網開啟時請 server 設 SJ_PUBLIC_IP 為該 IP 並以該 IP 開頁。
+const LOGIN_HOST = qs.get("host") || PAGE_HOST;
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+const decUtf8 = new TextDecoder("utf-8", { fatal: false });
+const decUtf8Strict = new TextDecoder("utf-8", { fatal: true });
+let decBig5 = null;
+try { decBig5 = new TextDecoder("big5", { fatal: false }); } catch (e) {}
+
+function show(id) {
+  for (const s of document.querySelectorAll(".screen")) s.classList.remove("on");
+  $(id).classList.add("on");
+}
+function fixedBytes(s, n) {
+  const b = enc.encode(s), out = new Uint8Array(n);
+  out.set(b.subarray(0, n));
+  return out;
+}
+function cstrBytes(bytes) {
+  const end = bytes.indexOf(0);
+  return end < 0 ? bytes : bytes.subarray(0, end);
+}
+// 角色名：server 存原始 byte（www 創角送 utf-8）；先試 utf-8，
+// 失敗退 Big5（真 client 創的角色名是 Big5）。
+function cstrName(bytes) {
+  const b = cstrBytes(bytes);
+  try { return decUtf8Strict.decode(b); }
+  catch (e) { return decBig5 ? decBig5.decode(b) : decUtf8.decode(b); }
+}
+// NPC/怪物名：seed 以 Big5 hex 下發（game_d fixed_name name_big5_hex）
+function cstrBig5(bytes) {
+  const b = cstrBytes(bytes);
+  return decBig5 ? decBig5.decode(b) : decUtf8.decode(b);
+}
+const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+function packU16(...vals) {
+  const out = new Uint8Array(vals.length * 2), dv = new DataView(out.buffer);
+  vals.forEach((v, i) => dv.setUint16(i * 2, v & 0xffff, true));
+  return out;
+}
+function concat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+// ---------- 神劍框架加密（公式同 tools/sj_client_e2e.py）----------
+// header 4B：u16le ~payload_len + u8 ~seed + u8 marker
+// （Login 0xff / Game 0x00）；
+// enc[i] = (~plain[i] + KEY[i%len] + seed) & 0xff，明文首欄 u32le cmd
+class SjConn {
+  constructor(targetHost, targetPort, key, marker, onPacket, onClose) {
+    this.key = enc.encode(key); this.marker = marker;
+    this.onPacket = onPacket; this.onClose = onClose;
+    this.buf = new Uint8Array(0);
+    const url = `ws://${PAGE_HOST}:${WS_PORT}/${targetHost}:${targetPort}`;
+    this.ws = new WebSocket(url);
+    this.ws.binaryType = "arraybuffer";
+    this.ws.onmessage = ev => this.feed(new Uint8Array(ev.data));
+    this.ws.onclose = () => { clearInterval(this.hb); if (this.onClose) this.onClose(); };
+    this.ws.onerror = () => { if (this.onClose) this.onClose("連線錯誤 " + url); };
+    this.hb = setInterval(() => this.send(0), 25000); // idle timeout 前心跳
+  }
+  get open() { return this.ws.readyState === WebSocket.OPEN; }
+  close() { clearInterval(this.hb); this.onClose = null; try { this.ws.close(); } catch (e) {} }
+  send(cmd, body) {
+    if (!this.open) return;
+    body = body || new Uint8Array(0);
+    const plain = new Uint8Array(4 + body.length);
+    new DataView(plain.buffer).setUint32(0, cmd, true);
+    plain.set(body, 4);
+    const seed = 0x5a, out = new Uint8Array(4 + plain.length);
+    new DataView(out.buffer).setUint16(0, (~plain.length) & 0xffff, true);
+    out[2] = (~seed) & 0xff; out[3] = this.marker;
+    for (let i = 0; i < plain.length; i++)
+      out[4 + i] = ((~plain[i]) + this.key[i % this.key.length] + seed) & 0xff;
+    this.ws.send(out);
+  }
+  feed(chunk) {
+    this.buf = concat(this.buf, chunk);
+    for (;;) {
+      if (this.buf.length < 4) return;
+      const plen = (~u16(this.buf, 0)) & 0xffff;
+      const seed = (~this.buf[2]) & 0xff;
+      if (this.buf.length < 4 + plen) return;
+      const encb = this.buf.subarray(4, 4 + plen);
+      this.buf = this.buf.slice(4 + plen);
+      const plain = new Uint8Array(plen);
+      for (let i = 0; i < plen; i++)
+        plain[i] = (~((encb[i] - this.key[i % this.key.length] - seed) & 0xff)) & 0xff;
+      if (plen >= 4) this.onPacket(u32(plain, 0), plain.subarray(4));
+    }
+  }
+}
+const helloBody = () => concat(fixedBytes("GodSword Player", 15),
+                               new Uint8Array([3, 0, 8]));
+const acctBody = () => concat(fixedBytes(state.acct, 20),
+                              fixedBytes(state.pw, 20));
+
+// ---------- 狀態 ----------
+const state = {
+  acct: "", pw: "", login: null, game: null,
+  chars: [],           // 角色列表解析結果（含 raw 32B 供選角回送）
+  me: null,            // {id,name,x,y,hp,maxhp,mp,maxmp,level,job}
+  entities: new Map(), // id -> {id,kind,name,x,y,hp,maxhp}
+  inv: [], equip: [], skills: [], target: null,
+  loadStage: 0, panel: "inv", floats: [], mapId: 1,
+};
+
+// ---------- 資產（缺失容忍：色塊/棋盤格代替）----------
+const assets = { mapImg: null, bodyImg: null, map: null };
+function loadImg(src, fn) {
+  const img = new Image();
+  img.onload = () => fn(img);
+  img.onerror = () => {}; // 資產未產出：保持色塊
+  img.src = src;
+}
+loadImg("assets/loginbg.png", img => {
+  $("loginScreen").style.backgroundImage = `url(${img.src})`;
+});
+const MAP_NAMES = { 1: "楊柳野店", 2: "水蓮村莊", 3: "月老廟",
+                    4: "神劍山莊", 5: "山腳村落", 6: "京城" };
+function loadMapAssets(id) {
+  assets.mapImg = null; assets.map = null;
+  loadImg(`assets/map${id}.png`, img => {
+    if (state.mapId === id) assets.mapImg = img; });
+  fetch(`assets/map${id}.json`).then(r => r.ok ? r.json() : null)
+    .then(j => { if (j && state.mapId === id) assets.map = normalizeMap(j); })
+    .catch(() => {});
+}
+loadMapAssets(state.mapId);
+loadImg("assets/body_male1.png", img => {
+  // sprite sheet 可能黑底無 alpha：近黑像素去背；整圖當玩家圖
+  // （格切分未解析，繪製時取左上首格【推斷】，見 draw）
+  try {
+    const c = document.createElement("canvas");
+    c.width = img.width; c.height = img.height;
+    const g = c.getContext("2d");
+    g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height);
+    let hasAlpha = false;
+    for (let i = 3; i < d.data.length; i += 4)
+      if (d.data[i] < 255) { hasAlpha = true; break; }
+    if (!hasAlpha) {
+      for (let i = 0; i < d.data.length; i += 4)
+        if (d.data[i] < 16 && d.data[i + 1] < 16 && d.data[i + 2] < 16)
+          d.data[i + 3] = 0;
+      g.putImageData(d, 0, 0);
+    }
+    assets.bodyImg = c;
+  } catch (e) { assets.bodyImg = img; }
+});
+function normalizeMap(j) {
+  // 容忍多種形狀：{width,height,...} / {w,h} / {cols,rows}，
+  // 格子在 grid/cells/tiles/data（2D 陣列、扁平陣列或 RLE 對）
+  const m = { w: j.width || j.w || j.cols || 256,
+              h: j.height || j.h || j.rows || 256, grid: null };
+  const g = j.grid || j.cells || j.tiles || j.data;
+  if (Array.isArray(g) && g.length && j.encoding === "rle") {
+    m.grid = [];
+    for (let i = 0; i + 1 < g.length; i += 2)
+      for (let n = 0; n < g[i + 1]; n++) m.grid.push(g[i]);
+  } else if (Array.isArray(g) && g.length) {
+    m.grid = Array.isArray(g[0]) ? g.flat() : g;
+    if (!j.width && !j.w && !j.cols && Array.isArray(g[0])) {
+      m.w = g[0].length; m.h = g.length;
+    }
+  }
+  return m;
+}
+// 地圖格尺寸：map<id>.json 為準；缺失時預設 256×256（spawn 100,100
+// 在範圍內，map1.png 整圖拉伸對應，格對齊待資產校準）
+const mapW = () => assets.map ? assets.map.w : 256;
+const mapH = () => assets.map ? assets.map.h : 256;
+const mapName = () => MAP_NAMES[state.mapId] || "";
+
+// ---------- 登入（Login，key=LOGIN，marker 0xff）----------
+// server 主動 cmd5 "GodSword Login Server" → 回 cmd5 hello →
+// cmd6 "KIWI" → cmd7 帳密 → cmd16 伺服器列表
+$("loginBtn").onclick = () => {
+  state.acct = $("acct").value.trim(); state.pw = $("pw").value;
+  if (!state.acct) { $("loginErr").textContent = "請輸入帳號"; return; }
+  $("loginBtn").disabled = true; $("loginErr").textContent = "連線中…";
+  if (state.login) state.login.close();
+  state.login = new SjConn(LOGIN_HOST, LOGIN_PORT, "LOGIN", 0xff,
+    onLoginPacket, err => {
+      $("loginBtn").disabled = false;
+      if (err) $("loginErr").textContent = err;
+    });
+};
+$("pw").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
+
+function onLoginPacket(cmd, body) {
+  if (cmd === 5) { state.login.send(5, helloBody()); return; }
+  if (cmd === 6) { state.login.send(7, acctBody()); return; }
+  if (cmd === 16) { // 伺服器列表：u8 count + n×72B {name32,ip16,port u32,users u32,pad16}
+    const count = body[0], list = $("serverList");
+    list.innerHTML = "";
+    for (let i = 0; i < count; i++) {
+      const o = 1 + i * 72;
+      const name = cstrName(body.subarray(o, o + 32));
+      const ip = cstrName(body.subarray(o + 32, o + 48));
+      const port = u32(body, o + 48), users = u32(body, o + 52);
+      const row = document.createElement("div"); row.className = "row";
+      row.innerHTML = `<div><div></div><div class="meta"></div></div>`;
+      row.children[0].children[0].textContent = name || "GodSword";
+      row.children[0].children[1].textContent = `${ip}:${port}・線上 ${users} 人`;
+      const btn = document.createElement("button"); btn.textContent = "進入";
+      btn.onclick = () => enterGame(ip, port);
+      row.appendChild(btn); list.appendChild(row);
+    }
+    if (!count) $("serverErr").textContent = "伺服器列表為空";
+    show("serverScreen");
+    return;
+  }
+  const errs = { 15: "帳號或密碼錯誤", 17: "帳號已被封鎖", 18: "帳號暫時封鎖",
+                 23: "版本太舊" };
+  if (errs[cmd]) {
+    $("loginErr").textContent = errs[cmd];
+    $("loginBtn").disabled = false; show("loginScreen");
+  }
+}
+
+// ---------- Game（key=GODSWORD，marker 0x00）----------
+// server 主動 cmd5 → hello → cmd6 → cmd7 再驗 → cmd33 → cmd30
+function enterGame(ip, port) {
+  if (state.login) { state.login.close(); state.login = null; }
+  $("serverErr").textContent = "連線遊戲伺服器中…";
+  state.game = new SjConn(ip, port, "GODSWORD", 0x00, onGamePacket, err => {
+    if ($("gameScreen").classList.contains("on"))
+      sysChat("與伺服器連線中斷" + (err ? "：" + err : ""));
+    else { $("serverErr").textContent = err || "連線中斷"; show("serverScreen"); }
+  });
+}
+function onGamePacket(cmd, body) {
+  if (cmd === 5) { state.game.send(5, helloBody()); return; }
+  if (cmd === 6) { state.game.send(7, acctBody()); state.game.send(33); return; }
+  if (cmd === 30) { renderChars(body); show("charScreen"); return; }
+  if (cmd === 21) { // 選角結果（cmd32 之回覆）
+    if (body[0] !== 1) $("charErr").textContent = "選角失敗（空位？）";
+    return;
+  }
+  if (cmd === 38) { // 刪角結果，隨後 cmd30 刷新
+    if (body[0] !== 1) $("charErr").textContent = "刪角失敗";
+    return;
+  }
+  if (cmd === 51) { for (const [op, p] of parseInner(body)) onInner(op, p); return; }
+  const errs = { 15: "帳密驗證失敗", 23: "版本太舊" };
+  if (errs[cmd]) { $("charErr").textContent = errs[cmd]; show("charScreen"); }
+}
+// 角色列表 2 槽×32B：name12@0、外觀@12..15、sex@16、job@17、
+// level@20（protocols.lpc 定義，語意【推斷】）
+function renderChars(body) {
+  const list = $("charList"); list.innerHTML = "";
+  state.chars = [];
+  for (let slot = 0; slot < 2; slot++) {
+    const o = slot * 32;
+    const raw = body.slice(o, o + 32);
+    const name = cstrName(body.subarray(o, o + 12));
+    const ch = { slot, raw, name, sex: body[o + 16], job: body[o + 17],
+                 level: body[o + 20] };
+    state.chars.push(ch);
+    const row = document.createElement("div"); row.className = "row";
+    const info = document.createElement("div");
+    info.innerHTML = `<div></div><div class="meta"></div>`;
+    info.children[0].textContent = name || `（空位 ${slot + 1}）`;
+    info.children[1].textContent = name
+      ? `Lv.${ch.level || 1}・職業 ${ch.job}・${ch.sex ? "女" : "男"}` : "可在此創角";
+    row.appendChild(info);
+    if (name) {
+      const btn = document.createElement("button"); btn.textContent = "進入遊戲";
+      btn.onclick = () => {
+        state.loadStage = 0;
+        state.selected = ch;
+        // 選角 cmd32：32B 角色 + 1B slot【實測長度，與 AO 相反】
+        state.game.send(32, concat(raw, new Uint8Array([slot])));
+      };
+      const del = document.createElement("button"); del.textContent = "刪除";
+      del.onclick = () => {
+        if (confirm(`確定刪除角色「${name}」？`))
+          state.game.send(34, new Uint8Array([slot]));
+      };
+      row.append(btn, del);
+    }
+    list.appendChild(row);
+  }
+}
+$("createBtn").onclick = () => {
+  const name = $("newName").value.trim();
+  if (!name) { $("charErr").textContent = "請輸入角色名稱"; return; }
+  // 創角 cmd31【實測 cmd 號】欄位未標定；server 取首 12B 為名，
+  // 回 cmd30 刷新列表
+  state.game.send(31, fixedBytes(name, 12));
+  $("newName").value = "";
+};
+
+// ---------- cmd51 內層 record（長度照封包表實測推進量）----------
+// 總長含 opcode 4B：210=4+356、211=4+252、212=4+84、
+// 213=4+24、214=4+52、223=4+12、224=4+4、232=4+12
+const INNER_LEN = { 210: 360, 211: 256, 212: 88, 213: 28, 214: 56,
+                    223: 16, 224: 8, 232: 16, 280: 14 };
+function parseInner(body) {
+  const recs = []; let off = 0;
+  while (off + 4 <= body.length) {
+    const op = u32(body, off); let total;
+    if (op === 220) total = 4 + 20 + u16(body, off + 22); // 聊天 20+len，len@payload+18
+    else if (op === 215) total = 8 + u32(body, off + 4) * 2;
+    else if (op === 221) total = 8 + u32(body, off + 4) * 8;
+    else if (op === 222) total = 8 + u32(body, off + 4) * 12;
+    else if (op === 246 || op === 265 || op === 266)
+      total = 8 + u32(body, off + 4) * 12; // 分頁摘要 u32 count + 12B筆【推斷】
+    else if (INNER_LEN[op]) total = INNER_LEN[op];
+    else { console.warn("未知內層 op", op); break; } // 無法 resync，中止本包
+    if (off + total > body.length) break;
+    recs.push([op, body.subarray(off + 4, off + total)]);
+    off += total;
+  }
+  return recs;
+}
+function innerSend(op, body) { // cmd50 內層
+  const head = new Uint8Array(4);
+  new DataView(head.buffer).setUint32(0, op, true);
+  state.game.send(50, concat(head, body || new Uint8Array(0)));
+}
+
+function onInner(op, p) {
+  switch (op) {
+    case 210: { // addmain payload 356：id u16@0、job u16@2、name12@8、
+                // x/y u16@100/102（偏移【推斷】，game_d 實作）
+      const sel = state.selected || {};
+      state.me = { id: u16(p, 0), job: u16(p, 2),
+        name: cstrName(p.subarray(8, 20)) || sel.name || "Hero",
+        // HP/MP server 未下發（sess 內 hp=100 未進 record），骨架預設
+        hp: 100, maxhp: 100, mp: 50, maxmp: 50,
+        level: sel.level || 1,
+        x: u16(p, 100) || 100, y: u16(p, 102) || 100 };
+      show("gameScreen"); renderMe(); renderPanel();
+      sysChat(`歡迎來到神劍，${state.me.name}！載入中…`);
+      state.loadStage = 1; state.game.send(43); // →211
+      break;
+    }
+    case 211: // addmainsimple payload 252：目前僅 id u16@0 有值，
+              // 其餘補零，不覆寫座標
+      if (state.loadStage === 1) {
+        state.loadStage = 2; state.game.send(42, new Uint8Array([2]));
+      }
+      break;
+    case 246: case 265: case 266: { // 分頁摘要：u32 count（骨架空表）
+      const rows = [];
+      for (let i = 0; i < u32(p, 0); i++)
+        rows.push({ id: u16(p, 4 + i * 12), n: u16(p, 6 + i * 12),
+                    eq: u16(p, 8 + i * 12) });
+      if (op === 246) state.skills = rows;
+      else if (op === 265) state.equip = rows;
+      else state.inv = rows;
+      renderPanel();
+      if (op === 246 && state.loadStage === 2) {
+        state.loadStage = 3; state.game.send(42, new Uint8Array([3]));
+      } else if (op === 265 && state.loadStage === 3) {
+        state.loadStage = 4; state.game.send(42, new Uint8Array([4]));
+      } else if (op === 266 && state.loadStage === 4) {
+        state.loadStage = 5; state.game.send(44); // LOADCOMPLETE → AOI
+        sysChat(`進入世界（地圖 ${state.mapId} ${mapName()}，` +
+                `出生 (${state.me.x},${state.me.y})）。點格子移動、點怪物攻擊。`);
+      }
+      break;
+    }
+    case 212: // 其他玩家 payload 84：目前僅 id u16@0 有值，
+              // 名稱/座標未下發，暫置於自己位置旁顯示
+      state.entities.set(u16(p, 0), { id: u16(p, 0), kind: "player",
+        name: "玩家#" + u16(p, 0),
+        x: state.me ? state.me.x + 1 : 100, y: state.me ? state.me.y : 100 });
+      break;
+    case 213: // NPC payload 24：id u32@0、name12(Big5)@4、x@16、y@18、def@20
+      state.entities.set(u32(p, 0), { id: u32(p, 0), kind: "npc",
+        name: cstrBig5(p.subarray(4, 16)), x: u16(p, 16), y: u16(p, 18) });
+      break;
+    case 214: // 怪物 payload 52：同 213 佈局（game_d 實作），
+              // HP 未下發，HP 條只畫框
+      state.entities.set(u32(p, 0), { id: u32(p, 0), kind: "monster",
+        name: cstrBig5(p.subarray(4, 16)), x: u16(p, 16), y: u16(p, 18),
+        hp: null, maxhp: null });
+      break;
+    case 215: // 實體刪除：u32 count + n×u16
+      for (let i = 0; i < u32(p, 0); i++) state.entities.delete(u16(p, 4 + i * 2));
+      break;
+    case 220: { // 聊天 payload 20+len：0 u32、name12@4、id u16@16、
+                // len u16@18、本文@20（game_d record_chat）
+      const name = cstrName(p.subarray(4, 16)), id = u16(p, 16);
+      const text = decUtf8.decode(p.subarray(20, 20 + u16(p, 18)));
+      chatLine(name, text, id >= 2000 && id < 3000 ? "npc" : "");
+      break;
+    }
+    case 221: // 移動批次：u32 count + n×{id u16,500,x,y}（game_d record_move）
+      for (let i = 0; i < u32(p, 0); i++) {
+        const o = 4 + i * 8, id = u16(p, o), x = u16(p, o + 4), y = u16(p, o + 6);
+        if (state.me && id === state.me.id) { state.me.x = x; state.me.y = y; renderMe(); }
+        const e = state.entities.get(id);
+        if (e) { e.x = x; e.y = y; }
+      }
+      break;
+    case 223: // 傳送 payload 12【語意推斷】：id,x,y 形狀未標定，僅提示
+      sysChat("傳送（op223，欄位未標定）。");
+      break;
+    case 224: // 換圖 payload 4【推斷】：新 map id
+      state.mapId = u32(p, 0) || state.mapId;
+      state.entities.clear(); state.target = null;
+      loadMapAssets(state.mapId);
+      sysChat(`地圖 ${state.mapId} ${mapName()} 載入中…`);
+      break;
+    case 280: { // 地面物品 gid u32@0,item@4,x@6,y@8【推斷】
+      const gid = u32(p, 0);
+      state.entities.set(gid, { id: gid, kind: "item",
+        name: itemName(u16(p, 4)), x: u16(p, 6), y: u16(p, 8) });
+      sysChat(`掉落 ${itemName(u16(p, 4))}，輸入 /pickup ${gid} 拾取`);
+      break;
+    }
+    case 232: { // 傷害數字 payload 12：dmg u16@0、0、target@4、attacker@6
+      const dmg = u16(p, 0), target = u16(p, 4);
+      const e = state.entities.get(target);
+      const at = (state.me && target === state.me.id) ? state.me : e;
+      if (at) state.floats.push({ x: at.x, y: at.y, text: "-" + dmg,
+                                  t: performance.now() });
+      if (state.me && target === state.me.id) {
+        state.me.hp = Math.max(0, state.me.hp - dmg); renderMe();
+      }
+      break;
+    }
+  }
+}
+
+// ---------- UI：主角/面板/聊天 ----------
+function renderMe() {
+  const me = state.me; if (!me) return;
+  $("meName").textContent = me.name;
+  $("meMeta").textContent =
+    `Lv.${me.level}・${mapName() || "地圖" + state.mapId} (${me.x},${me.y})`;
+  $("hpFill").style.width = (me.maxhp ? 100 * me.hp / me.maxhp : 0) + "%";
+  $("hpText").textContent = `HP ${me.hp}/${me.maxhp}`;
+  $("mpFill").style.width = (me.maxmp ? 100 * me.mp / me.maxmp : 0) + "%";
+  $("mpText").textContent = `MP ${me.mp}/${me.maxmp}`;
+  $("status").textContent = `實體 ${state.entities.size}`;
+}
+let SJ = { skills: {}, items: {}, shop: [] };
+fetch("assets/sj_data.json").then(r => r.json()).then(j => { SJ = j; renderPanel(); }).catch(() => {});
+function itemName(id) { return SJ.items[id] || ("物品" + id); }
+function skillName(id) { return (SJ.skills[id] || {}).name || ("技能" + id); }
+function sendCmd(text) {
+  if (!state.me) return;
+  const bytes = enc.encode(text);
+  innerSend(100, concat(packU16(state.me.id, bytes.length), bytes));
+}
+function renderPanel() {
+  // 骨架面板：server 分頁摘要目前 count=0 空表，誠實顯示；
+  // 有條目時顯示原始 id（條目形狀未標定）
+  const el = $("panel"); el.innerHTML = "";
+  if (state.panel === "destiny") {
+    const d = document.createElement("div"); d.className = "item";
+    d.textContent = "天命六資質（武學/藝術/麗質/巧手/體質/運氣）找算命師揭露；"
+      + "三陣營俠客藍方/強盜紅方/中立，官階小兵→將軍。按上方按鈕操作，結果在聊天區。";
+    el.appendChild(d); return;
+  }
+  const conf = { inv: [state.inv, "背包是空的"],
+                 equip: [state.equip, "尚未裝備任何物品"],
+                 skill: [state.skills, "尚未學會技能（/learn 1 學刀劍武學）"] };
+  const [rows, emptyText] = conf[state.panel];
+  if (!rows.length) {
+    const d = document.createElement("div"); d.className = "empty";
+    d.textContent = emptyText; el.appendChild(d);
+  }
+  let used = 0;
+  for (const r of rows) {
+    const d = document.createElement("div"); d.className = "item";
+    if (state.panel === "skill") {
+      const def = SJ.skills[r.id] || {};
+      if (r.eq) used += def.slots || 1;
+      d.textContent = `${skillName(r.id)} Lv${r.n} 佔${def.slots || 1}格${r.eq ? "（已裝）" : ""}`;
+      d.onclick = () => sendCmd("/equipskill " + r.id);
+    } else {
+      d.textContent = `${itemName(r.id)} x${r.n}`;
+      if (state.panel === "inv") d.onclick = () => sendCmd("/use " + r.id);
+    }
+    el.appendChild(d);
+  }
+  if (state.panel === "skill") {
+    const d = document.createElement("div"); d.className = "hint";
+    d.textContent = `技能格 ${used}/25（點技能裝/卸）`;
+    el.appendChild(d);
+  }
+}
+for (const b of document.querySelectorAll(".tabs button"))
+  b.onclick = () => { state.panel = b.dataset.panel; renderPanel(); };
+
+function chatLine(name, text, cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = `${name}：${text}`;
+  $("chatLog").appendChild(d);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+function sysChat(text) {
+  const d = document.createElement("div"); d.className = "sys";
+  d.textContent = text;
+  $("chatLog").appendChild(d);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+function sendChat() {
+  const text = $("chatInput").value.trim();
+  if (!text || !state.me) return;
+  const bytes = enc.encode(text);
+  // op100：me u16、len u16、本文（game_d on_game_message）
+  innerSend(100, concat(packU16(state.me.id, bytes.length), bytes));
+  $("chatInput").value = "";
+}
+$("chatBtn").onclick = sendChat;
+$("chatInput").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
+
+// ---------- 地圖 canvas（視野跟隨玩家）----------
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const CELL = 36, VIEW_W = canvas.width / CELL, VIEW_H = canvas.height / CELL;
+function cam() {
+  const me = state.me || { x: 100, y: 100 };
+  return { x: me.x - VIEW_W / 2, y: me.y - VIEW_H / 2 };
+}
+function draw() {
+  requestAnimationFrame(draw);
+  if (!$("gameScreen").classList.contains("on") || !state.me) return;
+  const c = cam(), me = state.me;
+  // 背景：map<id>.png 整圖對應 mapW×mapH 格，裁視野；缺失棋盤色塊
+  if (assets.mapImg) {
+    const img = assets.mapImg;
+    ctx.drawImage(img,
+      c.x / mapW() * img.width, c.y / mapH() * img.height,
+      VIEW_W / mapW() * img.width, VIEW_H / mapH() * img.height,
+      0, 0, canvas.width, canvas.height);
+  } else {
+    for (let gy = 0; gy < VIEW_H; gy++) for (let gx = 0; gx < VIEW_W; gx++) {
+      const wx = Math.floor(c.x) + gx, wy = Math.floor(c.y) + gy;
+      ctx.fillStyle = (wx < 0 || wy < 0 || wx >= mapW() || wy >= mapH())
+        ? "#22252c" : ((wx + wy) % 2 ? "#42532f" : "#3a4a2f");
+      ctx.fillRect(gx * CELL, gy * CELL, CELL, CELL);
+    }
+  }
+  // map json 格子已載入（assets.map.grid，RLE 解碼），但格值
+  // 語意未確認（map1 主值 3、值域 0..3），不疊阻擋色以免誤導；
+  // 移動不做碰撞檢查（server 骨架亦未檢查）。
+  ctx.strokeStyle = "rgba(0,0,0,.18)";
+  for (let gx = 0; gx <= VIEW_W; gx++) {
+    ctx.beginPath(); ctx.moveTo(gx * CELL, 0); ctx.lineTo(gx * CELL, canvas.height); ctx.stroke();
+  }
+  for (let gy = 0; gy <= VIEW_H; gy++) {
+    ctx.beginPath(); ctx.moveTo(0, gy * CELL); ctx.lineTo(canvas.width, gy * CELL); ctx.stroke();
+  }
+  const px = x => (x - c.x) * CELL + CELL / 2;
+  const py = y => (y - c.y) * CELL + CELL / 2;
+  // 實體：名稱 + 色點（NPC 綠/怪物紅/玩家藍）+ HP 條
+  const colors = { npc: "#5ac86e", monster: "#e05a4a", player: "#5a8ae0" };
+  for (const e of state.entities.values()) {
+    ctx.fillStyle = colors[e.kind] || "#ccc";
+    ctx.beginPath(); ctx.arc(px(e.x), py(e.y), 11, 0, Math.PI * 2); ctx.fill();
+    if (state.target === e.id) {
+      ctx.strokeStyle = "#ffd76e"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(px(e.x), py(e.y), 15, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+    label(e.name, px(e.x), py(e.y) - 18,
+          e.kind === "npc" ? "#a8d89a" : e.kind === "monster" ? "#ff9a8a" : "#fff");
+    if (e.kind === "monster") hpBar(px(e.x), py(e.y) + 14, e.hp, e.maxhp);
+  }
+  // 玩家：body_male1.png 裁左上首格，缺失用金色點
+  if (assets.bodyImg) {
+    const img = assets.bodyImg;
+    // 格切分未解析（manifest 註記）：圖寬<=64 視為單格，否則
+    // 取左上首格 48×80【推斷，依非黑像素範圍 x2..46/y12..74】
+    const fw = img.width <= 64 ? img.width : 48;
+    const fh = img.height <= 96 ? img.height : 80;
+    ctx.drawImage(img, 0, 0, fw, fh, px(me.x) - 18, py(me.y) - 42, 36, 60);
+  } else {
+    ctx.fillStyle = "#ffd76e";
+    ctx.beginPath(); ctx.arc(px(me.x), py(me.y), 12, 0, Math.PI * 2); ctx.fill();
+  }
+  label(me.name, px(me.x), py(me.y) - 42, "#ffd76e");
+  hpBar(px(me.x), py(me.y) + 16, me.hp, me.maxhp);
+  // 傷害浮字
+  const now = performance.now();
+  state.floats = state.floats.filter(f => now - f.t < 1200);
+  for (const f of state.floats)
+    label(f.text, px(f.x), py(f.y) - 30 - (now - f.t) / 40, "#ff8a7a", 16);
+}
+function label(text, x, y, color, size) {
+  ctx.font = `bold ${size || 13}px "Noto Sans TC",sans-serif`;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "rgba(0,0,0,.65)";
+  ctx.fillText(text, x + 1, y + 1);
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+function hpBar(x, y, hp, maxhp) {
+  ctx.fillStyle = "#101216"; ctx.fillRect(x - 16, y, 32, 5);
+  if (maxhp) { // HP 未下發（怪物）只畫框，不假造數值
+    ctx.fillStyle = "#b03a2e";
+    ctx.fillRect(x - 15, y + 1, 30 * Math.max(0, hp) / maxhp, 3);
+  }
+}
+requestAnimationFrame(draw);
+
+// 點格：怪物攻擊 op102 / NPC 對話 op104 / 其餘移動 op101
+canvas.addEventListener("click", ev => {
+  if (!state.me) return;
+  const r = canvas.getBoundingClientRect(), c = cam();
+  const wx = Math.floor(c.x + (ev.clientX - r.left) / r.width * VIEW_W);
+  const wy = Math.floor(c.y + (ev.clientY - r.top) / r.height * VIEW_H);
+  for (const e of state.entities.values()) {
+    if (e.x === wx && e.y === wy) {
+      state.target = e.id;
+      $("targetInfo").textContent =
+        `目標：${e.name}（${e.kind === "monster" ? "怪物" : e.kind === "npc" ? "NPC" : "玩家"}）` +
+        (e.maxhp ? ` HP ${e.hp}/${e.maxhp}` : e.kind === "monster" ? " HP 未下發" : "");
+      // op102/104：me u16、target u16（game_d on_game_message）
+      if (e.kind === "monster") innerSend(102, packU16(state.me.id, e.id));
+      else if (e.kind === "npc") innerSend(104, packU16(state.me.id, e.id));
+      return;
+    }
+  }
+  moveTo(wx, wy);
+});
+function moveTo(x, y) {
+  x = Math.max(0, Math.min(mapW() - 1, x));
+  y = Math.max(0, Math.min(mapH() - 1, y));
+  state.me.x = x; state.me.y = y; renderMe(); // 樂觀更新，221 廣播校正
+  // op101：me u16、x u16、y u16、0 u16
+  innerSend(101, packU16(state.me.id, x, y, 0));
+}
+document.addEventListener("keydown", ev => {
+  if (!state.me || !$("gameScreen").classList.contains("on")) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  const k = ev.key.toLowerCase();
+  const d = { arrowup: [0, -1], w: [0, -1], arrowdown: [0, 1], s: [0, 1],
+              arrowleft: [-1, 0], a: [-1, 0], arrowright: [1, 0], d: [1, 0] }[k];
+  if (d) { ev.preventDefault(); moveTo(state.me.x + d[0], state.me.y + d[1]); }
+});
+</script>
+</body>
+</html>

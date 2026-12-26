@@ -1,0 +1,253 @@
+// 日曆排程 daemon（EventScheduler 形狀，ModernUO 借鑒只學形狀）：
+// wall-clock 日曆事件（每日重置/每週城戰/節慶指定時刻），與
+// driver 的 call_out（相對延遲 timer）雙軌分工——本檔以
+// call_out 每 tick_interval 秒醒來檢查到期事件，事件定義與
+// 回呼全是 LPC，driver 不含日曆概念。
+//
+// 用法（範例）：
+//   object sched = load_object("/adm/daemons/scheduler_d");
+//   // 每日 04:00 重置（本機時區）
+//   sched->register_daily("daily_reset", "04:00",
+//       this_object(), "on_daily_reset");
+//   // 每週六 20:00 城戰（weekday 0=週日..6=週六，同 localtime wday）
+//   sched->register_weekly("woe_sat", 6, "20:00",
+//       this_object(), "on_woe_start");
+//   // 指定時刻一次性（epoch 秒）
+//   sched->register_at("festival", 1798761600,
+//       this_object(), "on_festival");
+//   sched->unregister("daily_reset");
+//   sched->query_events();        // 全部事件狀態
+//   sched->next_run("woe_sat");   // 下次觸發 epoch，0=無
+//
+// 回呼簽名：void fn(string id, int scheduled_epoch, int now_epoch)
+// scheduled_epoch 是原定時刻（補跑時可分辨遲了多久）。
+//
+// 錯過處理（opts，ModernUO grace 形狀）：
+//   "grace_sec": 寬限秒數（預設 60）。tick 發現事件已到期且
+//       遲到 <= grace_sec -> 照常觸發。
+//   "missed": "skip"（預設）遲到超過 grace 就跳過本次、等下個
+//       週期；"run" 遲到多久都補跑一次（只補最近一次，不連補
+//       多個週期）。
+//   "last_run": 上次已觸發的 scheduled_epoch（持久化還原用）。
+//       未給時以註冊時刻為基準：註冊前已過的當日時刻不會誤觸發。
+//       停機期間錯過的事件：開機註冊時帶入存檔的 last_run，
+//       依 grace/missed 規則決定補跑或跳過——last_run 的存檔
+//       由呼叫端負責（query_event(id)["last_run"] 可讀回），
+//       本 daemon 不自行落盤（形狀誠實：狀態在記憶體）。
+//
+// 時區：預設用 driver localtime 的 gmtoff（本機時區）；
+// set_timezone_offset(sec) 可固定偏移（如 28800 = UTC+8）。
+// 誠實缺口：固定偏移計算，不處理 DST 切換當日的時刻漂移
+// （台灣無 DST；DST 地區請在切換後重新 set_timezone_offset
+// 或接受當日偏移）。tick 解析度 = tick_interval（預設 20 秒），
+// 事件觸發誤差在一個 tick 內，grace_sec 預設 60 即為此設。
+
+nosave mapping events;      // id -> 事件紀錄
+nosave int tick_interval;   // 秒
+nosave int tz_offset;       // 秒，-999999 = 未設定（用 localtime gmtoff）
+nosave int loop_armed;
+
+void create() {
+    events = ([]);
+    tick_interval = 20;
+    tz_offset = -999999;
+    loop_armed = 0;
+    start_loop();
+}
+
+// ---- 設定 ----
+
+void set_tick_interval(int sec) {
+    if (sec < 1) sec = 1;
+    tick_interval = sec;
+}
+
+void set_timezone_offset(int sec) { tz_offset = sec; }
+
+int query_timezone_offset() {
+    if (tz_offset != -999999) return tz_offset;
+    return localtime(time())["gmtoff"];
+}
+
+// ---- 時刻計算（純函式，可測）----
+
+// "HH:MM" -> 當日秒數，格式錯誤回 -1。
+int parse_hhmm(string s) {
+    int h, m;
+    if (!s || sscanf(s, "%d:%d", h, m) != 2) return -1;
+    if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+    return h * 3600 + m * 60;
+}
+
+// epoch -> 所在「本地日」的起點 epoch（以固定 tz 偏移計）。
+int day_start(int epoch) {
+    int local = epoch + query_timezone_offset();
+    int rem = local % 86400;
+    if (rem < 0) rem += 86400;
+    return epoch - rem;
+}
+
+// epoch 所在本地日的 weekday（0=週日..6=週六）。
+// epoch 日 0 = 1970-01-01 週四（wday 4）。
+int weekday_of(int epoch) {
+    int days = (day_start(epoch) + query_timezone_offset()) / 86400;
+    int w = (days + 4) % 7;
+    if (w < 0) w += 7;
+    return w;
+}
+
+// 事件在 epoch 之後（嚴格大於）的下一次觸發；0=無（一次性已過）。
+int next_after(mapping ev, int epoch) {
+    if (ev["kind"] == "at")
+        return ev["at"] > epoch ? ev["at"] : 0;
+    int cand = day_start(epoch) + ev["day_sec"];
+    if (ev["kind"] == "daily") {
+        if (cand <= epoch) cand += 86400;
+        return cand;
+    }
+    // weekly：先對齊到目標 weekday 的當日時刻，再確保在未來。
+    int diff = (ev["weekday"] - weekday_of(epoch) + 7) % 7;
+    cand += diff * 86400;
+    if (cand <= epoch) cand += 7 * 86400;
+    return cand;
+}
+
+// 事件在 epoch 之前（含等於）的最近一次原定時刻；0=尚無。
+int prev_at_or_before(mapping ev, int epoch) {
+    if (ev["kind"] == "at")
+        return ev["at"] <= epoch ? ev["at"] : 0;
+    int cand = day_start(epoch) + ev["day_sec"];
+    if (ev["kind"] == "daily") {
+        if (cand > epoch) cand -= 86400;
+        return cand;
+    }
+    int diff = (weekday_of(epoch) - ev["weekday"] + 7) % 7;
+    cand -= diff * 86400;
+    if (cand > epoch) cand -= 7 * 86400;
+    return cand;
+}
+
+// ---- 註冊 ----
+
+private int do_register(string id, mapping ev, object ob, string fn,
+                        mapping opts) {
+    if (!id || id == "" || !ob || !fn || fn == "") return 0;
+    if (!opts) opts = ([]);
+    ev["id"] = id;
+    ev["ob"] = ob;
+    ev["fn"] = fn;
+    ev["grace_sec"] = opts["grace_sec"] ? opts["grace_sec"] : 60;
+    ev["missed"] = opts["missed"] == "run" ? "run" : "skip";
+    // 基準：帶 last_run 用它（停機還原），否則註冊時刻——
+    // 註冊前已過的原定時刻視為已處理，不誤觸發。
+    ev["last_run"] = opts["last_run"] ? opts["last_run"] : time();
+    ev["fired"] = 0;
+    ev["skipped"] = 0;
+    events[id] = ev;
+    return 1;
+}
+
+int register_daily(string id, string hhmm, object ob, string fn,
+                   mapping opts) {
+    int sec = parse_hhmm(hhmm);
+    if (sec < 0) return 0;
+    return do_register(id, ([ "kind": "daily", "day_sec": sec ]),
+                       ob, fn, opts);
+}
+
+int register_weekly(string id, int weekday, string hhmm, object ob,
+                    string fn, mapping opts) {
+    int sec = parse_hhmm(hhmm);
+    if (sec < 0 || weekday < 0 || weekday > 6) return 0;
+    return do_register(id, ([ "kind": "weekly", "day_sec": sec,
+                              "weekday": weekday ]), ob, fn, opts);
+}
+
+int register_at(string id, int epoch, object ob, string fn,
+                mapping opts) {
+    if (epoch <= 0) return 0;
+    // 一次性事件：last_run 基準設在 at 之前，過去時刻也走
+    // grace/missed 判斷（未帶 last_run 時不以註冊時刻吞掉它）。
+    if (!opts) opts = ([]);
+    if (!opts["last_run"]) opts = opts + ([ "last_run": epoch - 1 ]);
+    return do_register(id, ([ "kind": "at", "at": epoch ]), ob, fn, opts);
+}
+
+int unregister(string id) {
+    if (!events[id]) return 0;
+    map_delete(events, id);
+    return 1;
+}
+
+// ---- 查詢 ----
+
+mapping query_event(string id) {
+    mapping ev = events[id];
+    if (!ev) return 0;
+    return ([
+        "id": ev["id"], "kind": ev["kind"],
+        "weekday": ev["weekday"], "day_sec": ev["day_sec"],
+        "at": ev["at"], "grace_sec": ev["grace_sec"],
+        "missed": ev["missed"], "last_run": ev["last_run"],
+        "fired": ev["fired"], "skipped": ev["skipped"],
+        "next_run": next_after(ev, time()),
+    ]);
+}
+
+mapping query_events() {
+    mapping out = ([]);
+    foreach (mixed id in keys(events)) out[id] = query_event(id);
+    return out;
+}
+
+int next_run(string id) {
+    mapping ev = events[id];
+    return ev ? next_after(ev, time()) : 0;
+}
+
+// ---- 觸發檢查 ----
+
+// 檢查全部事件在 now 是否到期；回傳本次觸發數。
+// now 可注入（測試/補跑判斷用），平常由 tick_loop 傳 time()。
+int tick(int now) {
+    int fired_now = 0;
+    foreach (mixed id in keys(events)) {
+        mapping ev = events[id];
+        if (!ev) continue;
+        int due = prev_at_or_before(ev, now);
+        if (!due || due <= ev["last_run"]) continue;
+        int late = now - due;
+        // 先推進 last_run 再回呼：回呼重入 tick 也不會重複觸發。
+        ev["last_run"] = due;
+        if (late <= ev["grace_sec"] || ev["missed"] == "run") {
+            ev["fired"]++;
+            fired_now++;
+            if (ev["ob"])
+                catch(call_other(ev["ob"], ev["fn"], id, due, now));
+        } else {
+            ev["skipped"]++;
+        }
+        // 一次性事件處理完（觸發或跳過）即除名。
+        if (ev["kind"] == "at") map_delete(events, id);
+    }
+    return fired_now;
+}
+
+// ---- call_out 迴圈 ----
+
+void start_loop() {
+    if (loop_armed) return;
+    loop_armed = 1;
+    call_out("tick_loop", tick_interval + 0.0);
+}
+
+void stop_loop() {
+    loop_armed = 0;
+    remove_call_out("tick_loop");
+}
+
+void tick_loop() {
+    if (!loop_armed) return;
+    tick(time());
+    call_out("tick_loop", tick_interval + 0.0);
+}

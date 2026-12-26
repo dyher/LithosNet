@@ -1,0 +1,819 @@
+// 寵物 / 坐騎 daemon（ES2 adm/daemons 扁平佈局，本批 B 段）。
+// 規則與定義全在 LPC：寵物定義（蛋/馴服道具/食物/技能/
+// 加成）為本檔資料表，形狀比照 rAthena/Hercules pet_db
+// （Mob/egg/taming item/food/skill/bonus），繁中名自寫；
+// driver 不含寵物概念，封包在 adm/protocols.lpc、handler
+// 在 map_d，script 指令（C 段）直接呼叫本檔 API。
+//
+// 持久化：pets/mounts 存 /data/pet.o（save_object，比照
+// social_d/trade_d）；remote（map node）不寫，避免
+// split-brain（多 process 路由未接，同 social_d 誠實缺口）。
+// 一名角色同時一隻寵物紀錄（骨架形狀：蛋可多顆在背包，
+// 孵化啟用一隻；收回保留親密度紀錄、蛋回背包，再孵同種
+// 恢復原紀錄）。寵物實體呈現（entity 生成/AOI 同步/封包
+// 外觀/不可走格檢查）在 map_d 整合；本檔提供純規則 API：
+// follow_step（跟隨步進）、pet_skill_trigger（技能觸發
+// 結算形狀）、mount_move_plan（坐騎移動節奏），map_d 以
+// entity 座標呼叫並把結果套到實體與戰鬥池。AI 決策（何時
+// 攻擊決策）不在本檔——follow 直線步進，障礙繞行由
+// map_d 以原生 A*（mmorpg_path）避障；寵物可被攻擊的
+// HP/逃跑結算見 pet_max_hp/pet_hurt，entity HP 由 map_d 持有。
+//
+// pet 紀錄 record: ([ "char_id":, "mob_aegis":, "name": 顯示名,
+//   "egg_aegis":, "intimacy": 0..1000, "hunger": 0..100,
+//   "active": 0/1, "last_fed": epoch, "hatched": epoch,
+//   "renamed": 0/1（已改名，rAthena rename_flag 形狀）、
+//   "autofeed": 0/1（自動餵食開關）、"level": 寵物等級、
+//   "accessory": 配件 item_id（0=無） ])
+// 舊紀錄缺新欄位時 query_pet 補預設，不需 migration。
+// 坐騎紀錄：([ "char_id":, "kind":, "active": 0/1,
+//   "since": epoch ])
+
+mapping pets;    // char_id -> pet record（持久化）
+mapping mounts;  // char_id -> mount record（持久化）
+nosave int remote;
+
+string save_path() { return "/data/pet"; }
+
+mapping err(int code, string msg) {
+    return ([ "ok": 0, "code": code, "error": msg ]);
+}
+
+// code: 1 無此寵物定義 2 無馴服道具 3 捕捉失敗
+//       4 無寵物蛋 5 已有啟用中寵物 6 無啟用中寵物
+//       7 無食物 8 未知坐騎種類 9 背包已滿（蛋放不下）
+//       10 已改過名（只能改一次，pet_rename=no 形狀）
+
+mapping config() {
+    return ([
+        "intimacy_max": 1000,
+        "intimacy_start": 250,     // 孵化初始親密度
+        "hunger_max": 100,
+        "feed_intimacy_gain": 20,  // 每次餵食親密度增量形狀
+        "starve_intimacy_loss": 5, // 飢餓見底時查詢扣減形狀
+        // 自動餵食門檻（rAthena feature.pet_autofeed_rate
+        // 預設 89：飢餓 <= 此值自動餵食，map_d tick 執行）
+        "autofeed_hunger_threshold": 89,
+    ]);
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+}
+
+void create() {
+    pets = ([]);
+    mounts = ([]);
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    if (!remote && file_size(save_path() + ".o") > 0 &&
+        restore_object(save_path())) {
+        if (!mapp(pets)) pets = ([]);
+        if (!mapp(mounts)) mounts = ([]);
+        write("[pet] restored pets=" + sizeof(pets) +
+              " mounts=" + sizeof(mounts) + "\n");
+    }
+}
+
+// ---- 寵物定義 ------------------------------------------------------
+// 鍵 = mob_db AegisName（大寫形狀）；capture_rate 為萬分比
+// （rAthena pet_db CaptureRate 形狀）；bonus 為親密度達標
+// 後的常駐加成形狀（map_d 接 attack/defense/hit/flee/
+// critical，其餘鍵供 script/顯示）；skill 為寵物技能形狀
+// （chance 萬分比，觸發結算見 pet_skill_trigger）。
+mapping pet_definitions() {
+    return ([
+        "PORING": ([
+            "mob_aegis": "PORING", "name_zh": "波利",
+            "egg_aegis": "Poring_Egg",
+            "tame_aegis": "Unripe_Apple",
+            "food_aegis": "Apple_Juice",
+            "capture_rate": 2000, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_PORING_LOOT",
+                        "name_zh": "波利拾取", "level": 1,
+                        "chance": 1000 ]),
+            "bonus": ([ "luk": 2, "critical": 1 ]),
+        ]),
+        "POPORING": ([
+            "mob_aegis": "POPORING", "name_zh": "波波利",
+            "egg_aegis": "Poporing_Egg",
+            "tame_aegis": "Bitter_Herb",
+            "food_aegis": "Apple_Juice",
+            "capture_rate": 1500, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_POPORING_DETOX",
+                        "name_zh": "波波利解毒", "level": 1,
+                        "chance": 500 ]),
+            "bonus": ([ "luk": 2, "defense": 1 ]),
+        ]),
+        "LUNATIC": ([
+            "mob_aegis": "LUNATIC", "name_zh": "瘋兔",
+            "egg_aegis": "Lunatic_Egg",
+            "tame_aegis": "Rainbow_Carrot",
+            "food_aegis": "Carrot_Juice",
+            "capture_rate": 1500, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_LUNATIC_HOP",
+                        "name_zh": "瘋兔跳躍", "level": 1,
+                        "chance": 1000 ]),
+            "bonus": ([ "agi": 2, "flee": 2 ]),
+        ]),
+        "PICKY": ([
+            "mob_aegis": "PICKY", "name_zh": "小雞",
+            "egg_aegis": "Picky_Egg",
+            "tame_aegis": "Earthworm_Peeling",
+            "food_aegis": "Red_Herb",
+            "capture_rate": 2000, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_PICKY_PECK",
+                        "name_zh": "小雞啄擊", "level": 1,
+                        "chance": 1000 ]),
+            "bonus": ([ "str": 1, "attack": 2 ]),
+        ]),
+        "FABRE": ([
+            "mob_aegis": "FABRE", "name_zh": "綠棉蟲",
+            "egg_aegis": "Fabre_Egg",
+            "tame_aegis": "Green_Herb",
+            "food_aegis": "Green_Herb",
+            "capture_rate": 2500, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_FABRE_SILK",
+                        "name_zh": "綠棉蟲吐絲", "level": 1,
+                        "chance": 500 ]),
+            "bonus": ([ "vit": 1, "defense": 1 ]),
+        ]),
+        "CHONCHON": ([
+            "mob_aegis": "CHONCHON", "name_zh": "蒼蠅",
+            "egg_aegis": "Chonchon_Egg",
+            "tame_aegis": "Rotten_Fish",
+            "food_aegis": "Monster_Feed",
+            "capture_rate": 2000, "hungry_delay_sec": 60,
+            "skill": ([ "aegis": "PET_CHONCHON_DODGE",
+                        "name_zh": "蒼蠅閃避", "level": 1,
+                        "chance": 1000 ]),
+            "bonus": ([ "agi": 1, "flee": 3 ]),
+        ]),
+    ]);
+}
+
+// 以 mob aegis（大小寫不敏感）或繁中名查定義；查無回 0。
+mapping query_definition(string target) {
+    if (!target || target == "") return 0;
+    mapping defs = pet_definitions();
+    mapping def = defs[upper_case(target)];
+    if (def) return def;
+    foreach (mixed key in keys(defs))
+        if (defs[key]["name_zh"] == target) return defs[key];
+    return 0;
+}
+mapping definition_by_egg(string egg_aegis) {
+    if (!egg_aegis) return 0;
+    mapping defs = pet_definitions();
+    foreach (mixed key in keys(defs))
+        if (lower_case(defs[key]["egg_aegis"]) ==
+            lower_case(egg_aegis))
+            return defs[key];
+    return 0;
+}
+mapping definition_by_tame(string tame_aegis) {
+    if (!tame_aegis) return 0;
+    mapping defs = pet_definitions();
+    foreach (mixed key in keys(defs))
+        if (lower_case(defs[key]["tame_aegis"]) ==
+            lower_case(tame_aegis))
+            return defs[key];
+    return 0;
+}
+
+// ---- 寵物狀態查詢 --------------------------------------------------
+// 飢餓以 last_fed + hungry_delay_sec 惰性推算（不需 tick）：
+// 每過一個 hungry_delay 扣 10，見底 0；親密度不因查詢扣減
+// （starve 扣減形狀保留給未來 tick，誠實註記）。
+int effective_hunger(mapping pet) {
+    if (!pet || !pet["active"]) return pet ? pet["hunger"] : 0;
+    mapping def = query_definition(pet["mob_aegis"]);
+    int delay = def && def["hungry_delay_sec"]
+        ? def["hungry_delay_sec"] : 60;
+    int elapsed = time() - pet["last_fed"];
+    if (elapsed < 0) elapsed = 0;
+    int hunger = pet["hunger"] - (elapsed / delay) * 10;
+    return hunger < 0 ? 0 : hunger;
+}
+
+mapping query_pet(int char_id) {
+    mapping pet = pets[char_id];
+    if (!pet) return 0;
+    mapping out = pet + ([]);
+    out["hunger"] = effective_hunger(pet);
+    // 舊紀錄欄位預設（封包組裝不需判缺）
+    if (!out["level"]) out["level"] = 1;
+    if (!member_array("renamed", keys(out))) out["renamed"] = 0;
+    if (!member_array("autofeed", keys(out))) out["autofeed"] = 0;
+    if (!member_array("accessory", keys(out)))
+        out["accessory"] = 0;
+    mapping def = query_definition(pet["mob_aegis"]);
+    out["name_zh"] = def ? def["name_zh"] : pet["name"];
+    out["food_aegis"] = def ? def["food_aegis"] : "";
+    out["skill"] = def ? def["skill"] : ([]);
+    return out;
+}
+int has_pet(int char_id) {
+    return pets[char_id] && pets[char_id]["active"] ? 1 : 0;
+}
+int query_pet_count() { return sizeof(pets); }
+
+// 寵物加成查詢（啟用中且親密度 >= 750 才生效，rAthena
+// 忠誠門檻形狀；未達標回空表）。map_d 戰鬥池與 script
+// readparam 形狀共用。
+mapping pet_bonus(int char_id) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"] || pet["intimacy"] < 750)
+        return ([]);
+    mapping def = query_definition(pet["mob_aegis"]);
+    return def && mapp(def["bonus"]) ? def["bonus"] : ([]);
+}
+// 寵物技能定義形狀（啟用中才回；觸發結算走
+// pet_skill_trigger）。
+mapping pet_skill(int char_id) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return ([]);
+    mapping def = query_definition(pet["mob_aegis"]);
+    return def && mapp(def["skill"]) ? def["skill"] : ([]);
+}
+
+// ---- 跟隨 / 技能觸發（純規則，map_d 整合 entity/AOI）-------------
+// follow_step：給定寵物與主人座標算下一步（不持有 entity、
+// 不查地圖）。距離為 Chebyshev（max(|dx|,|dy|)，斜走一格
+// 計 1）。規則：未啟用不動（ok 0、reason no_pet/inactive）；
+// 距離 <=1 原地 stay；距離 >12 直接 teleport 到主人旁格
+// （owner_x+1, owner_y，該格不可走時由 map_d 改選鄰格）；
+// 其餘朝主人直線步進最多 2 格（飢餓 0 時只走 1 格），
+// 且不踏上主人格（步數夾 distance-1，保持相鄰）。
+// 回 ([ "ok":, "active":, "x":, "y":, "moved": 位置有變 1,
+//   "steps": 步進格數（teleport 為 0）, "teleport": 0/1,
+//   "stay": 0/1, "distance": 步進前距離,
+//   "distance_after": 步進後距離, "hunger":, "reason": ])。
+// map_d 須檢查目標格可走性（牆/水/佔據），不可走時可
+// 退回原座標或改選鄰格——本函式不保證目標格可站。
+mapping follow_step(int char_id, int pet_x, int pet_y,
+                    int owner_x, int owner_y) {
+    mapping pet = pets[char_id];
+    int dx = owner_x - pet_x;
+    int dy = owner_y - pet_y;
+    int adx = dx < 0 ? -dx : dx;
+    int ady = dy < 0 ? -dy : dy;
+    int dist = adx > ady ? adx : ady;
+    mapping out = ([ "ok": 1, "active": 0, "x": pet_x,
+                     "y": pet_y, "moved": 0, "steps": 0,
+                     "teleport": 0, "stay": 1,
+                     "distance": dist, "distance_after": dist,
+                     "hunger": 0, "reason": "" ]);
+    if (!pet) {
+        out["ok"] = 0; out["reason"] = "no_pet";
+        return out;
+    }
+    if (!pet["active"]) {
+        out["ok"] = 0; out["reason"] = "inactive";
+        return out;
+    }
+    out["active"] = 1;
+    int hunger = effective_hunger(pet);
+    out["hunger"] = hunger;
+    if (dist <= 1) {
+        out["reason"] = "adjacent";
+        return out;
+    }
+    if (dist > 12) {
+        out["x"] = owner_x + 1;
+        out["y"] = owner_y;
+        out["moved"] = 1;
+        out["teleport"] = 1;
+        out["stay"] = 0;
+        out["distance_after"] = 1;
+        out["reason"] = "teleport_far";
+        return out;
+    }
+    int steps = hunger <= 0 ? 1 : 2;
+    if (steps > dist - 1) steps = dist - 1;
+    int sx = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+    int sy = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+    out["x"] = pet_x + sx * steps;
+    out["y"] = pet_y + sy * steps;
+    out["moved"] = steps > 0 ? 1 : 0;
+    out["steps"] = steps;
+    out["stay"] = steps > 0 ? 0 : 1;
+    out["distance_after"] = dist - steps;
+    out["reason"] = hunger <= 0 ? "hungry_slow" : "follow";
+    return out;
+}
+
+// 技能效果形狀表（mob_aegis -> 事件/效果）：event 為可觸發
+// 事件（attack 主人攻擊命中 / kill 主人擊殺 / hurt 主人
+// 受擊 / idle 閒置 tick）；effect/value/duration_ms 為
+// 結算形狀，map_d 套用（loot 拾取加成、detox 解毒、
+// damage 追加傷害、flee/defense 為 status 加成，bonus
+// 鍵同步給 status 系統）。value 公式：loot = 親密度/100+1、
+// damage = 5 + 親密度/100，其餘固定值（下表）。
+mapping pet_skill_effects() {
+    return ([
+        "PORING":   ([ "events": ({ "kill" }),
+                       "effect": "loot", "duration_ms": 0 ]),
+        "POPORING": ([ "events": ({ "hurt", "idle" }),
+                       "effect": "detox", "value": 1,
+                       "duration_ms": 0 ]),
+        "LUNATIC":  ([ "events": ({ "hurt" }),
+                       "effect": "flee", "value": 10,
+                       "duration_ms": 10000 ]),
+        "PICKY":    ([ "events": ({ "attack" }),
+                       "effect": "damage", "duration_ms": 0 ]),
+        "FABRE":    ([ "events": ({ "hurt" }),
+                       "effect": "defense", "value": 5,
+                       "duration_ms": 10000 ]),
+        "CHONCHON": ([ "events": ({ "hurt" }),
+                       "effect": "flee", "value": 15,
+                       "duration_ms": 5000 ]),
+    ]);
+}
+
+// pet_skill_trigger：技能觸發判定（純規則，roll 為萬分比
+// 擲骰由 map_d 以確定性 seed 傳入）。門檻：啟用中、
+// 親密度 >= 250、飢餓 > 0、事件符合該寵物技能；機率 =
+// 定義 chance，親密度 >= 750（忠誠）加倍、封頂 10000；
+// roll % 10000 < 機率才觸發。
+// 回 ([ "ok": 判定有執行（資格不符為 0）, "triggered":,
+//   "aegis":, "name_zh":, "effect":, "value":,
+//   "duration_ms":, "bonus": status 加成表（flee/defense
+//   時 ([ effect: value ])，其餘空表）, "chance": 有效機率,
+//   "roll": 正規化 roll, "event":, "intimacy":, "hunger":,
+//   "reason": triggered / chance_miss / no_pet / inactive /
+//   invalid_event / event_mismatch / intimacy_low / hungry ])。
+// 未觸發時 effect/value/duration_ms 仍回該技能形狀（方便
+// 顯示），map_d 只在 triggered 時套用。
+mapping pet_skill_trigger(int char_id, string event, int roll) {
+    string ev = event ? lower_case(event) : "";
+    int r = roll % 10000;
+    if (r < 0) r += 10000;
+    mapping out = ([ "ok": 0, "triggered": 0, "aegis": "",
+                     "name_zh": "", "effect": "", "value": 0,
+                     "duration_ms": 0, "bonus": ([]),
+                     "chance": 0, "roll": r, "event": ev,
+                     "intimacy": 0, "hunger": 0, "reason": "" ]);
+    mapping pet = pets[char_id];
+    if (!pet) { out["reason"] = "no_pet"; return out; }
+    out["intimacy"] = pet["intimacy"];
+    out["hunger"] = effective_hunger(pet);
+    mapping def = query_definition(pet["mob_aegis"]);
+    mapping skill = def && mapp(def["skill"]) ? def["skill"] : ([]);
+    mapping fx = pet_skill_effects()[pet["mob_aegis"]];
+    out["aegis"] = skill["aegis"] ? skill["aegis"] : "";
+    out["name_zh"] = skill["name_zh"] ? skill["name_zh"] : "";
+    if (fx) {
+        out["effect"] = fx["effect"];
+        out["duration_ms"] = fx["duration_ms"];
+        out["value"] = fx["effect"] == "loot"
+            ? pet["intimacy"] / 100 + 1
+            : fx["effect"] == "damage"
+            ? 5 + pet["intimacy"] / 100
+            : fx["value"];
+        if (fx["effect"] == "flee" || fx["effect"] == "defense")
+            out["bonus"] = ([ fx["effect"]: out["value"] ]);
+    }
+    if (!pet["active"]) { out["reason"] = "inactive"; return out; }
+    if (member_array(ev, ({ "attack", "kill", "hurt", "idle" })) < 0) {
+        out["reason"] = "invalid_event";
+        return out;
+    }
+    if (!fx || member_array(ev, fx["events"]) < 0) {
+        out["reason"] = "event_mismatch";
+        return out;
+    }
+    if (pet["intimacy"] < 250) {
+        out["reason"] = "intimacy_low";
+        return out;
+    }
+    if (out["hunger"] <= 0) { out["reason"] = "hungry"; return out; }
+    int chance = skill["chance"] ? skill["chance"] : 0;
+    if (pet["intimacy"] >= 750) chance *= 2;
+    if (chance > 10000) chance = 10000;
+    out["chance"] = chance;
+    out["ok"] = 1;
+    if (r < chance) {
+        out["triggered"] = 1;
+        out["reason"] = "triggered";
+    } else
+        out["reason"] = "chance_miss";
+    return out;
+}
+
+// ---- 捕捉 / 孵化 / 餵食 / 收回 / 放生 ------------------------------
+// 捕捉：消耗馴服道具一次（成功失敗皆消耗，rAthena 形狀），
+// roll 為萬分比擲骰（map_d 以確定性 seed 傳入，測試可重現）；
+// 成功把寵物蛋放進背包（孵化才啟用）。target 為魔物 aegis
+// 或繁中名；「須在附近有該魔物」的位置檢查未接（骨架形狀，
+// script/封包層可先驗證，誠實缺口）。
+mapping capture(object player, string target, int roll) {
+    mapping def = query_definition(target);
+    if (!def) return err(1, "此魔物不可馴服：" + (target ? target : ""));
+    if (player->query_item_count(def["tame_aegis"]) < 1)
+        return err(2, "缺少馴服道具 " + def["tame_aegis"]);
+    player->add_item(def["tame_aegis"], -1);
+    int rate = def["capture_rate"];
+    if (roll % 10000 >= rate)
+        return ([ "ok": 0, "code": 3, "error": "捕捉失敗",
+                  "rate": rate, "mob_aegis": def["mob_aegis"],
+                  "tame_aegis": def["tame_aegis"] ]);
+    if (!player->can_add_item(def["egg_aegis"], 1))
+        return err(9, "背包已滿，寵物蛋放不下");
+    player->add_item(def["egg_aegis"], 1);
+    return ([ "ok": 1, "rate": rate,
+              "mob_aegis": def["mob_aegis"],
+              "name_zh": def["name_zh"],
+              "egg_aegis": def["egg_aegis"],
+              "egg_count": player->query_item_count(
+                  def["egg_aegis"]) ]);
+}
+
+// 孵化：消耗一顆蛋啟用寵物。egg_aegis 空字串時自動挑
+// 背包中第一種已知蛋（封包 target 可省略的形狀）。已有
+// 同種收回紀錄時恢復親密度；已有啟用中寵物須先收回。
+mapping hatch(object player, string egg_aegis) {
+    int char_id = player->query_char_id();
+    mapping cur = pets[char_id];
+    if (cur && cur["active"]) return err(5, "已有啟用中的寵物，請先收回");
+    mapping def = definition_by_egg(egg_aegis);
+    if (!def && (!egg_aegis || egg_aegis == "")) {
+        mapping defs = pet_definitions();
+        foreach (mixed key in keys(defs))
+            if (player->query_item_count(defs[key]["egg_aegis"]) > 0) {
+                def = defs[key];
+                break;
+            }
+    }
+    if (!def) return err(4, "沒有可孵化的寵物蛋");
+    if (player->query_item_count(def["egg_aegis"]) < 1)
+        return err(4, "背包中沒有 " + def["egg_aegis"]);
+    player->add_item(def["egg_aegis"], -1);
+    if (cur && cur["mob_aegis"] == def["mob_aegis"]) {
+        cur["active"] = 1;
+        cur["hunger"] = config()["hunger_max"];
+        cur["last_fed"] = time();
+    } else {
+        pets[char_id] = ([
+            "char_id": char_id, "mob_aegis": def["mob_aegis"],
+            "name": def["name_zh"], "egg_aegis": def["egg_aegis"],
+            "intimacy": config()["intimacy_start"],
+            "hunger": config()["hunger_max"], "active": 1,
+            "last_fed": time(), "hatched": time(),
+            "renamed": 0, "autofeed": 0, "level": 1,
+            "accessory": 0 ]);
+    }
+    persist();
+    return ([ "ok": 1, "pet": query_pet(char_id) ]);
+}
+
+// 餵食：消耗定義食物一件，飢餓補滿、親密度上升（夾上限）。
+mapping feed(object player) {
+    int char_id = player->query_char_id();
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return err(6, "沒有啟用中的寵物");
+    mapping def = query_definition(pet["mob_aegis"]);
+    string food = def ? def["food_aegis"] : "Monster_Feed";
+    if (player->query_item_count(food) < 1)
+        return err(7, "缺少寵物食物 " + food);
+    player->add_item(food, -1);
+    pet["hunger"] = config()["hunger_max"];
+    pet["last_fed"] = time();
+    pet["intimacy"] += config()["feed_intimacy_gain"];
+    if (pet["intimacy"] > config()["intimacy_max"])
+        pet["intimacy"] = config()["intimacy_max"];
+    persist();
+    return ([ "ok": 1, "pet": query_pet(char_id),
+              "food_aegis": food,
+              "food_count": player->query_item_count(food) ]);
+}
+
+// 收回寵物（回蛋）：蛋回背包、紀錄保留親密度待再孵。
+mapping return_pet(object player) {
+    int char_id = player->query_char_id();
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return err(6, "沒有啟用中的寵物");
+    if (!player->can_add_item(pet["egg_aegis"], 1))
+        return err(9, "背包已滿，寵物蛋放不下");
+    pet["hunger"] = effective_hunger(pet);
+    pet["active"] = 0;
+    player->add_item(pet["egg_aegis"], 1);
+    persist();
+    return ([ "ok": 1, "pet": query_pet(char_id),
+              "egg_aegis": pet["egg_aegis"],
+              "egg_count": player->query_item_count(
+                  pet["egg_aegis"]) ]);
+}
+
+// 放生：刪除寵物紀錄（啟用中或收回中皆可，不退蛋）。
+mapping release_pet(int char_id) {
+    if (!pets[char_id]) return err(6, "沒有寵物");
+    map_delete(pets, char_id);
+    persist();
+    return ([ "ok": 1 ]);
+}
+
+// 改名只能一次（rAthena pet_rename=no 預設形狀，
+// rename_flag；封包 ZC_PROPERTY_PET bModified 據此顯示）。
+mapping rename_pet(int char_id, string name) {
+    mapping pet = pets[char_id];
+    if (!pet) return err(6, "沒有寵物");
+    if (!name || name == "") return err(6, "寵物名稱不可空白");
+    if (pet["renamed"]) return err(10, "寵物只能改名一次");
+    pet["name"] = name;
+    pet["renamed"] = 1;
+    persist();
+    return ([ "ok": 1, "pet": query_pet(char_id) ]);
+}
+
+// 自動餵食開關（CZ_CONFIG type 2，rAthena
+// CONFIG_PET_AUTOFEED）；無啟用中寵物回 err 6，
+// map_d 據此不回 ack（同 rAthena 直接 return 形狀）。
+mapping set_autofeed(int char_id, int on) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return err(6, "沒有啟用中的寵物");
+    pet["autofeed"] = on ? 1 : 0;
+    persist();
+    return ([ "ok": 1, "autofeed": pet["autofeed"],
+              "pet": query_pet(char_id) ]);
+}
+
+// 表演動作值（ZC_CHANGESTATE_PET type 4，data 1~3 一般、
+// 4 特殊）：親密度 >910（忠誠）上限 3（特殊表演 s_perfor
+// 資料未建模，不回 4 誠實近似）、>750 上限 2、其餘 1；
+// roll 由 map_d 傳入取 1..上限（rAthena pet_performance）。
+int performance_value(int char_id, int roll) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return 0;
+    int num = pet["intimacy"] > 910 ? 3
+        : pet["intimacy"] > 750 ? 2 : 1;
+    int r = roll % num;
+    if (r < 0) r += num;
+    return r + 1;
+}
+
+// 進化判定（CZ_PET_EVOLUTION，結果碼同 rAthena
+// e_pet_evolution_result：1 無召喚中寵物、2 目標非寵物
+// 蛋、3 無進化配方、4 材料不足、5 親密度不足、6 成功）。
+// 本定義表尚無進化配方資料（evolves_to 未建模），故已知
+// 蛋一律回 3，不編造進化鏈；材料清單僅記錄不扣除。
+mapping evolution_check(int char_id, string egg_aegis) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"])
+        return ([ "ok": 0, "result": 1,
+                  "error": "沒有召喚中的寵物" ]);
+    mapping def = definition_by_egg(egg_aegis);
+    if (!def)
+        return ([ "ok": 0, "result": 2,
+                  "error": "目標不是寵物蛋" ]);
+    return ([ "ok": 0, "result": 3,
+              "error": "此寵物沒有進化配方",
+              "egg_aegis": def["egg_aegis"] ]);
+}
+
+// ---- 坐騎 ----------------------------------------------------------
+// 種類形狀（rAthena/Hercules riding：大嘴鳥/飛龍/狼等）：
+// speed_pct 為移動速度加成百分比，移動節奏結算見
+// mount_move_plan（基礎 step 150ms/格）；
+// jobs 為允許職業名形狀（空 = 不限，骨架預設不限以利
+// 通用流程，正式服可填表把關）。
+mapping mount_definitions() {
+    return ([
+        "pecopeco": ([ "kind": "pecopeco", "name_zh": "大嘴鳥",
+                       "speed_pct": 25, "jobs": ({}) ]),
+        "dragon":   ([ "kind": "dragon", "name_zh": "飛龍",
+                       "speed_pct": 25, "jobs": ({}) ]),
+        "wug":      ([ "kind": "wug", "name_zh": "狼",
+                       "speed_pct": 25, "jobs": ({}) ]),
+        "griffon":  ([ "kind": "griffon", "name_zh": "獅鷲獸",
+                       "speed_pct": 30, "jobs": ({}) ]),
+    ]);
+}
+mapping query_mount_definition(string kind) {
+    if (!kind) return 0;
+    return mount_definitions()[lower_case(kind)];
+}
+
+// 移動基礎節奏：未騎乘 step 150ms/格；騎乘依 speed_pct
+// 縮短 step_ms = 150 * 100 / (100 + speed_pct)（整數除，
+// 例 25% -> 120ms、30% -> 115ms）。map_d 移動排程讀
+// step_ms（query_mount 同步帶出），本檔不持有移動狀態。
+int mount_base_step_ms() { return 150; }
+int mount_step_ms(int speed_pct) {
+    if (speed_pct <= 0) return mount_base_step_ms();
+    int step = mount_base_step_ms() * 100 / (100 + speed_pct);
+    return step < 1 ? 1 : step;
+}
+
+// 坐騎狀態查詢（無紀錄回未騎乘形狀，不回 0 方便封包組裝）。
+mapping query_mount(int char_id) {
+    mapping m = mounts[char_id];
+    if (!m)
+        return ([ "char_id": char_id, "kind": "", "name_zh": "",
+                  "active": 0, "speed_pct": 0,
+                  "step_ms": mount_base_step_ms() ]);
+    mapping def = query_mount_definition(m["kind"]);
+    int speed = m["active"] && def ? def["speed_pct"] : 0;
+    return ([ "char_id": char_id, "kind": m["kind"],
+              "name_zh": def ? def["name_zh"] : m["kind"],
+              "active": m["active"] ? 1 : 0,
+              "speed_pct": speed,
+              "step_ms": mount_step_ms(speed),
+              "since": m["since"] ]);
+}
+int mount_speed_pct(int char_id) {
+    return query_mount(char_id)["speed_pct"];
+}
+
+// mount_move_plan：走 distance_cells 格的移動節奏（純規則）。
+// 未騎乘回基礎節奏；distance 負值夾 0。
+// 回 ([ "char_id":, "active":, "kind":, "speed_pct":,
+//   "base_step_ms": 150, "step_ms": 每格毫秒,
+//   "distance_cells":, "duration_ms": step_ms * 格數,
+//   "cells_per_tick": 0.5s tick 內可走格數（float，
+//   500.0/step_ms）, "cells_per_tick_x100": 同值 *100 整數
+//   形狀（封包/整數斷言用） ])。
+mapping mount_move_plan(int char_id, int distance_cells) {
+    mapping mount = query_mount(char_id);
+    int cells = distance_cells < 0 ? 0 : distance_cells;
+    int step = mount["step_ms"];
+    return ([ "char_id": char_id, "active": mount["active"],
+              "kind": mount["kind"],
+              "speed_pct": mount["speed_pct"],
+              "base_step_ms": mount_base_step_ms(),
+              "step_ms": step,
+              "distance_cells": cells,
+              "duration_ms": step * cells,
+              "cells_per_tick": 500.0 / step,
+              "cells_per_tick_x100": 50000 / step ]);
+}
+
+// 設定坐騎開關（kind 空字串沿用上次種類，預設大嘴鳥）。
+mapping set_mount(int char_id, string kind, int on) {
+    mapping cur = mounts[char_id];
+    if (!kind || kind == "")
+        kind = cur && cur["kind"] ? cur["kind"] : "pecopeco";
+    mapping def = query_mount_definition(kind);
+    if (!def) return err(8, "未知坐騎種類：" + kind);
+    mounts[char_id] = ([ "char_id": char_id,
+                         "kind": def["kind"],
+                         "active": on ? 1 : 0,
+                         "since": time() ]);
+    persist();
+    return ([ "ok": 1, "mount": query_mount(char_id) ]);
+}
+
+// 切換坐騎（封包 op 11 / script 指令形狀）。
+mapping toggle_mount(int char_id, string kind) {
+    mapping cur = query_mount(char_id);
+    return set_mount(char_id, kind, cur["active"] ? 0 : 1);
+}
+
+// ---- 寵物受擊（可被攻擊形狀）--------------------------------------
+// rAthena 原形寵物不可被攻擊；本 mudlib 採可攻擊形狀供
+// PvP/城戰/自訂玩法：HP = 100 + 親密度/5（孵化 250->150、
+// 忠誠 1000->300），entity 當下 HP 由 map_d 持有，本檔只
+// 結算親密度懲罰與逃跑：受擊親密度 -max(1, damage/10)，
+// HP 見底逃跑（active=0、親密度額外 -50、蛋不退回背包，
+// 須重新孵化同種蛋恢復紀錄——誠實形狀）。
+int pet_max_hp(int char_id) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return 0;
+    return 100 + pet["intimacy"] / 5;
+}
+// 主人通知結構（map_d 接線用，本檔不持有連線）：
+// kind = "pet_hurt" 一般受擊 / "pet_hurt_low" 低血量
+// （hp_after <= max_hp/4 且未逃跑）/ "pet_fled" 逃跑；
+// message_zh 為可直接 at_reply 主人的繁中訊息；
+// should_despawn 供 map_d 移除 entity（逃跑時 1）。
+mapping pet_hurt_notify(int char_id, int damage, int hp_after,
+                        int max_hp, int fled, int intimacy,
+                        int intimacy_loss) {
+    mapping pet = pets[char_id];
+    mapping def = pet ? query_definition(pet["mob_aegis"]) : 0;
+    string pet_name = pet && pet["name"] ? pet["name"]
+        : def ? def["name_zh"] : "寵物";
+    if (hp_after < 0) hp_after = 0;
+    int low_hp = !fled && max_hp > 0 &&
+        hp_after * 4 <= max_hp ? 1 : 0;
+    string kind = fled ? "pet_fled"
+        : low_hp ? "pet_hurt_low" : "pet_hurt";
+    string message = fled
+        ? "[寵物] " + pet_name + " 受到 " + damage +
+          " 點傷害，逃跑了！"
+        : low_hp
+        ? "[寵物] " + pet_name + " 受到 " + damage +
+          " 點傷害，血量危急（HP " + hp_after + "/" +
+          max_hp + "）！"
+        : "[寵物] " + pet_name + " 受到 " + damage +
+          " 點傷害（HP " + hp_after + "/" + max_hp + "）。";
+    return ([ "to_char_id": char_id, "kind": kind,
+              "message_zh": message,
+              "mob_aegis": pet ? pet["mob_aegis"] : "",
+              "pet_name": pet_name, "damage": damage,
+              "hp_after": hp_after, "max_hp": max_hp,
+              "low_hp": low_hp, "fled": fled ? 1 : 0,
+              "intimacy": intimacy,
+              "intimacy_loss": intimacy_loss,
+              "should_despawn": fled ? 1 : 0 ]);
+}
+// pet_hurt 回傳除既有鍵（ok/fled/intimacy_loss/intimacy/
+// max_hp，max_hp 為扣親密度後值）外，另帶主人通知資料：
+// notify 結構（pet_hurt_notify）、owner_message_zh 捷徑、
+// notify_owner 恆 1、should_despawn（逃跑 1）、
+// max_hp_before（受擊前上限，low_hp 判定基準）、
+// damage/hp_after（hp_after clamp >= 0）、reason
+// "hurt"/"hurt_low"/"fled"。map_d 只需把
+// owner_message_zh 送主人、should_despawn 時移除 entity。
+mapping pet_hurt(int char_id, int damage, int hp_after) {
+    mapping pet = pets[char_id];
+    if (!pet || !pet["active"]) return err(6, "沒有啟用中的寵物");
+    int max_hp_before = 100 + pet["intimacy"] / 5;
+    int loss = damage / 10;
+    if (loss < 1) loss = 1;
+    int fled = hp_after <= 0 ? 1 : 0;
+    if (fled) loss += 50;
+    pet["intimacy"] -= loss;
+    if (pet["intimacy"] < 0) pet["intimacy"] = 0;
+    if (fled) pet["active"] = 0;
+    persist();
+    mapping notify = pet_hurt_notify(char_id, damage, hp_after,
+        max_hp_before, fled, pet["intimacy"], loss);
+    return ([ "ok": 1, "fled": fled, "intimacy_loss": loss,
+              "intimacy": pet["intimacy"],
+              "max_hp": 100 + pet["intimacy"] / 5,
+              "max_hp_before": max_hp_before,
+              "char_id": char_id,
+              "mob_aegis": pet["mob_aegis"],
+              "pet_name": notify["pet_name"],
+              "damage": damage,
+              "hp_after": hp_after < 0 ? 0 : hp_after,
+              "low_hp": notify["low_hp"],
+              "notify_owner": 1, "notify": notify,
+              "owner_message_zh": notify["message_zh"],
+              "should_despawn": notify["should_despawn"],
+              "reason": fled ? "fled"
+                  : notify["low_hp"] ? "hurt_low" : "hurt" ]);
+}
+
+// ---- 寵物技能目標合法性（map_d 施放結算前查詢）----------------
+// 目標為寵物 entity 時的合法性：自家寵物只可受友方效果
+// （heal/support/status/buff），不可被主人攻擊技能打
+// （同普攻「不能攻擊自己的寵物」）；他人寵物只可受敵對
+// 效果（damage/attack），輔助不給敵寵。pet_owner_char_id
+// 為目標寵物主人（map_d pet_owner_of_entity 解析），
+// 該寵物未啟用/不存在一律不合法。
+// 回 ([ "ok": 判定有執行, "allowed": 0/1, "reason":
+// "own_pet_friendly"/"other_pet_hostile"/"own_pet_hostile"/
+// "other_pet_friendly"/"no_pet"/"inactive"/
+// "invalid_effect", "caster_char_id":, "pet_owner_char_id":,
+// "effect_kind": 正規化後種類, "hostile": 0/1 ])。
+mapping pet_skill_target_check(int caster_char_id,
+                               int pet_owner_char_id,
+                               string effect_kind) {
+    string kind = effect_kind ? lower_case(effect_kind) : "";
+    int hostile = member_array(kind,
+        ({ "damage", "attack" })) >= 0 ? 1 : 0;
+    int friendly = member_array(kind,
+        ({ "heal", "support", "status", "buff" })) >= 0
+        ? 1 : 0;
+    mapping out = ([ "ok": 1, "allowed": 0, "reason": "",
+                     "caster_char_id": caster_char_id,
+                     "pet_owner_char_id": pet_owner_char_id,
+                     "effect_kind": kind,
+                     "hostile": hostile ]);
+    if (!hostile && !friendly) {
+        out["reason"] = "invalid_effect";
+        return out;
+    }
+    mapping pet = pets[pet_owner_char_id];
+    if (!pet) { out["reason"] = "no_pet"; return out; }
+    if (!pet["active"]) {
+        out["reason"] = "inactive";
+        return out;
+    }
+    if (caster_char_id == pet_owner_char_id) {
+        out["allowed"] = friendly;
+        out["reason"] = friendly ? "own_pet_friendly"
+                                 : "own_pet_hostile";
+    } else {
+        out["allowed"] = hostile;
+        out["reason"] = hostile ? "other_pet_hostile"
+                                : "other_pet_friendly";
+    }
+    return out;
+}
+// int 形狀捷徑（map_d 把關用）。
+int pet_skill_target_ok(int caster_char_id,
+                        int pet_owner_char_id,
+                        string effect_kind) {
+    return pet_skill_target_check(caster_char_id,
+        pet_owner_char_id, effect_kind)["allowed"];
+}
+// 普攻/敵對技能打寵物是否合法（他人啟用中寵物）。
+int pet_attack_target_ok(int caster_char_id,
+                         int pet_owner_char_id) {
+    return pet_skill_target_ok(caster_char_id,
+        pet_owner_char_id, "damage");
+}

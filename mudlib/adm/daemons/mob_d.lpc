@@ -1,0 +1,360 @@
+// Mob 資料庫 daemon：經 driver 的通用 YAML parser
+// 匯入 rAthena mob_db YAML；欄位對映／預設是 LPC 設定。
+//
+// 用到的 rAthena 欄位：Id、AegisName、Name、Level、Hp、Sp、BaseExp、
+// JobExp, Attack, Attack2, Defense, MagicDefense, Str/Agi/Vit/Int/Dex/Luk,
+// Size, Race, Element, ElementLevel, WalkSpeed, Ai, Modes,
+// AttackRange, SkillRange, ChaseRange, AttackDelay, Class, MvpExp,
+// RaceGroups, DamageTaken （受傷率%，預設 100；舊 DamageTakenRate
+// 同義欄位相容，兩者同步進 damage_taken/damage_taken_rate，
+// map_d 現行傷害結算直接消費）、Resistance/MagicResistance
+// (RES/MRES 物理/魔法抗性，apply_resistance 結算）、
+// ClientAttackMotion （客戶端攻擊動作毫秒，缺值 = AttackMotion，
+// 記錄+查詢）、GroupId （怪物群組 id，mobs_in_group 查詢）、
+// JapaneseName, AttackMotion, DamageMotion, Drops[{Item,Rate}]
+// （Rate 以萬分比計，同 rAthena），MvpDrops 亦然。
+
+mapping by_id;
+mapping by_aegis;
+
+void create() {
+    by_id = ([]);
+    by_aegis = ([]);
+}
+
+object resource_d() { return load_object("/adm/daemons/resource_d"); }
+
+mixed *normalize_drops(mixed drops) {
+    mixed *out = ({});
+    if (!arrayp(drops)) return out;
+    foreach (mixed d in drops)
+        if (mapp(d) && d["Item"])
+            out += ({ ([ "item": d["Item"],
+                         "rate": resource_d()->int_or(d, "Rate", 0),
+                         // 子欄位保留查詢（結算子集見 COMPAT）
+                         "steal_protected":
+                             d["StealProtected"] ? 1 : 0,
+                         "random_option_group":
+                             resource_d()->str_or(d,
+                                 "RandomOptionGroup", "") ]) });
+    return out;
+}
+
+// Aegis AI 類型 -> mode flag（rAthena MONSTER_TYPE_* 位元值，
+// 在此以 LPC 解碼為名稱；driver AI 行為只看
+// map_d 給它的 aggressive/assist/can_move/... 設定
+// 結果）。未知類型預設 06（靜止），同 rAthena。
+mapping ai_mode_bits() {
+    return ([
+        "01": 0x81, "02": 0x83, "03": 0x1089, "04": 0x3885,
+        "05": 0x2085, "06": 0, "07": 0x108b, "08": 0x7085,
+        "09": 0x3095, "10": 0x84, "11": 0x84, "12": 0x2085,
+        "13": 0x308d, "17": 0x91, "19": 0x3095, "20": 0x3295,
+        "21": 0x3695, "24": 0xa1, "25": 0x3095, "26": 0x308d,
+        "27": 0x8084,
+    ]);
+}
+
+mapping mode_bit_names() {
+    return ([
+        0x0001: "canmove", 0x0002: "looter", 0x0004: "aggressive",
+        0x0008: "assist", 0x0010: "castsensoridle",
+        0x0020: "norandomwalk", 0x0040: "nocast", 0x0080: "canattack",
+        0x0200: "castsensorchase", 0x0400: "changechase",
+        0x0800: "angry", 0x1000: "changetargetmelee",
+        0x2000: "changetargetchase", 0x4000: "targetweak",
+        0x8000: "randomtarget", 0x10000: "ignoremelee",
+        0x20000: "ignoremagic", 0x40000: "ignoreranged",
+        0x80000: "mvp", 0x100000: "ignoremisc",
+        0x200000: "knockbackimmune", 0x400000: "teleportblock",
+        0x1000000: "fixeditemdrop", 0x2000000: "detector",
+        0x4000000: "statusimmune", 0x8000000: "skillimmune",
+    ]);
+}
+
+// 一列的 mode flag：先 Ai 類型位元，再由 Modes 開關
+// （Aggressive: true/false、...）覆寫。key 是上方
+// 小寫 flag 名；只有 true 的 flag 會出現。
+mapping normalize_modes(mapping row) {
+    object rd = resource_d();
+    string ai = rd->str_or(row, "Ai", "06");
+    if (strlen(ai) == 1) ai = "0" + ai;
+    int bits = ai_mode_bits()[ai];
+    mapping names = mode_bit_names();
+    mapping modes = ([]);
+    foreach (mixed bit in keys(names))
+        if (bits & bit) modes[names[bit]] = 1;
+    if (mapp(row["Modes"]))
+        foreach (mixed key in keys(row["Modes"])) {
+            string flag = lower_case(key);
+            if (row["Modes"][key]) modes[flag] = 1;
+            else map_delete(modes, flag);
+        }
+    return modes;
+}
+
+// RaceGroups: {Goblin: true} mapping / [Goblin] list / 字串皆收成
+// 名稱陣列；bonus 條件比對（bAddRace 等）除 Race 本身外也比對
+// 群組名（item_d query_damage_bonus_pct 等）。
+mixed *normalize_race_groups(mixed raw) {
+    mixed *out = ({});
+    if (mapp(raw))
+        foreach (mixed key in keys(raw))
+            if (raw[key]) out += ({ "" + key });
+    else if (arrayp(raw))
+        foreach (mixed v in raw)
+            if (stringp(v) && v != "") out += ({ v });
+    else if (stringp(raw) && raw != "")
+        out = explode(raw, ",");
+    return out;
+}
+
+mapping normalize(mapping row) {
+    object rd = resource_d();
+    // DamageTaken 受傷率%（真表預設 100，植物系 1/10）；
+    // 舊 DamageTakenRate 為同義欄位，DamageTaken 優先。
+    int damage_taken = 100;
+    if (member_array("DamageTaken", keys(row)) >= 0)
+        damage_taken = rd->int_or(row, "DamageTaken", 100);
+    else if (member_array("DamageTakenRate", keys(row)) >= 0)
+        damage_taken = rd->int_or(row, "DamageTakenRate", 100);
+    int attack_motion = rd->int_or(row, "AttackMotion", 0);
+    return ([
+        "id": rd->int_or(row, "Id", 0),
+        "aegis": rd->str_or(row, "AegisName", ""),
+        "name": rd->str_or(row, "Name", ""),
+        "level": rd->int_or(row, "Level", 1),
+        "hp": rd->int_or(row, "Hp", 1),
+        "sp": rd->int_or(row, "Sp", 1),
+        "base_exp": rd->int_or(row, "BaseExp", 0),
+        "job_exp": rd->int_or(row, "JobExp", 0),
+        "attack": rd->int_or(row, "Attack", 0),
+        "attack2": rd->int_or(row, "Attack2", 0),
+        "defense": rd->int_or(row, "Defense", 0),
+        "magic_defense": rd->int_or(row, "MagicDefense", 0),
+        "str": rd->int_or(row, "Str", 1),
+        "agi": rd->int_or(row, "Agi", 1),
+        "vit": rd->int_or(row, "Vit", 1),
+        "int": rd->int_or(row, "Int", 1),
+        "dex": rd->int_or(row, "Dex", 1),
+        "luk": rd->int_or(row, "Luk", 1),
+        "size": rd->str_or(row, "Size", "Small"),
+        "race": rd->str_or(row, "Race", "Formless"),
+        "element": rd->str_or(row, "Element", "Neutral"),
+        "element_level": rd->int_or(row, "ElementLevel", 1),
+        "walk_speed": rd->int_or(row, "WalkSpeed", 200),
+        "attack_range": rd->int_or(row, "AttackRange", 1),
+        "skill_range": rd->int_or(row, "SkillRange", 10),
+        "chase_range": rd->int_or(row, "ChaseRange", 12),
+        "attack_delay": rd->int_or(row, "AttackDelay", 1000),
+        "ai": rd->str_or(row, "Ai", "06"),
+        "class": rd->str_or(row, "Class", "Normal"),
+        "modes": normalize_modes(row),
+        "drops": normalize_drops(row["Drops"]),
+        "mvp_drops": normalize_drops(row["MvpDrops"]),
+        // MvpExp: MVP 擊殺額外 base exp（map_d grant_rewards 結算，
+        // Class Boss 或 Modes mvp 時發給擊殺者）
+        "mvp_exp": rd->int_or(row, "MvpExp", 0) + 0,
+        "race_groups": normalize_race_groups(row["RaceGroups"]),
+        // DamageTaken 受傷率%（100 = 正常）；damage_taken_rate
+        // 為 map_d 現行結算欄位，兩者同步同值
+        "damage_taken": damage_taken + 0,
+        "damage_taken_rate": damage_taken + 0,
+        // Resistance/MagicResistance RES/MRES 抗性池
+        // (apply_resistance 以 formula_d 遞減減傷結算）
+        "resistance": rd->int_or(row, "Resistance", 0) + 0,
+        "magic_resistance":
+            rd->int_or(row, "MagicResistance", 0) + 0,
+        // GroupId 怪物群組（0 = 無群組）
+        "group_id": rd->int_or(row, "GroupId", 0) + 0,
+        "japanese_name": rd->str_or(row, "JapaneseName", ""),
+        "attack_motion": attack_motion + 0,
+        // ClientAttackMotion 客戶端攻擊動作毫秒
+        // （真表預設 = AttackMotion，記錄+查詢）
+        "client_attack_motion":
+            member_array("ClientAttackMotion", keys(row)) >= 0
+            ? rd->int_or(row, "ClientAttackMotion",
+                         attack_motion) + 0
+            : attack_motion + 0,
+        "damage_motion": rd->int_or(row, "DamageMotion", 0) + 0,
+    ]);
+}
+
+int add_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows) {
+        if (!mapp(row)) continue;
+        mapping mob = normalize(row);
+        if (!mob["id"]) continue;
+        by_id[mob["id"]] = mob;
+        if (mob["aegis"] != "") by_aegis[mob["aegis"]] = mob;
+        n++;
+    }
+    return n;
+}
+
+int load_yaml(string path) {
+    mapping doc = resource_d()->parse_db_yaml_file(path);
+    if (!doc) { write("[mob_d] missing " + path + "\n"); return 0; }
+    return add_rows(doc["body"]);
+}
+
+// ---- Hercules .conf 形狀（雙相容第二輸入）--------------------------
+// translate_conf 把 Hercules mob_db.conf 一列翻成 rAthena
+// YAML 形狀餵同一 normalize()。Drops 是 { Aegis: 機率 } map
+// （同物品重複鍵經 duplicates:"collect" 收成機率陣列，逐一
+// 展開成多筆掉落；(機率, "選項群組") 形狀亦解）。未對映：
+// ViewData/Options/Spawn 等，見 docs/Hercules對照評估.md。
+mixed *translate_conf_drops(mixed raw) {
+    mixed *out = ({});
+    if (!mapp(raw)) return out;
+    foreach (mixed item in keys(raw)) {
+        mixed v = raw[item];
+        if (intp(v))
+            out += ({ ([ "Item": item, "Rate": v ]) });
+        else if (arrayp(v))
+            foreach (mixed e in v)
+                if (intp(e))
+                    out += ({ ([ "Item": item, "Rate": e ]) });
+                else if (arrayp(e) && sizeof(e) >= 2)
+                    out += ({ ([ "Item": item, "Rate": e[0],
+                        "RandomOptionGroup": e[1] ]) });
+    }
+    return out;
+}
+
+// "RC_Plant" -> "Plant"、"Ele_Water" -> "Water"、
+// "Size_Medium" -> "Medium"、"RC2_ORC" -> "Orc"
+string strip_prefix(string v, string prefix) {
+    if (stringp(v) && strlen(v) > strlen(prefix) &&
+        v[0..strlen(prefix) - 1] == prefix)
+        return v[strlen(prefix)..];
+    return v;
+}
+
+mapping translate_conf(mapping row) {
+    mapping out = ([]);
+    foreach (mixed k in ({ "Id", "Name", "Hp", "Sp",
+            "AttackRange", "ChaseRange", "AttackDelay",
+            "AttackMotion", "DamageMotion", "MvpExp",
+            "DamageTakenRate", "DamageTaken", "Resistance",
+            "MagicResistance", "ClientAttackMotion",
+            "GroupId" }))
+        if (member_array(k, keys(row)) >= 0) out[k] = row[k];
+    if (stringp(row["SpriteName"])) out["AegisName"] = row["SpriteName"];
+    else if (stringp(row["AegisName"])) out["AegisName"] = row["AegisName"];
+    if (intp(row["Lv"])) out["Level"] = row["Lv"];
+    if (intp(row["Exp"])) out["BaseExp"] = row["Exp"];
+    if (intp(row["JExp"])) out["JobExp"] = row["JExp"];
+    // Attack: [atk, 變動量]；rAthena Attack/Attack2 為下限/上限
+    if (arrayp(row["Attack"]) && sizeof(row["Attack"]) >= 2) {
+        out["Attack"] = row["Attack"][0];
+        out["Attack2"] = row["Attack"][0] + row["Attack"][1];
+    } else if (intp(row["Attack"])) out["Attack"] = row["Attack"];
+    if (intp(row["Def"])) out["Defense"] = row["Def"];
+    if (intp(row["Mdef"])) out["MagicDefense"] = row["Mdef"];
+    if (mapp(row["Stats"]))
+        foreach (mixed k in ({ "Str", "Agi", "Vit", "Int",
+                "Dex", "Luk" }))
+            if (intp(row["Stats"][k])) out[k] = row["Stats"][k];
+    if (stringp(row["Size"]))
+        out["Size"] = strip_prefix(row["Size"], "Size_");
+    if (stringp(row["Race"]))
+        out["Race"] = strip_prefix(row["Race"], "RC_");
+    if (arrayp(row["Element"]) && sizeof(row["Element"]) >= 2) {
+        out["Element"] = strip_prefix(row["Element"][0], "Ele_");
+        out["ElementLevel"] = row["Element"][1];
+    } else if (stringp(row["Element"]))
+        out["Element"] = strip_prefix(row["Element"], "Ele_");
+    if (intp(row["MoveSpeed"])) out["WalkSpeed"] = row["MoveSpeed"];
+    if (intp(row["ViewRange"])) out["SkillRange"] = row["ViewRange"];
+    if (stringp(row["JName"])) out["JapaneseName"] = row["JName"];
+    if (mapp(row["Mode"])) out["Modes"] = row["Mode"];
+    // Boss 模式或有 MvpExp 者為 Boss 級（rAthena Class）
+    if ((mapp(row["Mode"]) && row["Mode"]["Boss"]) ||
+        (intp(row["MvpExp"]) && row["MvpExp"] > 0))
+        out["Class"] = "Boss";
+    if (stringp(row["RaceGroup"])) {
+        string g = lower_case(strip_prefix(row["RaceGroup"], "RC2_"));
+        if (strlen(g)) g = upper_case(g[0..0]) + g[1..];
+        out["RaceGroups"] = ({ g });
+    }
+    mixed *drops = translate_conf_drops(row["Drops"]);
+    if (sizeof(drops)) out["Drops"] = drops;
+    mixed *mvp = translate_conf_drops(row["MvpDrops"]);
+    if (sizeof(mvp)) out["MvpDrops"] = mvp;
+    return out;
+}
+
+// 載入 Hercules mob_db.conf（root mob_db），與 load_yaml
+// 並存：同 id 後載覆寫。
+int load_conf_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows)
+        if (mapp(row)) n += add_rows(({ translate_conf(row) }));
+    return n;
+}
+
+int load_conf(string path) {
+    mixed *rows = resource_d()->parse_conf_db_file(path, "mob_db");
+    if (!rows) { write("[mob_d] missing " + path + "\n"); return 0; }
+    return load_conf_rows(rows);
+}
+
+mapping query_mob(int id) { return by_id[id]; }
+mapping query_by_aegis(string aegis) { return by_aegis[aegis]; }
+int query_count() { return sizeof(by_id); }
+
+// ---- mob 防禦欄位結算/查詢 -------------------------------------------
+// Resistance/MagicResistance: RES/MRES 抗性池，減傷形狀與
+// 玩家特性池共用 formula_d（遞減減傷% = 池*100/(池+200)，
+// 誠實近似非真表逐值；raw > 0 至少 1 點）。is_magic 選
+// MagicResistance，否則 Resistance。
+int query_resistance(mapping def, int is_magic) {
+    if (!def) return 0;
+    int v = is_magic ? def["magic_resistance"] : def["resistance"];
+    return intp(v) && v > 0 ? v : 0;
+}
+int apply_resistance(mapping def, int damage, int is_magic) {
+    return load_object("/adm/daemons/formula_d")
+        ->damage_after_res(damage, query_resistance(def, is_magic));
+}
+// DamageTaken 受傷率% 結算（與 map_d 現行
+// damage * damage_taken_rate / 100 同形狀，無下限保底：
+// 植物系 1% 小傷害可歸零）
+int query_damage_taken(mapping def) {
+    if (!def) return 100;
+    if (intp(def["damage_taken"])) return def["damage_taken"];
+    if (intp(def["damage_taken_rate"]))
+        return def["damage_taken_rate"];
+    return 100;
+}
+int apply_damage_taken(mapping def, int damage) {
+    if (damage <= 0) return 0;
+    return damage * query_damage_taken(def) / 100;
+}
+// 合併結算：先 RES/MRES 抗性減傷，再 DamageTaken 受傷率
+int mob_damage_after_defenses(mapping def, int damage,
+                              int is_magic) {
+    return apply_damage_taken(def,
+        apply_resistance(def, damage, is_magic));
+}
+// ClientAttackMotion 查詢（舊列無此欄退回 attack_motion）
+int query_client_attack_motion(mapping def) {
+    if (!def) return 0;
+    if (intp(def["client_attack_motion"]))
+        return def["client_attack_motion"];
+    return intp(def["attack_motion"]) ? def["attack_motion"] : 0;
+}
+// GroupId 查詢與同群組 mob 列（id 排序）
+int query_group_id(mapping def) {
+    return def && intp(def["group_id"]) ? def["group_id"] : 0;
+}
+mixed *mobs_in_group(int group_id) {
+    mixed *out = ({});
+    if (group_id <= 0) return out;
+    foreach (mixed id in sort_array(keys(by_id), 0))
+        if (query_group_id(by_id[id]) == group_id)
+            out += ({ by_id[id] });
+    return out;
+}

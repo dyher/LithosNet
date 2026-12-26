@@ -1,0 +1,985 @@
+// 新系統服務 daemon（ES2 adm/daemons 扁平佈局）：bank /
+// cashshop 真結算 + clan / bg 戰場 / 傭兵 / item_reform /
+// query_sql 安全形狀 + achievement / booking / searchstore /
+// stylist / emotion_pack 骨架。一個扁平 daemon 收低頻系統，
+// 不另起深樹；規則全在 LPC，driver 不含遊戲概念。封包在
+// adm/protocols.lpc（0x00d5 on_service / 0x00d6 結果 /
+// 0x00d7 清單），handler 在 map_d，本檔只做規則與狀態
+// （可單元測試）；script 指令在 script_d 轉接本檔 API。
+//
+// 結算原則（同 trade_d）：先全驗證再扣款/移交，任一不過
+// 整筆不動（失敗不扣款、不扣材料、不發貨）。bank 以
+// account_id 為鍵（帳號共享，同帳號各角色同一餘額）；
+// cash 點數亦帳號共享。持久化 /data/service.o；map node
+// role 不落盤（同 social_d/trade_d 誠實缺口：node topic
+// 路由未接，本機權威）。
+//
+// 誠實邊界：
+// - cashshop 目錄是 LPC 設定（cashshop_catalog 預設 +
+//   register_cashshop_item 覆寫落盤），非 rAthena
+//   cashshop_db 匯入；點數來源（儲值）不在本檔，
+//   grant_cash_points 為管理/script 入口。
+// - clan 為加入/離開/資訊真紀錄；clan 技能/倉庫/聊天
+//   頻道未建模。bg 為隊伍/計分/勝負/獎勵真紀錄；
+//   戰場地圖實體、擊殺事件自動計分未建模（計分由
+//   script bg_updatescore 驅動）。傭兵為召喚紀錄
+//   （entity_id/忠誠 faith/技能清單/到期），無地圖
+//   實體 AI/跟隨/戰鬥結算。
+// - query_sql 不是真 SQL 引擎：只允許白名單表/欄位的
+//   SELECT ... WHERE col = ? 形狀，值一律參數綁定
+//   （字串字面值、;、註解、OR/UNION/JOIN 等一律拒絕），
+//   資料源為本 daemon 的 journal store 形狀（bank/clan/
+//   cashshop 即時列 + sql_insert_row 登記的自訂列）。
+//   禁止字串拼接 SQL 是刻意的安全形狀，不是缺口假裝。
+// - achievement/booking/searchstore/stylist/emotion_pack
+//   為資料形狀+查詢骨架：stylist 扣款真結算但無 client
+//   外觀同步；emotion_pack 使用只紀錄（視覺 no-op）；
+//   booking 無排隊配對引擎；searchstore 查 trade_d
+//   線上攤位真資料。
+
+mapping bank_balance;    // account_id -> zeny 餘額
+mapping cash_points;     // account_id -> 點數
+mapping cashshop_items;  // aegis -> ([ "points":, "zeny": ]) 覆寫
+mapping clans;           // clan_id -> clan 紀錄
+mapping clan_of;         // char_id -> clan_id
+int next_clan_id;
+mapping bg_matches;      // bg_id（string key）-> match 紀錄
+mapping bg_rewards;      // char_id -> 待領 zeny
+mapping mercenaries;     // char_id -> mercenary 紀錄
+int next_entity_id;
+mapping achievements;    // char_id -> ([ id: 紀錄 ])
+mapping bookings;        // booking_id -> 紀錄
+int next_booking_id;
+mapping styles;          // char_id -> style 紀錄
+mapping emotion_packs;   // char_id -> ({ pack, ... })
+mapping last_emotion;    // char_id -> pack 名
+mapping sql_rows;        // table -> ({ row mapping, ... }) 自訂列
+nosave int remote;
+
+string save_path() { return "/data/service"; }
+object item_d() { return load_object("/adm/daemons/item_d"); }
+object bc() { return load_object("/adm/battle_config"); }
+mapping err(int code, string msg) {
+    return ([ "ok": 0, "code": code, "error": msg ]);
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+}
+
+void ensure_state() {
+    if (!mapp(bank_balance)) bank_balance = ([]);
+    if (!mapp(cash_points)) cash_points = ([]);
+    if (!mapp(cashshop_items)) cashshop_items = ([]);
+    if (!mapp(clans)) clans = ([]);
+    if (!mapp(clan_of)) clan_of = ([]);
+    if (!next_clan_id) next_clan_id = 1;
+    if (!mapp(bg_matches)) bg_matches = ([]);
+    if (!mapp(bg_rewards)) bg_rewards = ([]);
+    if (!mapp(mercenaries)) mercenaries = ([]);
+    if (!next_entity_id) next_entity_id = 700000;
+    if (!mapp(achievements)) achievements = ([]);
+    if (!mapp(bookings)) bookings = ([]);
+    if (!next_booking_id) next_booking_id = 1;
+    if (!mapp(styles)) styles = ([]);
+    if (!mapp(emotion_packs)) emotion_packs = ([]);
+    if (!mapp(last_emotion)) last_emotion = ([]);
+    if (!mapp(sql_rows)) sql_rows = ([]);
+}
+
+void create() {
+    ensure_state();
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    if (!remote && file_size(save_path() + ".o") > 0 &&
+        restore_object(save_path())) {
+        ensure_state();
+        write("[service] restored bank=" + sizeof(bank_balance) +
+              " clans=" + sizeof(clans) +
+              " bg=" + sizeof(bg_matches) + "\n");
+    }
+}
+
+// ---- bank（帳號共享存提真結算）----------------------------------
+// code: 1 金額不合法 2 身上 zeny 不足 3 銀行餘額不足
+//       4 提領後超過持有上限
+
+int bank_query(int account_id) {
+    ensure_state();
+    return bank_balance[account_id] ? bank_balance[account_id] : 0;
+}
+
+mapping bank_deposit(object player, int amount) {
+    ensure_state();
+    if (!player || amount <= 0) return err(1, "存款金額不合法");
+    if (player->query_zeny() < amount)
+        return err(2, "身上 zeny 不足");
+    // 全驗證通過才扣款入帳
+    if (!player->spend_zeny(amount))
+        return err(2, "身上 zeny 不足");
+    int acct = player->query_account_id();
+    bank_balance[acct] = bank_query(acct) + amount;
+    persist();
+    return ([ "ok": 1, "balance": bank_balance[acct],
+              "zeny": player->query_zeny() ]);
+}
+
+mapping bank_withdraw(object player, int amount) {
+    ensure_state();
+    if (!player || amount <= 0) return err(1, "提款金額不合法");
+    int acct = player->query_account_id();
+    if (bank_query(acct) < amount)
+        return err(3, "銀行餘額不足");
+    if (player->query_zeny() + amount > bc()->query("max_zeny"))
+        return err(4, "提領後超過 zeny 持有上限");
+    bank_balance[acct] = bank_query(acct) - amount;
+    if (!bank_balance[acct]) map_delete(bank_balance, acct);
+    player->gain_zeny(amount);
+    persist();
+    return ([ "ok": 1, "balance": bank_query(acct),
+              "zeny": player->query_zeny() ]);
+}
+
+// ---- cash 點數 + cashshop（全驗證後扣款發貨）--------------------
+// code: 1 數量不合法 2 未知物品 3 不在目錄 4 點數不足
+//       5 zeny 不足 6 背包空間不足 7 負重不足
+
+int cash_query(int account_id) {
+    ensure_state();
+    return cash_points[account_id] ? cash_points[account_id] : 0;
+}
+
+// 管理/script 發點入口（儲值來源不在本檔）；amount 可負
+// （扣點）但不低於 0。回新餘額。
+int grant_cash_points(int account_id, int amount) {
+    ensure_state();
+    int n = cash_query(account_id) + amount;
+    if (n < 0) n = 0;
+    if (n) cash_points[account_id] = n;
+    else map_delete(cash_points, account_id);
+    persist();
+    return n;
+}
+
+// 目錄 LPC 設定：預設形狀 + register 覆寫（落盤）。
+mapping cashshop_catalog() {
+    ensure_state();
+    mapping cat = ([
+        "Red_Potion": ([ "points": 10, "zeny": 0 ]),
+        "Orange_Potion": ([ "points": 15, "zeny": 0 ]),
+        "Wing_Of_Fly": ([ "points": 5, "zeny": 100 ]),
+        "Sword": ([ "points": 500, "zeny": 0 ]),
+    ]);
+    foreach (mixed aegis in keys(cashshop_items))
+        cat[aegis] = cashshop_items[aegis];
+    return cat;
+}
+
+mapping register_cashshop_item(string aegis, int points, int zeny) {
+    ensure_state();
+    if (!item_d()->query_by_aegis(aegis))
+        return err(2, "未知物品 " + aegis);
+    if (points < 0 || zeny < 0 || (!points && !zeny))
+        return err(1, "價格不合法");
+    cashshop_items[aegis] = ([ "points": points, "zeny": zeny ]);
+    persist();
+    return ([ "ok": 1, "aegis": aegis,
+              "points": points, "zeny": zeny ]);
+}
+
+mapping cashshop_buy(object player, mixed item_ref, int count) {
+    ensure_state();
+    if (!player || count <= 0) return err(1, "購買數量不合法");
+    mapping item = intp(item_ref) ? item_d()->query_item(item_ref)
+                                  : item_d()->query_by_aegis(item_ref);
+    if (!item) return err(2, "未知物品");
+    mapping price = cashshop_catalog()[item["aegis"]];
+    if (!price) return err(3, "物品不在 cashshop 目錄");
+    int acct = player->query_account_id();
+    int points_cost = price["points"] * count;
+    int zeny_cost = price["zeny"] * count;
+    // 購買前全驗證：點數/zeny/背包空間/負重，任一不過不扣款
+    if (cash_query(acct) < points_cost)
+        return err(4, "點數不足");
+    if (player->query_zeny() < zeny_cost)
+        return err(5, "zeny 不足");
+    if (!player->can_add_item(item["aegis"], count))
+        return err(6, "背包空間不足");
+    object script_d = load_object("/adm/daemons/script_d");
+    if (script_d->inventory_weight(player) +
+        item["weight"] * count > script_d->max_weight(player))
+        return err(7, "負重不足");
+    // 全通過才扣款發貨
+    if (points_cost) grant_cash_points(acct, -points_cost);
+    if (zeny_cost) player->spend_zeny(zeny_cost);
+    player->add_item(item["aegis"], count);
+    persist();
+    return ([ "ok": 1, "aegis": item["aegis"], "count": count,
+              "points_cost": points_cost, "zeny_cost": zeny_cost,
+              "points": cash_query(acct),
+              "zeny": player->query_zeny(),
+              "bag": player->query_item_count(item["aegis"]) ]);
+}
+
+// ---- clan（加入/資訊/離開真紀錄）--------------------------------
+// code: 1 名稱不合法/重複 2 已在 clan 3 clan 不存在
+//       4 不在 clan 5 會長須先解散/轉讓（本骨架：會長離開
+//       即解散，見 clan_leave）
+
+mapping clan_info(mixed clan_ref) {
+    ensure_state();
+    if (intp(clan_ref)) return clans[clan_ref];
+    foreach (mixed id in keys(clans))
+        if (clans[id]["name"] == clan_ref) return clans[id];
+    return 0;
+}
+int clan_id_of(int char_id) {
+    ensure_state();
+    return clan_of[char_id] ? clan_of[char_id] : 0;
+}
+
+mapping clan_create(object player, string name) {
+    ensure_state();
+    if (!player || !name || name == "")
+        return err(1, "clan 名稱不合法");
+    if (clan_info(name)) return err(1, "clan 名稱重複");
+    int char_id = player->query_char_id();
+    if (clan_of[char_id]) return err(2, "已在 clan 中");
+    int id = next_clan_id++;
+    clans[id] = ([ "id": id, "name": name, "leader": char_id,
+                   "members": ({ char_id }), "notice": "",
+                   "created": time() ]);
+    clan_of[char_id] = id;
+    persist();
+    return ([ "ok": 1, "clan": clans[id] ]);
+}
+
+mapping clan_join(object player, mixed clan_ref) {
+    ensure_state();
+    mapping clan = clan_info(clan_ref);
+    if (!clan) return err(3, "clan 不存在");
+    int char_id = player->query_char_id();
+    if (clan_of[char_id]) return err(2, "已在 clan 中");
+    clan["members"] += ({ char_id });
+    clan_of[char_id] = clan["id"];
+    persist();
+    return ([ "ok": 1, "clan": clan ]);
+}
+
+mapping clan_leave(object player) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    int id = clan_id_of(char_id);
+    if (!id) return err(4, "不在 clan 中");
+    mapping clan = clans[id];
+    map_delete(clan_of, char_id);
+    if (clan["leader"] == char_id) {
+        // 會長離開即解散（轉讓未建模，誠實形狀）：全員退出
+        foreach (mixed m in clan["members"])
+            map_delete(clan_of, m);
+        map_delete(clans, id);
+        persist();
+        return ([ "ok": 1, "disbanded": 1, "clan_id": id ]);
+    }
+    mixed *left = ({});
+    foreach (mixed m in clan["members"])
+        if (m != char_id) left += ({ m });
+    clan["members"] = left;
+    persist();
+    return ([ "ok": 1, "disbanded": 0, "clan": clan ]);
+}
+
+mapping clan_set_notice(object player, string text) {
+    ensure_state();
+    mapping clan = clans[clan_id_of(player->query_char_id())];
+    if (!clan) return err(4, "不在 clan 中");
+    if (clan["leader"] != player->query_char_id())
+        return err(5, "只有會長可改公告");
+    clan["notice"] = text ? text : "";
+    persist();
+    return ([ "ok": 1, "clan": clan ]);
+}
+
+// ---- bg 戰場（隊伍/計分/勝負/獎勵真紀錄）------------------------
+// 對局 match：([ "id":, "name":, "state": booking|reserved|
+//   running|finished, "map":, "teams": ([ team_id:
+//   ([ "members": ({char_id}), "score":, "x":, "y": ]) ]),
+//   "winner":, "reward_zeny":, "monsters": ({...}) ])
+// code: 1 場次不合法 2 已在場內 3 場次不存在 4 不在場內
+//       5 狀態不允許 6 無待領獎勵 7 提領超上限
+
+mapping bg_query(string bg_id) {
+    ensure_state();
+    return bg_matches[bg_id];
+}
+
+mapping bg_ensure(string bg_id, string name) {
+    ensure_state();
+    if (!bg_matches[bg_id])
+        bg_matches[bg_id] = ([
+            "id": bg_id, "name": name ? name : bg_id,
+            "state": "booking", "map": "", "teams": ([]),
+            "winner": 0, "reward_zeny": 10000,
+            "monsters": ({}), "created": time() ]);
+    return bg_matches[bg_id];
+}
+
+mapping bg_team(mapping match, int team_id) {
+    if (!match["teams"][team_id])
+        match["teams"][team_id] = ([ "members": ({}),
+            "score": 0, "x": 0, "y": 0 ]);
+    return match["teams"][team_id];
+}
+
+int bg_team_of(string bg_id, int char_id) {
+    mapping match = bg_query(bg_id);
+    if (!match) return 0;
+    foreach (mixed team_id in keys(match["teams"]))
+        if (member_array(char_id,
+                match["teams"][team_id]["members"]) >= 0)
+            return team_id;
+    return 0;
+}
+
+// 預約場次（bg_reserve 形狀）：登記地圖與獎勵，狀態 reserved。
+mapping bg_reserve(string bg_id, string map, int reward_zeny) {
+    mapping match = bg_ensure(bg_id, bg_id);
+    match["map"] = map ? map : "";
+    if (reward_zeny > 0) match["reward_zeny"] = reward_zeny;
+    if (match["state"] == "booking") match["state"] = "reserved";
+    persist();
+    return ([ "ok": 1, "match": match ]);
+}
+
+// 報名加入隊伍（team 0 = 自動配平人少隊，1/2 指定）。
+mapping bg_book(object player, string bg_id, int team_id) {
+    mapping match = bg_ensure(bg_id, bg_id);
+    if (match["state"] == "finished")
+        return err(5, "場次已結束");
+    int char_id = player->query_char_id();
+    if (bg_team_of(bg_id, char_id)) return err(2, "已在場內");
+    if (team_id <= 0) {
+        int n1 = sizeof(bg_team(match, 1)["members"]);
+        int n2 = sizeof(bg_team(match, 2)["members"]);
+        team_id = n1 <= n2 ? 1 : 2;
+    }
+    bg_team(match, team_id)["members"] += ({ char_id });
+    persist();
+    return ([ "ok": 1, "team": team_id, "match": match ]);
+}
+
+mapping bg_leave(object player, string bg_id) {
+    mapping match = bg_query(bg_id);
+    if (!match) return err(3, "場次不存在");
+    int char_id = player->query_char_id();
+    int team_id = bg_team_of(bg_id, char_id);
+    if (!team_id) return err(4, "不在場內");
+    mixed *left = ({});
+    foreach (mixed m in match["teams"][team_id]["members"])
+        if (m != char_id) left += ({ m });
+    match["teams"][team_id]["members"] = left;
+    persist();
+    return ([ "ok": 1, "team": team_id, "match": match ]);
+}
+
+// 取消預約（bg_unbook）：booking/reserved -> 清空隊伍回 booking。
+mapping bg_unbook(string bg_id) {
+    mapping match = bg_query(bg_id);
+    if (!match) return err(3, "場次不存在");
+    match["teams"] = ([]);
+    match["state"] = "booking";
+    match["winner"] = 0;
+    persist();
+    return ([ "ok": 1, "match": match ]);
+}
+
+mapping bg_team_setxy(string bg_id, int team_id, int x, int y) {
+    mapping match = bg_ensure(bg_id, bg_id);
+    mapping team = bg_team(match, team_id);
+    team["x"] = x; team["y"] = y;
+    persist();
+    return ([ "ok": 1, "team": team ]);
+}
+
+// 計分（bg_updatescore 形狀）：set_score >= 0 設絕對分，
+// 否則 delta 累加。開賽狀態自動轉 running。
+mapping bg_updatescore(string bg_id, int team_id,
+                       int set_score, int delta) {
+    mapping match = bg_query(bg_id);
+    if (!match) return err(3, "場次不存在");
+    if (match["state"] == "finished")
+        return err(5, "場次已結束");
+    mapping team = bg_team(match, team_id);
+    team["score"] = set_score >= 0 ? set_score
+                                   : team["score"] + delta;
+    if (team["score"] < 0) team["score"] = 0;
+    match["state"] = "running";
+    persist();
+    return ([ "ok": 1, "team": team_id,
+              "score": team["score"], "match": match ]);
+}
+
+// 戰場怪登記形狀（bg_monster）：紀錄召喚意圖，無實體 AI。
+mapping bg_monster(string bg_id, mixed mob_ref, int count) {
+    mapping match = bg_ensure(bg_id, bg_id);
+    match["monsters"] += ({ ([ "mob": mob_ref,
+        "count": count > 0 ? count : 1, "at": time() ]) });
+    persist();
+    return ([ "ok": 1, "monsters": match["monsters"] ]);
+}
+
+// 結束場次：高分隊勝（平手 winner 0），勝隊全員待領獎勵
+// 入帳 bg_rewards（claim 才發 zeny，離線不遺失）。
+mapping bg_finish(string bg_id) {
+    mapping match = bg_query(bg_id);
+    if (!match) return err(3, "場次不存在");
+    if (match["state"] == "finished")
+        return err(5, "場次已結束");
+    int best_team = 0, best_score = -1, tie = 0;
+    foreach (mixed team_id in keys(match["teams"])) {
+        int score = match["teams"][team_id]["score"];
+        if (score > best_score) {
+            best_score = score; best_team = team_id; tie = 0;
+        } else if (score == best_score) tie = 1;
+    }
+    match["winner"] = tie ? 0 : best_team;
+    match["state"] = "finished";
+    if (match["winner"])
+        foreach (mixed m in
+                 match["teams"][match["winner"]]["members"])
+            bg_rewards[m] = (bg_rewards[m] ? bg_rewards[m] : 0) +
+                            match["reward_zeny"];
+    persist();
+    return ([ "ok": 1, "winner": match["winner"],
+              "match": match ]);
+}
+
+// 銷毀場次（bg_destroy）：未結束先結算勝負獎勵再移除。
+mapping bg_destroy(string bg_id) {
+    mapping match = bg_query(bg_id);
+    if (!match) return err(3, "場次不存在");
+    mapping r = match["state"] == "finished"
+        ? ([ "ok": 1, "winner": match["winner"] ])
+        : bg_finish(bg_id);
+    map_delete(bg_matches, bg_id);
+    persist();
+    r["destroyed"] = 1;
+    return r;
+}
+
+// 逃兵（bg_desert）：離場 + 紀錄次數（懲罰規則留 LPC 設定，
+// 本骨架只真紀錄不扣分）。
+mapping bg_desert(object player, string bg_id) {
+    mapping r = bg_leave(player, bg_id);
+    if (!r["ok"]) return r;
+    mapping vars = player->query_script_vars();
+    vars["__bg_desert"] = (vars["__bg_desert"]
+        ? vars["__bg_desert"] : 0) + 1;
+    r["desert_count"] = vars["__bg_desert"];
+    return r;
+}
+
+int bg_reward_of(int char_id) {
+    ensure_state();
+    return bg_rewards[char_id] ? bg_rewards[char_id] : 0;
+}
+
+mapping bg_claim_reward(object player) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    int amount = bg_reward_of(char_id);
+    if (!amount) return err(6, "無待領戰場獎勵");
+    if (player->query_zeny() + amount > bc()->query("max_zeny"))
+        return err(7, "領取後超過 zeny 持有上限");
+    map_delete(bg_rewards, char_id);
+    player->gain_zeny(amount);
+    persist();
+    return ([ "ok": 1, "amount": amount,
+              "zeny": player->query_zeny() ]);
+}
+
+// bg_get_data 形狀：type 1 隊伍人數 2 分數 3 勝隊
+// 4 狀態碼（booking0/reserved1/running2/finished3）。
+int bg_get_data(string bg_id, int team_id, int type) {
+    mapping match = bg_query(bg_id);
+    if (!match) return 0;
+    if (type == 3) return match["winner"];
+    if (type == 4)
+        return match["state"] == "reserved" ? 1
+             : match["state"] == "running" ? 2
+             : match["state"] == "finished" ? 3 : 0;
+    mapping team = match["teams"][team_id];
+    if (!team) return 0;
+    return type == 2 ? team["score"] : sizeof(team["members"]);
+}
+
+// ---- 傭兵（召喚紀錄/忠誠/技能形狀）------------------------------
+// code: 1 類型不合法 2 已有傭兵 3 無傭兵
+
+mapping mercenary_types() {
+    return ([
+        "archer": ([ "class": 6017, "name": "弓箭傭兵",
+                     "skills": ({ "MA_DOUBLE", "MA_SHOWER" }) ]),
+        "swordman": ([ "class": 6018, "name": "劍士傭兵",
+                       "skills": ({ "MS_BASH", "MS_MAGNUM" }) ]),
+        "spearman": ([ "class": 6019, "name": "槍兵傭兵",
+                       "skills": ({ "ML_PIERCE", "ML_SPIRALPIERCE" }) ]),
+        6017: "archer", 6018: "swordman", 6019: "spearman",
+    ]);
+}
+
+mapping mercenary_of(int char_id) {
+    ensure_state();
+    mapping merc = mercenaries[char_id];
+    if (merc && merc["expires"] && merc["expires"] <= time()) {
+        map_delete(mercenaries, char_id);
+        persist();
+        return 0;
+    }
+    return merc;
+}
+
+mapping mercenary_create(object player, mixed type_ref,
+                         int level, int duration_sec) {
+    ensure_state();
+    mapping types = mercenary_types();
+    string type = intp(type_ref) ? types[type_ref]
+                                 : lower_case("" + type_ref);
+    if (!type || !mapp(types[type]))
+        return err(1, "傭兵類型不合法");
+    int char_id = player->query_char_id();
+    if (mercenary_of(char_id)) return err(2, "已有傭兵");
+    if (level <= 0) level = player->query_level();
+    mapping def = types[type];
+    mercenaries[char_id] = ([
+        "entity_id": next_entity_id++, "type": type,
+        "class": def["class"], "name": def["name"],
+        "level": level, "faith": 0,
+        "hp": 500 + level * 50, "max_hp": 500 + level * 50,
+        "skills": def["skills"], "owner": char_id,
+        "created": time(),
+        "expires": duration_sec > 0 ? time() + duration_sec : 0 ]);
+    persist();
+    return ([ "ok": 1, "mercenary": mercenaries[char_id] ]);
+}
+
+mapping mercenary_delete(object player) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    if (!mercenary_of(char_id)) return err(3, "無傭兵");
+    map_delete(mercenaries, char_id);
+    persist();
+    return ([ "ok": 1 ]);
+}
+
+// faith（忠誠）0..1000 clamp 真紀錄。
+int mercenary_get_faith(int char_id) {
+    mapping merc = mercenary_of(char_id);
+    return merc ? merc["faith"] : 0;
+}
+mapping mercenary_set_faith(object player, int faith) {
+    mapping merc = mercenary_of(player->query_char_id());
+    if (!merc) return err(3, "無傭兵");
+    merc["faith"] = faith < 0 ? 0 : faith > 1000 ? 1000 : faith;
+    persist();
+    return ([ "ok": 1, "faith": merc["faith"] ]);
+}
+
+// getmercinfo 形狀：type 0 entity_id 1 class 2 level
+// 3 hp 4 max_hp 5 faith 6 到期時間；無傭兵回 0。
+int mercenary_info(int char_id, int type) {
+    mapping merc = mercenary_of(char_id);
+    if (!merc) return 0;
+    switch (type) {
+        case 1: return merc["class"];
+        case 2: return merc["level"];
+        case 3: return merc["hp"];
+        case 4: return merc["max_hp"];
+        case 5: return merc["faith"];
+        case 6: return merc["expires"];
+        default: return merc["entity_id"];
+    }
+}
+
+// ---- item_reform（材料+zeny 全驗證後改造真結算）-----------------
+// 改造等級寫入實例 options（id 9001，value=等級，上限 10）；
+// code: 1 參數不合法 2 未知物品 3 無此裝備實例 4 材料不足
+//       5 zeny 不足 6 已達改造上限/options 已滿
+
+int reform_level_of(mapping inst) {
+    if (!inst || !arrayp(inst["options"])) return 0;
+    foreach (mixed o in inst["options"])
+        if (o["id"] == 9001) return o["value"];
+    return 0;
+}
+
+mapping item_reform(object player, mixed item_ref,
+                    mixed material_ref, int material_count,
+                    int zeny_cost) {
+    ensure_state();
+    if (!player || material_count < 0 || zeny_cost < 0)
+        return err(1, "改造參數不合法");
+    mapping item = intp(item_ref) ? item_d()->query_item(item_ref)
+                                  : item_d()->query_by_aegis(item_ref);
+    if (!item) return err(2, "未知物品");
+    mixed *insts = player->instances_of(item["aegis"]);
+    if (!sizeof(insts)) return err(3, "無此裝備實例");
+    mapping inst = insts[0];
+    int level = reform_level_of(inst);
+    if (level >= 10) return err(6, "已達改造上限");
+    mixed *options = arrayp(inst["options"]) ? inst["options"] : ({});
+    if (!level && sizeof(options) >= 5)
+        return err(6, "裝備 options 已滿");
+    mapping material = 0;
+    if (material_ref) {
+        material = intp(material_ref)
+            ? item_d()->query_item(material_ref)
+            : item_d()->query_by_aegis(material_ref);
+        if (!material) return err(2, "未知材料");
+        if (player->query_item_count(material["aegis"]) <
+            material_count)
+            return err(4, "材料不足");
+    }
+    if (player->query_zeny() < zeny_cost)
+        return err(5, "zeny 不足");
+    // 全驗證通過才扣材料/zeny 並寫入改造等級
+    if (material && material_count)
+        player->add_item(material["aegis"], -material_count);
+    if (zeny_cost) player->spend_zeny(zeny_cost);
+    mixed *new_options = ({});
+    int replaced = 0;
+    foreach (mixed o in options) {
+        if (o["id"] == 9001) {
+            new_options += ({ ([ "id": 9001,
+                "value": level + 1, "param": 0 ]) });
+            replaced = 1;
+        } else new_options += ({ o });
+    }
+    if (!replaced)
+        new_options += ({ ([ "id": 9001,
+            "value": level + 1, "param": 0 ]) });
+    player->update_instance(inst["uid"],
+                            ([ "options": new_options ]));
+    return ([ "ok": 1, "aegis": item["aegis"],
+              "uid": inst["uid"], "level": level + 1,
+              "zeny": player->query_zeny() ]);
+}
+
+// ---- query_sql（白名單 + 參數綁定，禁止拼接注入）----------------
+// 允許形狀：SELECT col[,col...] FROM table
+//           [WHERE col = ? [AND col = ? ...]]
+// 表/欄位須在 sql_whitelist；值只能以 ? 綁定（params 陣列），
+// SQL 文字內出現字串字面值/;/註解/OR/UNION/JOIN/INSERT 等
+// 一律拒絕——注入字串只會被當綁定值比對，永遠不執行。
+// code: 1 語法/形狀拒絕 2 表不在白名單 3 欄位不在白名單
+//       4 參數數量不符
+
+mapping sql_whitelist() {
+    return ([
+        "bank": ({ "account_id", "balance" }),
+        "cash_points": ({ "account_id", "points" }),
+        "clan": ({ "id", "name", "leader", "members" }),
+        "cashshop": ({ "aegis", "points", "zeny" }),
+        "bg_match": ({ "id", "name", "state", "winner" }),
+        "custom": ({ "key", "value", "owner" }),
+    ]);
+}
+
+// 自訂列登記（LPC API，欄位白名單驗證後入 journal store）。
+mapping sql_insert_row(string table, mapping row) {
+    ensure_state();
+    mixed *cols = sql_whitelist()[table];
+    if (!cols) return err(2, "表不在白名單 " + table);
+    foreach (mixed k in keys(row))
+        if (member_array(k, cols) < 0)
+            return err(3, "欄位不在白名單 " + k);
+    if (!arrayp(sql_rows[table])) sql_rows[table] = ({});
+    sql_rows[table] += ({ row });
+    persist();
+    return ([ "ok": 1, "rows": sizeof(sql_rows[table]) ]);
+}
+
+mixed *sql_source_rows(string table) {
+    ensure_state();
+    mixed *rows = ({});
+    if (table == "bank")
+        foreach (mixed acct in keys(bank_balance))
+            rows += ({ ([ "account_id": acct,
+                          "balance": bank_balance[acct] ]) });
+    else if (table == "cash_points")
+        foreach (mixed acct in keys(cash_points))
+            rows += ({ ([ "account_id": acct,
+                          "points": cash_points[acct] ]) });
+    else if (table == "clan")
+        foreach (mixed id in keys(clans))
+            rows += ({ ([ "id": id, "name": clans[id]["name"],
+                          "leader": clans[id]["leader"],
+                          "members": sizeof(clans[id]["members"]) ]) });
+    else if (table == "cashshop") {
+        mapping cat = cashshop_catalog();
+        foreach (mixed aegis in keys(cat))
+            rows += ({ ([ "aegis": aegis,
+                          "points": cat[aegis]["points"],
+                          "zeny": cat[aegis]["zeny"] ]) });
+    } else if (table == "bg_match")
+        foreach (mixed id in keys(bg_matches))
+            rows += ({ ([ "id": id,
+                          "name": bg_matches[id]["name"],
+                          "state": bg_matches[id]["state"],
+                          "winner": bg_matches[id]["winner"] ]) });
+    if (arrayp(sql_rows[table])) rows += sql_rows[table];
+    return rows;
+}
+
+string sql_trim(string s) {
+    while (sizeof(s) && (s[0] == 32 || s[0] == 9)) s = s[1..];
+    while (sizeof(s) && (s[sizeof(s) - 1] == 32 ||
+           s[sizeof(s) - 1] == 9)) s = s[0..sizeof(s) - 2];
+    return s;
+}
+
+// 回 ([ "ok":1, "rows": ({ mapping, ... }) ]) 或 err。
+mapping query_sql(string sql, mixed *params) {
+    ensure_state();
+    if (!sql || sql == "") return err(1, "query_sql: 空查詢");
+    if (!arrayp(params)) params = ({});
+    string low = lower_case(sql);
+    // 注入形狀全拒：字串字面值/分號/註解/危險關鍵字
+    foreach (mixed bad in ({ "'", "\"", ";", "--", "/*", "*/",
+            " union ", " join ", " or ", " insert ", " update ",
+            " delete ", " drop ", " alter ", " create ",
+            " grant ", " into ", " values ", " like ",
+            " order ", " group ", " limit ", "(", ")" }))
+        if (strsrch(low, bad) >= 0)
+            return err(1, "query_sql: 拒絕非白名單形狀（" +
+                          bad + "）；值請以 ? 參數綁定");
+    mixed *words = explode(sql_trim(low), " ");
+    mixed *tokens = ({});
+    foreach (mixed w in words) if (w != "") tokens += ({ w });
+    if (sizeof(tokens) < 4 || tokens[0] != "select")
+        return err(1, "query_sql: 只允許 SELECT");
+    // SELECT col,col FROM table [WHERE col = ? [AND ...]]
+    int from_at = member_array("from", tokens);
+    if (from_at < 2 || from_at + 1 >= sizeof(tokens))
+        return err(1, "query_sql: 缺 FROM/表名");
+    string table = tokens[from_at + 1];
+    mixed *cols = sql_whitelist()[table];
+    if (!cols) return err(2, "query_sql: 表不在白名單 " + table);
+    string col_text = "";
+    for (int i = 1; i < from_at; i++) col_text += tokens[i];
+    mixed *want_cols = explode(col_text, ",");
+    foreach (mixed c in want_cols)
+        if (member_array(c, cols) < 0)
+            return err(3, "query_sql: 欄位不在白名單 " + c);
+    // WHERE 條件：col = ? 以 AND 串接
+    mixed *conds = ({});   // ({ ({ col, param_index }), ... })
+    int ti = from_at + 2;
+    if (ti < sizeof(tokens)) {
+        if (tokens[ti] != "where")
+            return err(1, "query_sql: FROM 後只允許 WHERE");
+        ti++;
+        while (ti < sizeof(tokens)) {
+            if (ti + 2 >= sizeof(tokens) || tokens[ti + 1] != "=" ||
+                tokens[ti + 2] != "?")
+                return err(1, "query_sql: 條件須為 col = ?" +
+                              "（參數綁定）");
+            if (member_array(tokens[ti], cols) < 0)
+                return err(3, "query_sql: 欄位不在白名單 " +
+                              tokens[ti]);
+            conds += ({ ({ tokens[ti], sizeof(conds) }) });
+            ti += 3;
+            if (ti < sizeof(tokens)) {
+                if (tokens[ti] != "and")
+                    return err(1, "query_sql: 條件只允許 AND 串接");
+                ti++;
+                if (ti >= sizeof(tokens))
+                    return err(1, "query_sql: AND 後缺條件");
+            }
+        }
+    }
+    if (sizeof(params) != sizeof(conds))
+        return err(4, "query_sql: 參數數量不符（需 " +
+                      sizeof(conds) + "）");
+    mixed *out = ({});
+    foreach (mixed row in sql_source_rows(table)) {
+        int match = 1;
+        foreach (mixed cond in conds) {
+            mixed bound = params[cond[1]];
+            // 綁定值只做相等比對（型別寬鬆：數字字串對 int）
+            if (!(row[cond[0]] == bound ||
+                  ("" + row[cond[0]]) == ("" + bound)))
+                match = 0;
+        }
+        if (!match) continue;
+        mapping rec = ([]);
+        foreach (mixed c in want_cols) rec[c] = row[c];
+        out += ({ rec });
+    }
+    return ([ "ok": 1, "rows": out, "table": table ]);
+}
+
+// escape_sql 形狀（相容舊 script）：跳脫引號/反斜線；
+// 本專案建議改用 ? 綁定，escape 不作為安全邊界。
+string escape_sql(string s) {
+    string out = "";
+    for (int i = 0; i < sizeof(s); i++) {
+        if (s[i] == 39 || s[i] == 92) out += "\\";
+        out += s[i..i];
+    }
+    return out;
+}
+
+// ---- achievement 骨架（進度/完成真紀錄）--------------------------
+
+mapping achievement_record(int char_id, mixed ach_id) {
+    ensure_state();
+    mapping mine = achievements[char_id];
+    return mine ? mine[ach_id] : 0;
+}
+mapping achievement_update(object player, mixed ach_id,
+                           int progress, int goal) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    if (!mapp(achievements[char_id]))
+        achievements[char_id] = ([]);
+    mapping rec = achievements[char_id][ach_id];
+    if (!rec) rec = ([ "id": ach_id, "progress": 0,
+                       "goal": goal > 0 ? goal : 1,
+                       "complete": 0 ]);
+    if (goal > 0) rec["goal"] = goal;
+    rec["progress"] = progress;
+    rec["complete"] = progress >= rec["goal"] ? 1 : 0;
+    rec["updated"] = time();
+    achievements[char_id][ach_id] = rec;
+    persist();
+    return ([ "ok": 1, "achievement": rec ]);
+}
+mapping achievement_complete(object player, mixed ach_id) {
+    mapping rec = achievement_record(player->query_char_id(),
+                                     ach_id);
+    int goal = rec ? rec["goal"] : 1;
+    return achievement_update(player, ach_id, goal, goal);
+}
+int achievement_exists(int char_id, mixed ach_id) {
+    return achievement_record(char_id, ach_id) ? 1 : 0;
+}
+
+// ---- booking 骨架（預約登記/查詢/取消，無配對引擎）--------------
+
+mapping booking_create(object player, string map, int party_id) {
+    ensure_state();
+    int id = next_booking_id++;
+    bookings[id] = ([ "id": id,
+        "char_id": player->query_char_id(),
+        "name": player->query_name(), "map": map ? map : "",
+        "party_id": party_id, "created": time(),
+        "state": "waiting" ]);
+    persist();
+    return ([ "ok": 1, "booking": bookings[id] ]);
+}
+mixed *booking_list(string map) {
+    ensure_state();
+    mixed *out = ({});
+    foreach (mixed id in keys(bookings))
+        if (!map || map == "" || bookings[id]["map"] == map)
+            out += ({ bookings[id] });
+    return out;
+}
+mapping booking_cancel(object player, int booking_id) {
+    ensure_state();
+    mapping rec = bookings[booking_id];
+    if (!rec) return err(1, "預約不存在");
+    if (rec["char_id"] != player->query_char_id())
+        return err(2, "只能取消自己的預約");
+    map_delete(bookings, booking_id);
+    persist();
+    return ([ "ok": 1 ]);
+}
+
+// ---- searchstore 骨架（查 trade_d 線上攤位真資料）----------------
+// keyword 比對物品 aegis/顯示名子字串（大小寫不敏感）；
+// 回 ({ ([ seller, name, title, map, x, y, aegis, count,
+//          price ]), ... })。
+
+mixed *search_stores(string keyword) {
+    mixed *out = ({});
+    string needle = lower_case(keyword ? keyword : "");
+    object td = load_object("/adm/daemons/trade_d");
+    foreach (mixed shop in td->query_shops())
+        foreach (mixed e in shop["items"]) {
+            mapping item = item_d()->query_by_aegis(e["aegis"]);
+            string hay = lower_case(e["aegis"] + " " +
+                (item ? item["name"] : ""));
+            if (needle != "" && strsrch(hay, needle) < 0)
+                continue;
+            out += ({ ([ "seller": shop["seller"],
+                "name": shop["name"], "title": shop["title"],
+                "map": shop["map"], "x": shop["x"],
+                "y": shop["y"], "aegis": e["aegis"],
+                "count": e["count"], "price": e["price"] ]) });
+        }
+    return out;
+}
+
+// ---- stylist 骨架（外觀欄位真紀錄+扣款，無 client 同步）----------
+// 欄位 field：hair / hair_color / body / headgear_look；
+// code: 1 欄位不合法 2 zeny 不足
+
+mapping style_of(int char_id) {
+    ensure_state();
+    if (!mapp(styles[char_id]))
+        styles[char_id] = ([ "hair": 1, "hair_color": 0,
+                             "body": 0, "headgear_look": 0 ]);
+    return styles[char_id];
+}
+mapping stylist_set(object player, string field, int value,
+                    int zeny_cost) {
+    ensure_state();
+    if (member_array(field, ({ "hair", "hair_color", "body",
+            "headgear_look" })) < 0)
+        return err(1, "stylist 欄位不合法 " + field);
+    if (zeny_cost < 0) return err(1, "stylist 費用不合法");
+    if (player->query_zeny() < zeny_cost)
+        return err(2, "zeny 不足");
+    if (zeny_cost) player->spend_zeny(zeny_cost);
+    mapping style = style_of(player->query_char_id());
+    style[field] = value;
+    persist();
+    return ([ "ok": 1, "style": style,
+              "zeny": player->query_zeny() ]);
+}
+
+// ---- emotion_pack 骨架（擁有/使用真紀錄，視覺 no-op）-------------
+
+mixed *emotion_packs_of(int char_id) {
+    ensure_state();
+    return arrayp(emotion_packs[char_id])
+        ? emotion_packs[char_id] : ({});
+}
+mapping emotion_pack_grant(object player, string pack) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    if (!pack || pack == "") return err(1, "表情包名稱不合法");
+    if (member_array(pack, emotion_packs_of(char_id)) >= 0)
+        return ([ "ok": 1, "already": 1,
+                  "packs": emotion_packs_of(char_id) ]);
+    emotion_packs[char_id] = emotion_packs_of(char_id) + ({ pack });
+    persist();
+    return ([ "ok": 1, "packs": emotion_packs[char_id] ]);
+}
+int emotion_pack_has(int char_id, string pack) {
+    return member_array(pack, emotion_packs_of(char_id)) >= 0
+        ? 1 : 0;
+}
+// 使用：須已擁有才紀錄 last_emotion（client 表情動畫
+// 未建模，明確視覺 no-op）。
+mapping emotion_pack_use(object player, string pack) {
+    ensure_state();
+    int char_id = player->query_char_id();
+    if (!emotion_pack_has(char_id, pack))
+        return err(2, "未擁有此表情包");
+    last_emotion[char_id] = pack;
+    persist();
+    return ([ "ok": 1, "pack": pack, "visual": "no-op" ]);
+}

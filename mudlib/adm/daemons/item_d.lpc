@@ -1,0 +1,2196 @@
+// 物品資料庫 daemon：匯入 rAthena item_db（YAML 或舊 txt CSV）
+// 經 driver 的 generic parser；下方欄位對映是唯一
+// 遊戲專屬部分，放在 LPC。
+//
+// 使用的 rAthena YAML 欄位：Id、AegisName、Name、Type、SubType、Buy、Sell、
+// Weight, Attack, MagicAttack, Defense, Range, Slots, Locations, Jobs,
+// Classes, Gender, EquipLevelMin, EquipLevelMax, Refineable, View,
+// AliasName, WeaponLevel, ArmorLevel, Flags, Delay, Stack, Trade
+// （限制/metadata 欄位保留供查詢——getiteminfo 與
+// shop/trade 檢查會讀它們；見 normalize）、Script（原樣
+// 保留；script_d 為消耗品執行它）、EquipScript /
+// UnEquipScript（script_d 在裝備/卸下時執行；bonus 宣告
+// 逐 slot 收集並在下方彙總）。
+// 預設值依 rAthena：Sell 預設為 Buy/2，Buy 為 Sell*2。
+//
+// 裝備規則也在此（LPC 設定）：物品適合哪個 slot
+// （Locations 優先，下方 Type/SubType 備援）、
+// 裝備限制（Jobs/Classes/Gender/EquipLevelMin/Max，在
+// equip() 檢查、彙總 bonus 時再查，讓職業變更結束
+// 現已受限物品的 bonus），以及戰鬥公式讀的
+// attack/defense/max_hp bonus 彙總。穿著狀態本身屬於
+// feature/inventory。
+//
+// 逐件裝備實例（段1）：每件 Weapon/Armor 為獨立實例（uid/
+// item_id/refine/cards/options/broken/bound/expire，形狀見
+// feature/inventory），消耗品/卡片/彈藥維持堆疊。背包/倉庫/
+// 地面掉落/商店/任務獎勵（script getitem）/穿脫/精煉/鑲卡
+// 全走實例，舊存檔自動遷移。精煉 +0..+20（refine_config
+// LPC 設定：成功率/降級/損壞/HD 保護/費用/加成），卡片
+// EquipScript 以 bonus-only 收集併入欄位 bonus。綁定與
+// Trade 限制的交易檢查介面：check_transfer / can_trade_
+// instance（段2 交易直接用，見該函式註解）。
+//
+// 限制形狀註記（rAthena 相容，形狀近似處誠實註明）：
+//   Jobs:    {Swordman: true} 對映表 / [Swordman, Knight] 清單 /
+//            "Swordman" 或逗號字串皆可；值可為職業名（Swordman、
+//            Swordsman、Job_Knight、繁中名）、職業 id（7 或 "7"）、
+//            或 All。比照 rAthena，列一轉職業時其二轉亦可裝備
+//            （Knight 可裝 Jobs:{Swordman} 的劍），列初心者則
+//            全職業可裝（parent 鏈）。空 Jobs = 不限。
+//   Classes: {Normal: true} / [Upper] / "Baby" 等形狀同 Jobs；
+//            Normal/Upper/Baby/All。角色 char_class 由職業
+//            class_type 推導（進階系 Upper、養子系 Baby，見
+//            std/char/job_d）；空 Classes = 不限。Jobs 比對另含
+//            base_job 對映（騎士領主可裝 Jobs:{Knight}，見
+//            can_equip 註解的近似說明）。
+//   Gender:  Female / Male / Both（或 All）；空 = 不限。角色
+//            gender 預設 male，舊存檔相容見 std/char。
+//   EquipLevelMin/Max: base level 門檻，0 或缺 = 該側不限。
+
+mapping by_id;      // item id -> 正規化 item 對映表
+mapping by_aegis;   // AegisName -> 正規化 item 對映表
+nosave mapping conf_maps;   // .conf 對映表快取（逐列重建太貴）
+nosave object instance_holder;   // 實例正規化借用（feature/inventory）
+
+void create() {
+    by_id = ([]);
+    by_aegis = ([]);
+}
+
+object resource_d() { return load_object("/adm/daemons/resource_d"); }
+
+// rAthena Locations 是寫成 YAML 對映表的集合
+// （Right_Hand: true）；正規化為 ([ location: 1, ... ])，丟棄
+// false 條目。也接受名稱陣列。
+mapping normalize_locations(mixed raw) {
+    mapping out = ([]);
+    if (mapp(raw))
+        foreach (mixed loc in keys(raw))
+            if (raw[loc]) out[loc] = 1;
+    else if (arrayp(raw))
+        foreach (mixed loc in raw)
+            if (stringp(loc) && loc != "") out[loc] = 1;
+    return out;
+}
+
+// Jobs/Classes 這類「集合」欄位的正規化：mapping（{Name: true}，
+// false 項丟棄）/ 陣列（[Name, id, ...]）/ 字串（單名或逗號分隔）
+// 一律收成 ([ "Name": 1, ... ])；數字 id 收成字串鍵（"7"），
+// 檢查端同時比對職業名與 id 字串。空/缺欄位回空 mapping = 不限。
+mapping normalize_set(mixed raw) {
+    mapping out = ([]);
+    if (mapp(raw)) {
+        foreach (mixed key in keys(raw))
+            if (raw[key]) out["" + key] = 1;
+    } else if (arrayp(raw)) {
+        foreach (mixed v in raw)
+            if (stringp(v) && v != "") out[v] = 1;
+            else if (intp(v)) out["" + v] = 1;
+    } else if (stringp(raw) && raw != "") {
+        foreach (mixed v in explode(raw, ","))
+            if (v != "") out[v] = 1;
+    }
+    return out;
+}
+
+// Gender 欄位正規化成 "male" / "female" / ""（不限，含 Both/All）。
+string normalize_gender(mixed raw) {
+    if (!stringp(raw)) return "";
+    string g = lower_case(raw);
+    if (g == "male" || g == "m") return "male";
+    if (g == "female" || g == "f") return "female";
+    return "";
+}
+
+// Flags/Stack/Trade 這類子 mapping 保留原形（鍵值原樣，值以
+// int/str 保留）：查詢端（getiteminfo、商店 NoSell 檢查）讀
+// 個別鍵，不在此丟棄。非 mapping 回空 mapping。
+mapping normalize_submap(mixed raw) {
+    mapping out = ([]);
+    if (mapp(raw))
+        foreach (mixed key in keys(raw))
+            out["" + key] = raw[key];
+    return out;
+}
+
+mapping normalize(mapping row) {
+    object rd = resource_d();
+    int buy = rd->int_or(row, "Buy", 0);
+    int sell = rd->int_or(row, "Sell", 0);
+    if (!sell && buy) sell = buy / 2;
+    if (!buy && sell) buy = sell * 2;
+    return ([
+        "id": rd->int_or(row, "Id", 0),
+        "aegis": rd->str_or(row, "AegisName", ""),
+        "name": rd->str_or(row, "Name", ""),
+        "type": rd->str_or(row, "Type", "Etc"),
+        "sub_type": rd->str_or(row, "SubType", ""),
+        "buy": buy,
+        "sell": sell,
+        "weight": rd->int_or(row, "Weight", 0),
+        "attack": rd->int_or(row, "Attack", 0),
+        // MagicAttack 進裝備聚合 magic_attack（query_equip_bonus），
+        // 與 Attack 對稱；舊版丟棄使法杖魔攻只能靠 bonus bMatk
+        "magic_attack": rd->int_or(row, "MagicAttack", 0) + 0,
+        "defense": rd->int_or(row, "Defense", 0),
+        "range": rd->int_or(row, "Range", 0),
+        "slots": rd->int_or(row, "Slots", 0),
+        "locations": normalize_locations(row["Locations"]),
+        "jobs": normalize_set(row["Jobs"]),
+        "classes": normalize_set(row["Classes"]),
+        "gender": normalize_gender(row["Gender"]),
+        "equip_level_min": rd->int_or(row, "EquipLevelMin", 0) + 0,
+        "equip_level_max": rd->int_or(row, "EquipLevelMax", 0) + 0,
+        // Refineable 缺值依 rAthena 慣例：Weapon/Armor 預設可精煉，
+        // 其餘不可；顯式 true/false 優先。精煉系統本身未實作，
+        // 欄位保留供 getiteminfo/未來精煉查詢，不靜默丟棄。
+        "refineable": member_array("Refineable", keys(row)) >= 0
+            ? (row["Refineable"] ? 1 : 0)
+            : (rd->str_or(row, "Type", "") == "Weapon" ||
+               rd->str_or(row, "Type", "") == "Armor" ? 1 : 0),
+        // Gradable（裝備品階升級）：顯式 true 才可升階，
+        // 保留供品階系統查詢（結算未建模誠實保留）
+        "gradable": row["Gradable"] ? 1 : 0,
+        "view": rd->int_or(row, "View", 0) + 0,
+        "alias_name": rd->str_or(row, "AliasName", ""),
+        "weapon_level": rd->int_or(row, "WeaponLevel", 0) + 0,
+        "armor_level": rd->int_or(row, "ArmorLevel", 0) + 0,
+        // Flags（BuyingStore/NoConsume/DropEffect...）、Delay
+        // （Duration/Type 冷卻）、Stack（Amount/Inventory/Cart/
+        // Storage/Guild 堆疊上限）、Trade（NoDrop/NoTrade/NoSell/
+        // NoCart/NoStorage/NoGuildStorage/NoMail/NoAuction 限制）
+        // 原形保留；結算子集見 map_d 商店出售檢查與 COMPAT 文件，
+        // 其餘只供查詢、不假裝已結算。
+        "flags": normalize_submap(row["Flags"]),
+        "delay": normalize_submap(row["Delay"]),
+        "stack": normalize_submap(row["Stack"]),
+        "trade": normalize_submap(row["Trade"]),
+        "script": rd->str_or(row, "Script", ""),
+        "equip_script": rd->str_or(row, "EquipScript", ""),
+        "unequip_script": rd->str_or(row, "UnEquipScript", ""),
+    ]);
+}
+
+int add_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows) {
+        if (!mapp(row)) continue;
+        mapping item = normalize(row);
+        if (!item["id"]) continue;
+        by_id[item["id"]] = item;
+        if (item["aegis"] != "") by_aegis[item["aegis"]] = item;
+        // AliasName 別名解析：不覆蓋既有 AegisName 索引
+        if (item["alias_name"] != "" && !by_aegis[item["alias_name"]])
+            by_aegis[item["alias_name"]] = item;
+        n++;
+    }
+    return n;
+}
+
+// 載入 rAthena YAML item_db，遞迴跟隨 Footer Imports
+// （db/item_db.yml -> db/re/item_db.yml -> usable/equip/etc）。
+int load_yaml(string path) {
+    mapping doc = resource_d()->parse_db_yaml_file(path);
+    if (!doc) { write("[item_d] missing " + path + "\n"); return 0; }
+    int n = add_rows(doc["body"]);
+    if (sizeof(doc["files"]) > 1)
+        write("[item_d] " + path + ": " + n + " items from " +
+              sizeof(doc["files"]) + " files\n");
+    return n;
+}
+
+// ---- auriga / 舊 Athena txt item_db（位置式 CSV）---------------
+// 三種欄數相容（同一 translate_txt_row 翻成 rAthena YAML 形狀
+// 再餵 normalize()，同 Hercules translate_conf 慣例）：
+//   11 欄舊樣本：Id,AegisName,Name,Type,Buy,Sell,Weight,Attack,
+//     Defense,Range,Slots（data/item_db_sample.txt）
+//   21 欄 auriga：ID,Name,Jname,Type,Price,Sell,Weight,ATK,DEF,
+//     Range,Slot,Job,Gender,Loc,wLV,eLV,View,Refine,
+//     {UseScript},{EquipScript},{UnEquipScript}
+//   22 欄 auriga/eAthena 變體：Job 後多一欄 Upper，其餘同 21 欄
+//     （Gender/Loc/wLV/eLV/View/Refine/script 依序後移一欄）
+// 對映要點（誠實近似處註明）：
+//   Type 數字碼走 conf_type_map（Athena IT_* 數字形狀）；
+//   ATK 欄可為 "ATK:MATK"（冒號後為 MagicAttack）；
+//   Job 為位元遮罩（bit = 舊職業 id 0..20，見 txt_job_mask；
+//     0 與 4294967295 視為不限，bit>=21 的擴充職業保留為
+//     "JobBitN" 鍵不放行、待該職業落地）；
+//   Upper 遮罩 bit1 Normal/bit2 Upper/bit4 Baby、bit8/16/32
+//     為三轉變體併入對應類別（同 conf Upper 近似），0 = 不限；
+//   Gender 0 女/1 男/2 不限；Loc 為 EQP 位元遮罩（見
+//     txt_loc_mask）；wLV=WeaponLevel、eLV=EquipLevelMin、
+//     View、Refine（顯式 0/1 -> Refineable）；
+//   script 三欄去外層大括號後原樣保留（UseScript->Script，
+//     執行仍走 script_d，本檔不執行）。
+// CP932 日文內容不在此轉碼（匯入前轉 UTF-8，見 auriga 文件）。
+int txt_int(mixed v) {
+    if (intp(v)) return v;
+    if (stringp(v) && v != "") return to_int(v);
+    return 0;
+}
+string txt_str(mixed v) { return stringp(v) ? v : ""; }
+string txt_trim(string s) {
+    while (sizeof(s) && member_array(s[0..0],
+           ({ " ", "\t", "\r", "\n" })) >= 0)
+        s = s[1..];
+    while (sizeof(s) && member_array(s[sizeof(s) - 1..],
+           ({ " ", "\t", "\r", "\n" })) >= 0)
+        s = s[0..sizeof(s) - 2];
+    return s;
+}
+// { script } 欄去外層大括號（巢狀內層保留）；無括號原樣。
+string txt_script(mixed v) {
+    string s = txt_trim(txt_str(v));
+    if (sizeof(s) >= 2 && s[0..0] == "{" &&
+        s[sizeof(s) - 1..] == "}")
+        s = txt_trim(s[1..sizeof(s) - 2]);
+    return s;
+}
+// Job 位元遮罩 -> Jobs 集合（職業名鍵，can_equip parent 鏈
+// 比對）。bit 13 為騎乘形狀跳過不立名。
+mapping txt_job_mask(int mask) {
+    mapping out = ([]);
+    if (!mask || mask == 4294967295 || mask == -1) return out;
+    mixed *names = ({ "Novice", "Swordman", "Mage", "Archer",
+        "Acolyte", "Merchant", "Thief", "Knight", "Priest",
+        "Wizard", "Blacksmith", "Hunter", "Assassin", "",
+        "Crusader", "Monk", "Sage", "Rogue", "Alchemist",
+        "Bard", "Dancer" });
+    for (int bit = 0; bit < 32; bit++)
+        if (mask & (1 << bit))
+            out[bit < sizeof(names) && names[bit] != ""
+                ? names[bit] : "JobBit" + bit] = 1;
+    return out;
+}
+// Upper 遮罩 -> Classes 集合（近似說明見上）。
+mapping txt_upper_mask(int mask) {
+    mapping out = ([]);
+    if (!mask) return out;
+    if (mask & 1) out["Normal"] = 1;
+    if (mask & 2) out["Upper"] = 1;
+    if (mask & 4) out["Baby"] = 1;
+    if (mask & 8) out["Normal"] = 1;
+    if (mask & 16) out["Upper"] = 1;
+    if (mask & 32) out["Baby"] = 1;
+    // 三類全開 = 不限，不留限制集合
+    if (out["Normal"] && out["Upper"] && out["Baby"])
+        return ([]);
+    return out;
+}
+// Loc EQP 位元遮罩 -> Locations 集合（Athena equip 位元形狀）。
+mapping txt_loc_mask(int mask) {
+    mapping out = ([]);
+    mixed *locs = ({ ({ 1, "Head_Low" }), ({ 2, "Right_Hand" }),
+        ({ 4, "Garment" }), ({ 8, "Left_Accessory" }),
+        ({ 16, "Armor" }), ({ 32, "Left_Hand" }),
+        ({ 64, "Shoes" }), ({ 128, "Right_Accessory" }),
+        ({ 256, "Head_Top" }), ({ 512, "Head_Mid" }),
+        ({ 1024, "Costume_Head_Top" }),
+        ({ 2048, "Costume_Head_Mid" }),
+        ({ 4096, "Costume_Head_Low" }),
+        ({ 8192, "Costume_Garment" }),
+        ({ 32768, "Ammo" }) });
+    foreach (mixed pair in locs)
+        if (mask & pair[0]) out[pair[1]] = 1;
+    return out;
+}
+// 一列 txt（字串陣列，欄數 11/21/22）-> rAthena YAML 形狀
+// mapping；欄數不足 11 或 Id 非正回 0（呼叫端跳過計數外）。
+mapping translate_txt_row(mixed *row) {
+    if (!arrayp(row) || sizeof(row) < 11) return 0;
+    int id = txt_int(row[0]);
+    if (id <= 0) return 0;
+    mapping out = ([ "Id": id,
+        "AegisName": txt_trim(txt_str(row[1])),
+        "Name": txt_trim(txt_str(row[2])) != ""
+            ? txt_trim(txt_str(row[2]))
+            : txt_trim(txt_str(row[1])),
+        "Buy": txt_int(row[4]), "Sell": txt_int(row[5]),
+        "Weight": txt_int(row[6]),
+        "Defense": txt_int(row[8]), "Range": txt_int(row[9]),
+        "Slots": txt_int(row[10]) ]);
+    mapping types = conf_type_map();
+    if (types[txt_int(row[3])]) out["Type"] = types[txt_int(row[3])];
+    else if (stringp(row[3]) && types[txt_trim(row[3])])
+        out["Type"] = types[txt_trim(row[3])];
+    // ATK[:MATK]
+    mixed *atk = explode(txt_trim(txt_str(row[7])), ":");
+    out["Attack"] = txt_int(atk[0]);
+    if (sizeof(atk) > 1) out["MagicAttack"] = txt_int(atk[1]);
+    if (sizeof(row) < 21) return out;   // 11 欄舊樣本到此為止
+    int shift = sizeof(row) >= 22 ? 1 : 0;   // Upper 欄位移
+    mapping jobs = txt_job_mask(txt_int(row[11]));
+    if (sizeof(jobs)) out["Jobs"] = jobs;
+    if (shift) {
+        mapping classes = txt_upper_mask(txt_int(row[12]));
+        if (sizeof(classes)) out["Classes"] = classes;
+    }
+    int gender = txt_int(row[12 + shift]);
+    if (gender == 0) out["Gender"] = "Female";
+    else if (gender == 1) out["Gender"] = "Male";
+    mapping locations = txt_loc_mask(txt_int(row[13 + shift]));
+    if (sizeof(locations)) out["Locations"] = locations;
+    out["WeaponLevel"] = txt_int(row[14 + shift]);
+    out["EquipLevelMin"] = txt_int(row[15 + shift]);
+    out["View"] = txt_int(row[16 + shift]);
+    out["Refineable"] = txt_int(row[17 + shift]) ? 1 : 0;
+    out["Script"] = txt_script(row[18 + shift]);
+    out["EquipScript"] = txt_script(row[19 + shift]);
+    out["UnEquipScript"] = txt_script(row[20 + shift]);
+    return out;
+}
+int load_txt_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows) {
+        mapping translated = arrayp(row)
+            ? translate_txt_row(row) : 0;
+        if (translated) n += add_rows(({ translated }));
+    }
+    return n;
+}
+int load_txt(string path) {
+    string data = resource_d()->read_resource(path);
+    if (!data) { write("[item_d] missing " + path + "\n"); return 0; }
+    mixed *rows = mmorpg_parse_table(data, ([
+        "delimiter": ",",
+        "comment": "//",
+        // auriga/舊 txt 的 { script, 含逗號 } 欄位不被切開
+        // （driver 通用 nested_delimiters）
+        "nested_delimiters": "{}",
+    ]));
+    return load_txt_rows(rows);
+}
+
+// ---- Hercules .conf 形狀（雙相容第二輸入）--------------------------
+// translate_conf 把 Hercules item_db.conf 的一列翻成 rAthena
+// YAML 形狀再餵同一 normalize()：對映表是本遊戲的 LPC 設定，
+// driver 只給通用 libconfig 解析。未對映欄位（BindOnEquip/
+// Grade/ForceSerial/DropAnnounce/IgnoreDiscount 等）在此丟棄，
+// 覆蓋量化與誠實缺口見 docs/Hercules對照評估.md。
+mapping conf_type_map() {
+    if (conf_maps && conf_maps["conf_type_map"]) return conf_maps["conf_type_map"];
+    if (!conf_maps) conf_maps = ([]);
+    return conf_maps["conf_type_map"] = ([
+        "IT_HEALING": "Healing", "IT_USABLE": "Usable",
+        "IT_ETC": "Etc", "IT_WEAPON": "Weapon",
+        "IT_ARMOR": "Armor", "IT_CARD": "Card",
+        "IT_PETEGG": "PetEgg", "IT_PETARMOR": "PetArmor",
+        "IT_AMMO": "Ammo", "IT_DELAYCONSUME": "DelayConsume",
+        "IT_CASH": "Cash", "IT_SELECTPACKAGE": "Usable",
+        // 舊 item_db2.conf 的數字 Type（Athena 舊碼）
+        0: "Healing", 2: "Usable", 3: "Etc", 4: "Weapon",
+        5: "Armor", 6: "Card", 7: "PetEgg", 8: "PetArmor",
+        10: "Ammo", 11: "DelayConsume", 18: "Cash",
+    ]);
+}
+
+mapping conf_subtype_map() {
+    if (conf_maps && conf_maps["conf_subtype_map"]) return conf_maps["conf_subtype_map"];
+    if (!conf_maps) conf_maps = ([]);
+    return conf_maps["conf_subtype_map"] = ([
+        "W_DAGGER": "Dagger", "W_1HSWORD": "1hSword",
+        "W_2HSWORD": "2hSword", "W_1HSPEAR": "1hSpear",
+        "W_2HSPEAR": "2hSpear", "W_1HAXE": "1hAxe",
+        "W_2HAXE": "2hAxe", "W_MACE": "Mace",
+        "W_STAFF": "Staff", "W_2HSTAFF": "2hStaff",
+        "W_BOW": "Bow", "W_KNUCKLE": "Knuckle",
+        "W_MUSICAL": "Musical", "W_WHIP": "Whip",
+        "W_BOOK": "Book", "W_KATAR": "Katar",
+        "W_REVOLVER": "Revolver", "W_RIFLE": "Rifle",
+        "W_GATLING": "Gatling", "W_SHOTGUN": "Shotgun",
+        "W_GRENADE": "Grenade", "W_HUUMA": "Huuma",
+        "A_ARROW": "Arrow", "A_DAGGER": "Dagger",
+        "A_BULLET": "Bullet", "A_SHELL": "Shell",
+        "A_GRENADE": "Grenade", "A_SHURIKEN": "Shuriken",
+        "A_KUNAI": "Kunai", "A_CANNONBALL": "CannonBall",
+        "A_THROWWEAPON": "ThrowWeapon",
+    ]);
+}
+
+// EQP_* 位置碼 -> rAthena Locations 名。EQP_ARMS（雙手）與
+// EQP_HELM（頭三欄）展開成多欄，slot_priority 取一（骨架
+// 一物一 slot，同 YAML 路徑的近似）。EQP_ACC 左右皆可。
+mapping conf_loc_map() {
+    if (conf_maps && conf_maps["conf_loc_map"]) return conf_maps["conf_loc_map"];
+    if (!conf_maps) conf_maps = ([]);
+    return conf_maps["conf_loc_map"] = ([
+        "EQP_WEAPON": ({ "Right_Hand" }),
+        "EQP_SHIELD": ({ "Left_Hand" }),
+        "EQP_ARMS": ({ "Right_Hand", "Left_Hand" }),
+        "EQP_ARMOR": ({ "Armor" }),
+        "EQP_GARMENT": ({ "Garment" }),
+        "EQP_SHOES": ({ "Shoes" }),
+        "EQP_HEAD_TOP": ({ "Head_Top" }),
+        "EQP_HEAD_MID": ({ "Head_Mid" }),
+        "EQP_HEAD_LOW": ({ "Head_Low" }),
+        "EQP_HELM": ({ "Head_Top", "Head_Mid", "Head_Low" }),
+        "EQP_ACC": ({ "Right_Accessory", "Left_Accessory" }),
+        "EQP_ACC_R": ({ "Right_Accessory" }),
+        "EQP_ACC_L": ({ "Left_Accessory" }),
+        "EQP_AMMO": ({ "Ammo" }),
+        "EQP_COSTUME_HEAD_TOP": ({ "Costume_Head_Top" }),
+        "EQP_COSTUME_HEAD_MID": ({ "Costume_Head_Mid" }),
+        "EQP_COSTUME_HEAD_LOW": ({ "Costume_Head_Low" }),
+        "EQP_COSTUME_GARMENT": ({ "Costume_Garment" }),
+        "EQP_SHADOW_WEAPON": ({ "Shadow_Weapon" }),
+        "EQP_SHADOW_SHIELD": ({ "Shadow_Shield" }),
+        "EQP_SHADOW_ARMOR": ({ "Shadow_Armor" }),
+        "EQP_SHADOW_SHOES": ({ "Shadow_Shoes" }),
+        "EQP_SHADOW_GARMENT": ({ "Shadow_Garment" }),
+        "EQP_SHADOW_ACC_R": ({ "Shadow_Right_Accessory" }),
+        "EQP_SHADOW_ACC_L": ({ "Shadow_Left_Accessory" }),
+    ]);
+}
+
+mapping translate_conf(mapping row) {
+    mapping out = ([]);
+    foreach (mixed k in ({ "Id", "AegisName", "Name", "Buy",
+            "Sell", "Weight", "Range", "Slots", "Script" }))
+        if (member_array(k, keys(row)) >= 0) out[k] = row[k];
+    mapping types = conf_type_map();
+    if (types[row["Type"]]) out["Type"] = types[row["Type"]];
+    else if (stringp(row["Type"])) out["Type"] = row["Type"];
+    mapping subs = conf_subtype_map();
+    if (subs[row["Subtype"]]) out["SubType"] = subs[row["Subtype"]];
+    else if (stringp(row["Subtype"])) out["SubType"] = row["Subtype"];
+    if (intp(row["Atk"])) out["Attack"] = row["Atk"];
+    if (intp(row["Matk"])) out["MagicAttack"] = row["Matk"];
+    if (intp(row["Def"])) out["Defense"] = row["Def"];
+    if (mapp(row["Job"])) out["Jobs"] = row["Job"];
+    // Upper 遮罩 -> Classes：三轉變體併入對應 Normal/Upper/
+    // Baby（rAthena Classes 無三轉別；三轉限定靠 Jobs 表達，
+    // 近似處見文件）
+    mixed upper = row["Upper"];
+    if (stringp(upper)) upper = ({ upper });
+    if (arrayp(upper)) {
+        mapping classes = ([]);
+        mapping umap = ([ "ITEMUPPER_NORMAL": "Normal",
+            "ITEMUPPER_THIRD": "Normal",
+            "ITEMUPPER_UPPER": "Upper",
+            "ITEMUPPER_THIRDUPPER": "Upper",
+            "ITEMUPPER_BABY": "Baby",
+            "ITEMUPPER_THIRDBABY": "Baby",
+            "ITEMUPPER_ALL": "All" ]);
+        foreach (mixed u in upper)
+            if (umap[u]) classes[umap[u]] = 1;
+        if (sizeof(classes)) out["Classes"] = classes;
+    }
+    if (member_array("Gender", keys(row)) >= 0) {
+        mixed gender = row["Gender"];
+        if (gender == "SEX_MALE" || gender == 1)
+            out["Gender"] = "Male";
+        else if (gender == "SEX_FEMALE" || gender == 0)
+            out["Gender"] = "Female";
+    }
+    mixed loc = row["Loc"];
+    if (stringp(loc)) loc = ({ loc });
+    if (arrayp(loc)) {
+        mapping locations = ([]);
+        mapping lmap = conf_loc_map();
+        foreach (mixed l in loc)
+            if (arrayp(lmap[l]))
+                foreach (mixed name in lmap[l])
+                    locations[name] = 1;
+            else if (stringp(l)) locations[l] = 1;
+        if (sizeof(locations)) out["Locations"] = locations;
+    }
+    if (intp(row["WeaponLv"])) out["WeaponLevel"] = row["WeaponLv"];
+    if (intp(row["EquipLv"])) out["EquipLevelMin"] = row["EquipLv"];
+    else if (arrayp(row["EquipLv"]) && sizeof(row["EquipLv"]) >= 2) {
+        out["EquipLevelMin"] = row["EquipLv"][0];
+        out["EquipLevelMax"] = row["EquipLv"][1];
+    }
+    if (member_array("Refine", keys(row)) >= 0)
+        out["Refineable"] = row["Refine"] ? 1 : 0;
+    if (intp(row["ViewSprite"])) out["View"] = row["ViewSprite"];
+    else if (intp(row["Sprite"])) out["View"] = row["Sprite"];
+    if (stringp(row["OnEquipScript"]))
+        out["EquipScript"] = row["OnEquipScript"];
+    if (stringp(row["OnUnequipScript"]))
+        out["UnEquipScript"] = row["OnUnequipScript"];
+    mapping flags = ([]);
+    if (row["BuyingStore"]) flags["BuyingStore"] = 1;
+    if (mapp(row["Nouse"]) && row["Nouse"]["sitting"])
+        flags["NouseSitting"] = 1;
+    if (sizeof(flags)) out["Flags"] = flags;
+    if (intp(row["Delay"]))
+        out["Delay"] = ([ "Duration": row["Delay"] ]);
+    if (arrayp(row["Stack"]) && sizeof(row["Stack"]))
+        out["Stack"] = ([ "Amount": row["Stack"][0] ]);
+    if (mapp(row["Trade"])) {
+        mapping trade = ([]);
+        mapping tmap = ([ "nodrop": "NoDrop",
+            "notrade": "NoTrade", "nostorage": "NoStorage",
+            "nocart": "NoCart", "noselltonpc": "NoSell",
+            "nomail": "NoMail", "noauction": "NoAuction",
+            "nogstorage": "NoGuildStorage" ]);
+        foreach (mixed k in keys(row["Trade"]))
+            if (tmap[k] && row["Trade"][k]) trade[tmap[k]] = 1;
+        if (sizeof(trade)) out["Trade"] = trade;
+    }
+    return out;
+}
+
+// 載入 Hercules item_db.conf / item_db2.conf（root item_db），
+// 與 load_yaml 並存：同 id 後載覆寫（overlay 慣例）。
+int load_conf_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows)
+        if (mapp(row)) n += add_rows(({ translate_conf(row) }));
+    return n;
+}
+
+int load_conf(string path) {
+    mixed *rows = resource_d()->parse_conf_db_file(path, "item_db");
+    if (!rows) { write("[item_d] missing " + path + "\n"); return 0; }
+    return load_conf_rows(rows);
+}
+
+mapping query_item(int id) { return by_id[id]; }
+mapping query_by_aegis(string aegis) { return by_aegis[aegis]; }
+int query_count() { return sizeof(by_id); }
+mixed *query_ids() { return keys(by_id); }
+
+// ---- 裝備 -------------------------------------------------------------
+// Slot 名稱是 rAthena Locations 名稱。當物品列出
+// 多個 location（如雙手武器：Right_Hand +
+// Left_Hand，或任一側皆可的飾品），本優先序中
+// 第一個是它在本骨架佔的 slot——
+// 每件物品一個 slot，尚無雙持/盾配對規則。
+mixed *slot_priority() {
+    // 影子裝備（Renewal 六件套）排在一般欄位之後：影子件
+    // Locations 只含 Shadow_* 時落入對應影子欄位，與一般
+    // 裝備同時穿著、加成同池彙總（query_equip_bonus 逐欄位
+    // 走訪，不分影子/一般）。
+    return ({ "Right_Hand", "Left_Hand", "Armor", "Garment", "Shoes",
+              "Head_Top", "Head_Mid", "Head_Low",
+              "Right_Accessory", "Left_Accessory", "Costume_Head_Top",
+              "Costume_Head_Mid", "Costume_Head_Low",
+              "Costume_Garment", "Ammo",
+              "Shadow_Weapon", "Shadow_Shield", "Shadow_Armor",
+              "Shadow_Shoes", "Shadow_Garment",
+              "Shadow_Right_Accessory", "Shadow_Left_Accessory" });
+}
+
+// 物品適合的 slot，或非裝備時 0。Locations 勝出；
+// 無 Locations 的列（舊 txt、最小 sample）備援至
+// Type/SubType 表——本遊戲的 LPC 設定。
+string equip_slot(mapping item) {
+    if (!item) return 0;
+    mapping locations = item["locations"];
+    if (mapp(locations) && sizeof(locations)) {
+        foreach (mixed slot in slot_priority())
+            if (locations[slot]) return slot;
+        // 本骨架未排名的 location 仍指名其 slot
+        return keys(locations)[0];
+    }
+    if (item["type"] == "Weapon") return "Right_Hand";
+    if (item["type"] == "Armor") {
+        if (item["sub_type"] == "Shield") return "Left_Hand";
+        return "Armor";
+    }
+    if (item["type"] == "Ammo") return "Ammo";
+    return 0;
+}
+
+int is_equipable(mapping item) { return equip_slot(item) ? 1 : 0; }
+
+// 逐件實例化分類（LPC 設定）：Weapon/Armor 一律實例；其他
+// Type 帶 Locations 的裝備件亦實例。Ammo（箭矢等消耗）、
+// Card、Healing/Usable/Etc 維持堆疊。
+int is_instance_item(mapping item) {
+    if (!item) return 0;
+    string type = item["type"];
+    if (type == "Weapon" || type == "Armor") return 1;
+    if (member_array(type, ({ "Ammo", "Card", "Healing",
+                              "Usable", "Etc", "PetEgg",
+                              "PetArmor" })) >= 0)
+        return 0;
+    return equip_slot(item) ? 1 : 0;
+}
+
+// 新建一件實例紀錄（不進任何背包：地面掉落/獎勵生成用）；
+// opts 同 feature/inventory add_item_instance。uid 即時分配。
+mapping new_item_instance(string aegis, mapping opts) {
+    if (!instance_holder)
+        instance_holder = clone_object("/clone/player");
+    mapping inst = instance_holder->add_item_instance(aegis, opts);
+    mapping out = inst ? instance_holder->copy_instance(inst) : 0;
+    if (inst) instance_holder->take_instance(inst["uid"]);
+    return out;
+}
+
+// 附魔/隨機選項結算表（rAthena random option id 子集，LPC
+// 設定）：id -> ([ "key": flat bonus 鍵, "name_zh": ])。
+// 未知 id 保留在實例 options 不結算（誠實缺口，擴表即生效）。
+mapping option_config() {
+    return ([
+        1: ([ "key": "str", "name_zh": "力量" ]),
+        2: ([ "key": "agi", "name_zh": "敏捷" ]),
+        3: ([ "key": "vit", "name_zh": "體力" ]),
+        4: ([ "key": "int", "name_zh": "智力" ]),
+        5: ([ "key": "dex", "name_zh": "靈巧" ]),
+        6: ([ "key": "luk", "name_zh": "幸運" ]),
+        7: ([ "key": "max_hp", "name_zh": "MaxHP" ]),
+        8: ([ "key": "max_sp", "name_zh": "MaxSP" ]),
+        9: ([ "key": "attack", "name_zh": "ATK" ]),
+        10: ([ "key": "magic_attack", "name_zh": "MATK" ]),
+        11: ([ "key": "defense", "name_zh": "DEF" ]),
+        12: ([ "key": "magic_defense", "name_zh": "MDEF" ]),
+        13: ([ "key": "hit", "name_zh": "命中" ]),
+        14: ([ "key": "flee", "name_zh": "迴避" ]),
+        15: ([ "key": "critical", "name_zh": "暴擊" ]),
+        16: ([ "key": "aspd", "name_zh": "攻速" ]),
+    ]);
+}
+
+// ---- 綁定 / 交易檢查（段2 交易介面）----------------------------
+// check_transfer(inst, from_player, to_player, kind)：
+//   kind = "trade"（玩家交易）/ "storage"（存倉）/ "drop"
+//   （丟棄地面）/ "sell"（賣店）/ "mail" / "guild_storage"
+//   from/to 可為 0（只查實例本身）；to_player 供綁定比對
+//   （bound account/char 只允許同帳號/同角色接收，trade 仍拒）。
+// 回 ([ "ok":1 ]) 或 ([ "ok":0, "code":, "reason":, "error":繁中 ])
+// code: 1 綁定角色 2 綁定帳號 3 Trade 欄位限制 4 穿著中
+//       5 已到期 6 未知實例。
+// 規則：bound char 一切移交拒絕（存倉亦拒，rAthena 形狀）；
+// bound account 僅同帳號存倉可，trade/drop/sell/mail 拒；
+// item_db Trade NoTrade/NoDrop/NoSell/NoStorage/NoMail/
+// NoGuildStorage/NoCart 依 kind 結算；穿著中不可移交。
+mapping check_transfer(mapping inst, object from_player,
+                       object to_player, string kind) {
+    if (!mapp(inst) || !inst["aegis"])
+        return ([ "ok": 0, "code": 6, "reason": "unknown",
+                  "error": "未知物品實例" ]);
+    if (inst["expire"] && inst["expire"] <= time())
+        return ([ "ok": 0, "code": 5, "reason": "expired",
+                  "error": "物品已到期" ]);
+    if (from_player && inst["uid"] &&
+        from_player->is_worn_uid(inst["uid"]))
+        return ([ "ok": 0, "code": 4, "reason": "worn",
+                  "error": "穿著中的裝備不可移交，請先卸下" ]);
+    string bound = inst["bound"] ? inst["bound"] : "none";
+    if (bound == "char") {
+        // 存倉/交易/出售/郵寄一律拒（倉庫帳號共享，角色綁定
+        // 不可入）；drop 僅本人拾取（to=綁定角色）允許，
+        // 丟棄（to=0）拒。
+        int owner_pickup = kind == "drop" && to_player &&
+            inst["bound_char"] &&
+            to_player->query_char_id() == inst["bound_char"];
+        if (!owner_pickup)
+            return ([ "ok": 0, "code": 1, "reason": "bound_char",
+                      "error": "角色綁定物品不可交易/存倉/丟棄" ]);
+    } else if (bound == "account") {
+        int same_acct = to_player && inst["bound_account"] &&
+            to_player->query_account_id() ==
+                inst["bound_account"];
+        int allowed = (kind == "storage" &&
+            (!to_player || same_acct ||
+             (from_player && inst["bound_account"] &&
+              from_player->query_account_id() ==
+                  inst["bound_account"]))) ||
+            (kind == "drop" && same_acct);
+        if (!allowed)
+            return ([ "ok": 0, "code": 2,
+                      "reason": "bound_account",
+                      "error": "帳號綁定物品不可交易/丟棄/出售" ]);
+    }
+    mapping item = query_by_aegis(inst["aegis"]);
+    mapping trade = item && mapp(item["trade"])
+        ? item["trade"] : ([]);
+    string flag = kind == "trade" ? "NoTrade"
+        : kind == "drop" ? "NoDrop"
+        : kind == "sell" ? "NoSell"
+        : kind == "storage" ? "NoStorage"
+        : kind == "guild_storage" ? "NoGuildStorage"
+        : kind == "mail" ? "NoMail"
+        : kind == "cart" ? "NoCart" : 0;
+    if (flag && trade[flag])
+        return ([ "ok": 0, "code": 3, "reason": "trade_flag",
+                  "error": "此物品受限制（" + flag + "）" ]);
+    if (kind == "trade" && trade["NoTrade"])
+        return ([ "ok": 0, "code": 3, "reason": "trade_flag",
+                  "error": "此物品不可交易（NoTrade）" ]);
+    return ([ "ok": 1 ]);
+}
+
+// 段2 交易便捷入口：玩家間交易檢查（綁定/Trade/穿著/到期）。
+mapping can_trade_instance(object from_player, mapping inst,
+                           object to_player) {
+    return check_transfer(inst, from_player, to_player, "trade");
+}
+
+// 修復損壞實例（broken 清除）；費用 LPC 設定 repair_fee。
+mapping repair_config() { return ([ "fee": 5000 ]); }
+mapping repair_instance(object player, int uid) {
+    mapping inst = player->query_instance(uid);
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "裝備不在背包中" ]);
+    if (!inst["broken"])
+        return ([ "ok": 0, "code": 2, "error": "此裝備未損壞" ]);
+    int fee = repair_config()["fee"];
+    if (player->query_zeny() < fee)
+        return ([ "ok": 0, "code": 3, "error": "zeny 不足" ]);
+    player->spend_zeny(fee);
+    player->update_instance(uid, ([ "broken": 0 ]));
+    return ([ "ok": 1, "uid": uid, "fee": fee ]);
+}
+
+// 當呼叫端（tests、其他 daemon）只有 player 物件時，
+// 供 script_d 的 player 對映表；map_d 傳其真記錄（conn
+// 存在時自其中取得）。
+mapping script_player(object player, mapping p) {
+    if (p && p["ob"]) return p;
+    return ([ "ob": player, "char_id": player->query_char_id(),
+              "account_id": player->query_account_id(),
+              "name": player->query_name(), "map": "prontera",
+              "conn": 0 ]);
+}
+
+// 裝備限制檢查：回 ([ "ok": 1 ]) 或
+// ([ "ok": 0, "reason": "job"/"class"/"gender"/"level",
+//    "error": 繁中訊息 ])。Jobs 比對走 parent 鏈（見檔頭）：
+// 角色職業與其上位職業（Knight->Swordman->Novice）的名/id
+// 任一在集合內、或集合含 All，即通過；無法辨識的 Jobs 項目
+// （未實作職業名）不放行、也不報錯，留待該職業落地。
+mapping can_equip(object player, mapping item) {
+    if (!item) return ([ "ok": 0, "reason": "unknown",
+                         "error": "未知裝備" ]);
+    mapping jobs = item["jobs"];
+    if (mapp(jobs) && sizeof(jobs) && !jobs["All"] && !jobs["all"]) {
+        object job_d = load_object("/adm/daemons/job_d");
+        int ok = 0;
+        int jid = player->query_job();
+        while (jid >= 0 && !ok) {
+            mapping def = job_d->query_job(jid);
+            if (!def) break;
+            if (jobs[def["name"]] || jobs["" + jid] ||
+                jobs[def["name_zh"]] ||
+                jobs["Job_" + def["name"]])
+                ok = 1;
+            // Swordsman 別名（rAthena script 常數拼法）
+            if (def["name"] == "Swordman" &&
+                (jobs["Swordsman"] || jobs["Job_Swordsman"]))
+                ok = 1;
+            // 轉生/養子變體：對應一般職業（base_job）亦算符合
+            // （rAthena item_db 逐變體列 Jobs；本骨架以 base_job
+            // 對映近似，Classes 欄位另行把關 Upper/Baby）
+            if (def["base_job"] != jid) {
+                mapping base_def = job_d->query_job(def["base_job"]);
+                if (base_def &&
+                    (jobs[base_def["name"]] ||
+                     jobs["" + def["base_job"]] ||
+                     jobs[base_def["name_zh"]] ||
+                     jobs["Job_" + base_def["name"]]))
+                    ok = 1;
+            }
+            jid = def["parent"];
+        }
+        if (!ok)
+            return ([ "ok": 0, "reason": "job",
+                      "error": "職業不符：此裝備你的職業無法裝備" ]);
+    }
+    mapping classes = item["classes"];
+    if (mapp(classes) && sizeof(classes) &&
+        !classes["All"] && !classes["all"]) {
+        string cc = player->query_char_class();
+        int ok = classes[cc] ? 1 : 0;
+        if (!ok)
+            foreach (mixed key in keys(classes))
+                if (lower_case("" + key) == lower_case(cc)) ok = 1;
+        if (!ok)
+            return ([ "ok": 0, "reason": "class",
+                      "error": "職業類別不符：此裝備限 " +
+                               implode(keys(classes), "/") ]);
+    }
+    string gender = item["gender"];
+    if (gender && gender != "" && gender != player->query_gender())
+        return ([ "ok": 0, "reason": "gender",
+                  "error": "性別不符：此裝備限" +
+                           (gender == "female" ? "女性" : "男性") ]);
+    int lv = player->query_level();
+    if (item["equip_level_min"] && lv < item["equip_level_min"])
+        return ([ "ok": 0, "reason": "level",
+                  "error": "等級不足：需 BaseLevel " +
+                           item["equip_level_min"] ]);
+    if (item["equip_level_max"] && lv > item["equip_level_max"])
+        return ([ "ok": 0, "reason": "level",
+                  "error": "等級超過上限：限 BaseLevel " +
+                           item["equip_level_max"] + " 以下" ]);
+    return ([ "ok": 1 ]);
+}
+
+// 在 player 身上裝備一件實例（以 uid）。實例留在
+// item_instances（equip flag 形狀）；先前穿該 slot 者
+// 被取代（UnEquipScript + bonus 結束）並回報。
+// 損壞/到期實例拒絕。EquipScript 失敗會拒絕
+// 並還原先前實例。回傳
+// ([ "ok":1, "slot":, "aegis":, "uid":, "refine":,
+//    "replaced": aegis-or-0, "replaced_uid":, "bonuses": n ])
+// 或 ([ "ok":0, "error": msg, "reason": ... ])。
+mapping equip_instance(object player, int uid, mapping p) {
+    mapping inst = player->query_instance(uid);
+    if (!inst)
+        return ([ "ok": 0, "error": "instance not in bag",
+                  "reason": "not_in_bag" ]);
+    string aegis = inst["aegis"];
+    mapping item = query_by_aegis(aegis);
+    if (!item) return ([ "ok": 0, "error": "unknown item " + aegis ]);
+    string slot = equip_slot(item);
+    if (!slot)
+        return ([ "ok": 0, "error": aegis + " is not equipment" ]);
+    if (inst["broken"])
+        return ([ "ok": 0, "reason": "broken",
+                  "error": "裝備已損壞，請先修復" ]);
+    if (inst["expire"] && inst["expire"] <= time())
+        return ([ "ok": 0, "reason": "expired",
+                  "error": "裝備已到期" ]);
+    mapping restrict = can_equip(player, item);
+    if (!restrict["ok"]) return restrict;
+    if (player->query_equipped_uid(slot) == uid)
+        return ([ "ok": 1, "slot": slot, "aegis": aegis,
+                  "uid": uid, "refine": inst["refine"],
+                  "replaced": 0, "replaced_uid": 0,
+                  "bonuses": sizeof(
+                      player->query_equip_bonuses(slot)) ]);
+    p = script_player(player, p);
+    object script_d = load_object("/adm/daemons/script_d");
+    int replaced_uid = player->query_equipped_uid(slot);
+    string replaced = player->query_equipped(slot);
+    mixed *replaced_bonuses = player->query_equip_bonuses(slot);
+    if (replaced_uid && replaced_uid != uid) {
+        mapping old = query_by_aegis(replaced);
+        if (old)
+            script_d->run_equip_script(p["conn"], p, old,
+                                       "unequip", 0);
+        player->set_equip_bonuses(slot, ({}));
+    }
+    player->set_equipped_uid(slot, uid);
+    // 先收集 bonus（bonus-only）並同步 pool，讓
+    // EquipScript heal 看見它剛給的 bonus max_hp；下方
+    // 完整執行接著恰好執行副作用一次。
+    // script 中的 getrefine() 讀本實例（script_d
+    // 解析正在裝備的 slot 的穿著 uid）。
+    mapping pre = script_d->run_equip_script(p["conn"], p, item,
+                                             "equip", 1);
+    mapping cards = pre["ok"]
+        ? collect_card_bonuses_uid(player, uid, p) : pre;
+    if (!cards["ok"]) pre = cards;
+    if (pre["ok"]) {
+        player->set_equip_bonuses(slot,
+            pre["bonuses"] + cards["bonuses"]);
+        query_equip_bonus(player);
+    }
+    mapping r = pre["ok"]
+        ? script_d->run_equip_script(p["conn"], p, item, "equip", 0)
+        : pre;
+    if (!r["ok"]) {
+        // 把 slot 滾回；舊實例的 bonus 自收集的
+        // 條目還原（其 UnEquipScript 副作用
+        // 已執行——已記錄的骨架規則）
+        player->set_equipped_uid(slot, replaced_uid);
+        player->set_equip_bonuses(slot, replaced_bonuses);
+        query_equip_bonus(player);
+        return ([ "ok": 0, "error": r["error"] ]);
+    }
+    player->set_equip_bonuses(slot, r["bonuses"] + cards["bonuses"]);
+    query_equip_bonus(player);   // 同步 pool
+    return ([ "ok": 1, "slot": slot, "aegis": aegis, "uid": uid,
+              "refine": inst["refine"],
+              "replaced": replaced_uid == uid ? 0 : replaced,
+              "replaced_uid": replaced_uid == uid
+                  ? 0 : replaced_uid,
+              "bonuses": sizeof(r["bonuses"]) ]);
+}
+
+// 以 aegis 裝備（相容 / 無 uid 的封包）：挑選
+// equip_candidate 實例（未穿、未損壞、精煉最高）。
+mapping equip(object player, string aegis, mapping p) {
+    mapping item = query_by_aegis(aegis);
+    if (!item) return ([ "ok": 0, "error": "unknown item " + aegis ]);
+    if (!equip_slot(item))
+        return ([ "ok": 0, "error": aegis + " is not equipment" ]);
+    mapping restrict = can_equip(player, item);
+    if (!restrict["ok"]) return restrict;
+    mapping inst = player->equip_candidate(aegis);
+    if (!inst && !is_instance_item(item) &&
+        player->query_item_count(aegis) >= 1) {
+        // 堆疊裝備（Ammo 箭矢）：欄位記 aegis（legacy 形狀），
+        // bonus 由 query_equip_bonus 以計數檢查結算；消耗
+        // 路徑扣堆疊，扣完加成自動結束。
+        string slot = equip_slot(item);
+        p = script_player(player, p);
+        object script_d = load_object("/adm/daemons/script_d");
+        string replaced = player->query_equipped(slot);
+        if (replaced && replaced != aegis) {
+            mapping old_item = query_by_aegis(replaced);
+            if (old_item)
+                script_d->run_equip_script(p["conn"], p, old_item,
+                                           "unequip", 0);
+            player->set_equip_bonuses(slot, ({}));
+        }
+        player->set_equipped(slot, aegis);
+        mapping pre = script_d->run_equip_script(p["conn"], p,
+                                                 item, "equip", 1);
+        if (pre["ok"]) {
+            player->set_equip_bonuses(slot, pre["bonuses"]);
+            query_equip_bonus(player);
+        }
+        mapping r = pre["ok"]
+            ? script_d->run_equip_script(p["conn"], p, item,
+                                         "equip", 0)
+            : pre;
+        if (!r["ok"]) {
+            player->set_equipped(slot, replaced);
+            return ([ "ok": 0, "error": r["error"] ]);
+        }
+        player->set_equip_bonuses(slot, r["bonuses"]);
+        query_equip_bonus(player);
+        return ([ "ok": 1, "slot": slot, "aegis": aegis,
+                  "uid": 0, "refine": 0,
+                  "replaced": replaced == aegis ? 0 : replaced,
+                  "replaced_uid": 0,
+                  "bonuses": sizeof(r["bonuses"]) ]);
+    }
+    if (!inst) {
+        // 已穿著同 aegis 時視為成功（舊行為）；只有損壞件則報損壞
+        mapping worn = player->preferred_instance(aegis);
+        if (worn && player->is_worn_uid(worn["uid"]))
+            return equip_instance(player, worn["uid"], p);
+        if (worn && worn["broken"])
+            return ([ "ok": 0, "reason": "broken",
+                      "error": "裝備已損壞，請先修復" ]);
+        return ([ "ok": 0, "error": aegis + " not in bag" ]);
+    }
+    return equip_instance(player, inst["uid"], p);
+}
+
+// 卸下一個 slot：bonus 先結束，接著 UnEquipScript 為
+// 其副作用執行（script 失敗仍讓 slot
+// 空著）。與 equip 相同結果形狀（aegis/uid = 卸下者）。
+mapping unequip(object player, string slot, mapping p) {
+    string worn = player->query_equipped(slot);
+    int worn_uid = player->query_equipped_uid(slot);
+    if (!worn && !worn_uid)
+        return ([ "ok": 0, "error": "nothing equipped in " + slot ]);
+    p = script_player(player, p);
+    player->set_equipped_uid(slot, 0);
+    player->set_equip_bonuses(slot, ({}));
+    query_equip_bonus(player);   // 在 UnEquipScript 前 clamp pool
+    mapping item = worn ? query_by_aegis(worn) : 0;
+    mapping r = item
+        ? load_object("/adm/daemons/script_d")
+            ->run_equip_script(p["conn"], p, item, "unequip", 0)
+        : ([ "ok": 1 ]);
+    query_equip_bonus(player);   // 同步 pool（clamp hp/sp）
+    return ([ "ok": 1, "slot": slot, "aegis": worn,
+              "uid": worn_uid, "replaced": 0,
+              "script_ok": r["ok"] ]);
+}
+
+// ---- bonus 彙總 -------------------------------------------------------
+// 每次彙總都帶的 flat 鍵（缺席時 0），讓戰鬥與
+// 封包程式永不測鍵存在。條件 bonus 放在
+// 以 skill/race/element/size/class/item 為鍵的子對映表。
+mapping empty_bonus() {
+    return ([
+        "str": 0, "agi": 0, "vit": 0, "int": 0, "dex": 0, "luk": 0,
+        "attack": 0, "attack_rate": 0, "magic_attack": 0,
+        "magic_attack_rate": 0, "defense": 0, "defense_rate": 0,
+        "magic_defense": 0, "magic_defense_rate": 0,
+        "max_hp": 0, "max_hp_rate": 0, "max_sp": 0, "max_sp_rate": 0,
+        "hit": 0, "flee": 0, "flee2": 0, "critical": 0,
+        "aspd": 0, "aspd_rate": 0, "speed_rate": 0, "cast_rate": 0,
+        "delay_rate": 0, "use_sp_rate": 0, "hp_regen_rate": 0,
+        "sp_regen_rate": 0, "heal_power": 0, "heal_power2": 0,
+        "long_atk_rate": 0, "short_atk_rate": 0, "crit_atk_rate": 0,
+        "skill_atk": ([]), "add_race": ([]), "sub_race": ([]),
+        "add_ele": ([]), "sub_ele": ([]), "add_size": ([]),
+        "sub_size": ([]), "add_class": ([]), "sub_class": ([]),
+        "magic_add_race": ([]), "magic_add_ele": ([]),
+        "exp_add_race": ([]), "drop_add_race": ([]),
+        "add_item_heal_rate": ([]), "ignore_def_race_rate": ([]),
+        "ignore_mdef_race_rate": ([]),
+        "ignore_def_class_rate": ([]),
+        "ignore_mdef_class_rate": ([]),
+        "skill_heal": ([]), "skill_use_sp": ([]),
+        "skill_cast_rate": ([]), "skill_delay": ([]),
+        "crit_add_race": ([]), "hp_gain_value": ([]),
+        "sp_gain_value": ([]), "coma_class": ([]),
+        "double_rate": 0, "short_damage_return": 0,
+        // 高頻缺失 bonus 結算池（真 item_db 量測批）：詠唱拆分
+        // （變動/固定，百分比與毫秒皆帶號、負值縮短，同 rAthena
+        // 寫法）、四轉特性池（P.ATK/S.MATK/RES/MRES/C.RATE 與
+        // 裝備特性點 pow..crt）、必中/遠程減傷、不可破壞旗標。
+        // 消費端：p_atk/s_matk 經 query_damage_bonus_pct /
+        // query_magic_damage_bonus_pct 進既有傷害路徑；詠唱/
+        // 冷卻/RES 等池的套用公式在 formula_d（apply_cast_
+        // bonus/apply_cooldown_bonus/trait_pool_*），map_d
+        // 接線切換時讀本池、不重算（整合註記見回報）。
+        "variable_cast_rate": 0, "fixed_cast_rate": 0,
+        "variable_cast": 0, "fixed_cast": 0,
+        "p_atk": 0, "s_matk": 0, "res": 0, "mres": 0,
+        "c_rate": 0, "perfect_hit_add_rate": 0,
+        "long_atk_def": 0, "status_resist_rate": 0,
+        // 對齊尾巴批：SC 經驗/掉寶池與 bonus 尾巴池
+        "exp_rate": 0, "job_exp_rate": 0, "drop_rate": 0,
+        "non_crit_atk_rate": 0, "skill_use_sp_rate": 0,
+        "splash_range": 0, "no_cast_cancel": 0,
+        "no_knockback": 0, "no_size_fix": 0,
+        "restart_full_recover": 0, "no_regen": 0,
+        "no_gem_stone": 0, "intravision": 0,
+        "magic_damage_return": 0, "no_walk_delay": 0,
+        "near_atk_def": 0, "no_mado_fuel": 0,
+        "weapon_damage_rate": 0, "weapon_atk_rate": 0,
+        "atk_range": 0, "all_trait_stats": 0,
+        "add_race2": ([]), "sub_race2": ([]),
+        "magic_add_race2": ([]), "add_damage_class": ([]),
+        "add_magic_damage_class": ([]),
+        "ignore_def_race": ([]), "ignore_def_class": ([]),
+        "critical_add_race": ([]), "add_def_monster": ([]),
+        "add_mdef_monster": ([]), "sub_skill": ([]),
+        "ignore_res_race_rate": ([]),
+        "ignore_mres_race_rate": ([]),
+        "exp_add_class": ([]), "drop_add_class": ([]),
+        "add_monster_id_drop_item": ({}),
+        "add_eff_on_skill": ({}),
+        "hp_loss_rate": ([]), "sp_loss_rate": ([]),
+        "hp_vanish_rate": ([]), "sp_vanish_rate": ([]),
+        "sp_drain_value": ([]), "hp_drain_value": ([]),
+        "reduce_damage_return": ([]),
+        "def_ratio_atk_class": ([]),
+        "break_armor_rate": ([]), "break_weapon_rate": ([]),
+        // 其餘 bonus3..5 形狀（autobonus 類/變身/複寫）entry
+        // 桶：宣告保留、查詢 API query_bonus_entries
+        "misc_bonus_entries": ({}),
+        "pow": 0, "sta": 0, "wis": 0, "spl": 0, "con": 0,
+        "crt": 0,
+        "traits": ([ "pow": 0, "sta": 0, "wis": 0, "spl": 0,
+                     "con": 0, "crt": 0 ]),
+        // 裝備特性點相對角色配點的 trait_effects 增量（彙總
+        // 時折入既有池，原始增量保留供顯示/校準對照）
+        "trait_bonus_effects": ([]),
+        "unbreakable_weapon": 0, "unbreakable_helm": 0,
+        "unbreakable_armor": 0, "unbreakable_shield": 0,
+        "unbreakable_garment": 0, "unbreakable_shoes": 0,
+        "unbreakable": ([]),
+        "magic_add_size": ([]), "magic_add_class": ([]),
+        "res_eff": ([]), "skill_cooldown": ([]),
+        "skill_variable_cast_rate": ([]),
+        "skill_fixed_cast_rate": ([]),
+        "skill_fixed_cast": ([]), "skill_variable_cast": ([]),
+        // 武器/防具/魔法攻擊屬性（bonus bAtkEle,Ele_Fire 形）：
+        // 普攻與無屬性物理技能的攻擊屬性、防具屬性供受擊
+        // 相剋結算（map_d + formula_d 屬性表）
+        "atk_element": "Neutral", "def_element": "Neutral",
+        "magic_atk_element": "Neutral",
+        "auto_spell": ({}), "auto_spell_when_hit": ({}),
+        "auto_spell_on_skill": ({}),
+        // 機率/掉落類 bonus 以 entry 清單保留，結算在 map_d
+        // （普攻/受擊/擊殺路徑）；形狀見 query_equip_bonus 註解
+        "add_eff": ({}), "add_eff2": ({}), "add_eff_when_hit": ({}),
+        "hp_drain_rate": ({}), "sp_drain_rate": ({}),
+        "add_monster_drop_item": ({}),
+        "add_monster_drop_item_group": ({}),
+        "entries": ({}),
+    ]);
+}
+
+// bonus（單參數）名稱 -> flat 彙總鍵。
+mapping flat_bonus_keys() {
+    return ([
+        "bStr": "str", "bAgi": "agi", "bVit": "vit", "bInt": "int",
+        "bDex": "dex", "bLuk": "luk",
+        "bAtk": "attack", "bBaseAtk": "attack",
+        "bAtkRate": "attack_rate", "bMatk": "magic_attack",
+        "bMatkRate": "magic_attack_rate", "bDef": "defense",
+        "bDefRate": "defense_rate", "bMdef": "magic_defense",
+        "bMdefRate": "magic_defense_rate", "bMaxHP": "max_hp",
+        "bMaxHPrate": "max_hp_rate", "bMaxSP": "max_sp",
+        "bMaxSPrate": "max_sp_rate", "bHit": "hit", "bFlee": "flee",
+        "bFlee2": "flee2", "bCritical": "critical", "bAspd": "aspd",
+        "bAspdRate": "aspd_rate", "bSpeedRate": "speed_rate",
+        "bCastRate": "cast_rate", "bDelayRate": "delay_rate",
+        "bUseSPrate": "use_sp_rate", "bHPRegenRate": "hp_regen_rate",
+        "bSPRegenRate": "sp_regen_rate", "bHealPower": "heal_power",
+        "bHealPower2": "heal_power2", "bLongAtkRate": "long_atk_rate",
+        "bShortAtkRate": "short_atk_rate",
+        "bCritAtkRate": "crit_atk_rate",
+        // 表外高頻（本批擴表）：雙擊機率、近戰反傷百分比
+        "bDoubleRate": "double_rate",
+        "bShortWeaponDamageReturn": "short_damage_return",
+        // 高頻缺失（真 item_db 量測）：詠唱拆分/特性池/必中/
+        // 遠程減傷/回復率；rAthena 原拼法別名一併對映
+        // （bCastrate/bDelayrate 小寫 r、bHPrecovRate/
+        // bSPrecovRate 歸既有 regen 池）
+        "bCastrate": "cast_rate", "bDelayrate": "delay_rate",
+        "bVariableCastrate": "variable_cast_rate",
+        "bFixedCastrate": "fixed_cast_rate",
+        "bVariableCast": "variable_cast",
+        "bFixedCast": "fixed_cast",
+        "bPAtk": "p_atk", "bSMatk": "s_matk",
+        "bRes": "res", "bMRes": "mres", "bCRate": "c_rate",
+        "bPerfectHitAddRate": "perfect_hit_add_rate",
+        "bLongAtkDef": "long_atk_def",
+        "bHPrecovRate": "hp_regen_rate",
+        "bSPrecovRate": "sp_regen_rate",
+        // 裝備特性點（bonus bPow,n 形）：進特性池，彙總時以
+        // trait_effects 增量折入既有池（見 query_equip_bonus）
+        // 對齊尾巴批 flat 池：非暴擊傷害%/技能 SP 消耗%/
+        // 濺射範圍/旗標類（宣告存在或值>0 立旗標，聚合累加
+        // 後消費端以 >0 判定）/武器傷害率/射程/全特性
+        "bNonCritAtkRate": "non_crit_atk_rate",
+        "bSkillUseSPrate": "skill_use_sp_rate",
+        "bSplashRange": "splash_range",
+        "bNoCastCancel": "no_cast_cancel",
+        "bNoCastCancel2": "no_cast_cancel",
+        "bNoKnockback": "no_knockback",
+        "bNoSizeFix": "no_size_fix",
+        "bRestartFullRecover": "restart_full_recover",
+        "bNoRegen": "no_regen", "bNoGemStone": "no_gem_stone",
+        "bIntravision": "intravision",
+        "bMagicDamageReturn": "magic_damage_return",
+        "bNoWalkDelay": "no_walk_delay",
+        "bNearAtkDef": "near_atk_def",
+        "bNoMadoFuel": "no_mado_fuel",
+        "bWeaponDamageRate": "weapon_damage_rate",
+        "bWeaponAtkRate": "weapon_atk_rate",
+        "bAtkRange": "atk_range",
+        "bAllTraitStats": "all_trait_stats",
+        "bCriticalLong": "critical",
+        "bHPlus": "hit", "bHitRate": "hit",
+        "bFleeRate": "flee", "bCriticalRate": "critical",
+        "bPerfectHitRate": "perfect_hit_add_rate",
+        "bDef2Rate": "defense_rate",
+        "bHPRecovRate": "hp_regen_rate",
+        "bRegenPercentHP": "hp_regen_rate",
+        "bRegenPercentSP": "sp_regen_rate",
+        "bFixedCastRate": "fixed_cast_rate",
+        "bAtk2": "attack", "bHealpower2": "heal_power2",
+        "bPow": "pow", "bSta": "sta", "bWis": "wis",
+        "bSpl": "spl", "bCon": "con", "bCrt": "crt",
+    ]);
+}
+
+// 不可破壞旗標 bonus 名 -> ([ flat 鍵, unbreakable 子鍵 ])；
+// 參數值無意義（rAthena 形狀，寫 0 或 1 皆為不可破壞），
+// 宣告存在即立旗標，不累加。
+mapping unbreakable_bonus_keys() {
+    return ([
+        "bUnbreakableWeapon": ({ "unbreakable_weapon", "weapon" }),
+        "bUnbreakableHelm": ({ "unbreakable_helm", "helm" }),
+        "bUnbreakableArmor": ({ "unbreakable_armor", "armor" }),
+        "bUnbreakableShield": ({ "unbreakable_shield", "shield" }),
+        "bUnbreakableGarment":
+            ({ "unbreakable_garment", "garment" }),
+        "bUnbreakableShoes": ({ "unbreakable_shoes", "shoes" }),
+    ]);
+}
+
+// bonus2 名稱 -> 條件子對映表鍵（selector、percent）。
+mapping cond_bonus_keys() {
+    return ([
+        "bSkillAtk": "skill_atk", "bAddRace": "add_race",
+        "bSubRace": "sub_race", "bAddEle": "add_ele",
+        "bSubEle": "sub_ele", "bAddSize": "add_size",
+        "bSubSize": "sub_size", "bAddClass": "add_class",
+        "bSubClass": "sub_class", "bMagicAddRace": "magic_add_race",
+        "bMagicAddEle": "magic_add_ele", "bExpAddRace": "exp_add_race",
+        "bDropAddRace": "drop_add_race",
+        "bAddItemHealRate": "add_item_heal_rate",
+        "bIgnoreDefRaceRate": "ignore_def_race_rate",
+        "bIgnoreMdefRaceRate": "ignore_mdef_race_rate",
+        "bIgnoreDefClassRate": "ignore_def_class_rate",
+        "bIgnoreMdefClassRate": "ignore_mdef_class_rate",
+        "bSkillCastRate": "skill_cast_rate",
+        "bSkillDelay": "skill_delay",
+        "bCritAddRace": "crit_add_race",
+        "bHPGainValue": "hp_gain_value",
+        "bSPGainValue": "sp_gain_value",
+        "bComaClass": "coma_class",
+        // 屬性攻防別名（rAthena 高頻寫法）歸入既有條件池
+        "bAtkEle": "add_ele", "bDefEle": "sub_ele",
+        "bMagicAtkEle": "magic_add_ele",
+        // 高頻缺失條件池：魔法體型/階級、狀態抗性、逐技能
+        // 冷卻與詠唱拆分（bonus2 形，值帶號）
+        "bMagicAddSize": "magic_add_size",
+        "bMagicAddClass": "magic_add_class",
+        "bResEff": "res_eff",
+        "bSkillCooldown": "skill_cooldown",
+        "bVariableCastrate": "skill_variable_cast_rate",
+        "bFixedCastrate": "skill_fixed_cast_rate",
+        "bSkillFixedCast": "skill_fixed_cast",
+        "bSkillVariableCast": "skill_variable_cast",
+        "bCastrate": "skill_cast_rate",
+        // 對齊尾巴批條件池：Race2 群組/怪物 id 階級/無視
+        // 防禦（非 Rate 形）/種族暴擊/怪物防禦/技能減傷/
+        // RES 無視/階級經驗掉寶（選擇器原樣保留，消費端
+        // cond_pct 同形狀；Race2 群組對映未建模誠實保留）
+        "bAddRace2": "add_race2", "bSubRace2": "sub_race2",
+        "bMagicAddRace2": "magic_add_race2",
+        "bAddDamageClass": "add_damage_class",
+        "bAddMagicDamageClass": "add_magic_damage_class",
+        "bIgnoreDefRace": "ignore_def_race",
+        "bIgnoreDefClass": "ignore_def_class",
+        "bIgnoreMDefRace": "ignore_mdef_race_rate",
+        "bIgnoreMDefClassRate": "ignore_mdef_class_rate",
+        "bCriticalAddRace": "critical_add_race",
+        "bAddDefMonster": "add_def_monster",
+        "bAddMDefMonster": "add_mdef_monster",
+        "bSubSkill": "sub_skill",
+        "bIgnoreResRaceRate": "ignore_res_race_rate",
+        "bIgnoreMResRaceRate": "ignore_mres_race_rate",
+        "bExpAddClass": "exp_add_class",
+        "bDropAddClass": "drop_add_class",
+        "bSPGainRace": "sp_gain_value",
+        "bComaRace": "coma_class",
+        "bSubDefEle": "sub_ele", "bMagicSubDefEle": "sub_ele",
+        "bMagicSubSize": "magic_add_size",
+        "bSetDefRace": "add_def_monster",
+        "bSetMDefRace": "add_mdef_monster",
+        // 擊殺/命中回復與流失形（bonus2 選擇器+值）：魔法/
+        // 遠程擊殺回復歸 hp/sp_gain_value 同池，loss/vanish/
+        // drain value 進各自條件池供 map_d tick/命中結算
+        "bMagicHPGainValue": "hp_gain_value",
+        "bMagicSPGainValue": "sp_gain_value",
+        "bLongHPGainValue": "hp_gain_value",
+        "bLongSPGainValue": "sp_gain_value",
+        "bHPLossRate": "hp_loss_rate",
+        "bSPLossRate": "sp_loss_rate",
+        "bHPVanishRate": "hp_vanish_rate",
+        "bSPVanishRate": "sp_vanish_rate",
+        "bHPVanishRaceRate": "hp_vanish_rate",
+        "bSPVanishRaceRate": "sp_vanish_rate",
+        "bSPDrainValue": "sp_drain_value",
+        "bSPDrainValueRace": "sp_drain_value",
+        "bHPDrainValue": "hp_drain_value",
+        "bReduceDamageReturn": "reduce_damage_return",
+        "bDefRatioAtkClass": "def_ratio_atk_class",
+        "bBreakArmorRate": "break_armor_rate",
+        "bBreakWeaponRate": "break_weapon_rate",
+        "bAddItemGroupHealRate": "add_item_heal_rate",
+        "bAddItemSPHealRate": "add_item_heal_rate",
+        "bSkillHeal2": "skill_heal",
+        "bStateNoRecoverRace": "res_eff",
+        "bIgnoreMdefRace2Rate": "ignore_mdef_race_rate",
+    ]);
+}
+
+void add_cond(mapping bonus, string key, mixed selector, int value) {
+    if (!mapp(bonus[key])) bonus[key] = ([]);
+    bonus[key][selector] = bonus[key][selector] + value;
+}
+
+// 供戰鬥/素質的裝備 + 狀態 bonus 總和。穿著物品
+// 貢獻其 db Attack/Defense 加每個收集的 EquipScript
+// bonus 條目；未到期狀態效果加其 flat delta。不再
+// 在背包的穿著 aegis（已賣/已丟）不給任何東西。
+// 衍生折算（本遊戲的 LPC 設定）：STR 加到 attack、
+// INT 到 magic attack、VIT/2 到 defense 且 VIT*5 到 max_hp、INT*3
+// 到 max_sp、DEX 到 hit、AGI 到 flee、LUK 到 critical；*Rate bonus
+// 縮放（base + flat）並以結果 delta 回報。
+// 彙總也同步 player 的 max_hp/max_sp pool。
+mapping query_equip_bonus(object player) {
+    mapping bonus = empty_bonus();
+    mapping status = player->query_status_bonus();
+    // 增益狀態的素質/衍生加成與裝備加成同池彙總（下方素質折算
+    // STR->attack 等一併適用）；status 來源見 skill_d 對映。
+    foreach (mixed key in ({ "str", "agi", "vit", "int", "dex",
+            "luk", "attack", "defense", "magic_attack",
+            "magic_defense", "max_hp", "max_sp", "hit", "flee",
+            "critical", "aspd", "speed_rate",
+            // 段A：SC 百分比池與裝備 *Rate 同池（下方折算）
+            "attack_rate", "defense_rate", "magic_attack_rate",
+            "magic_defense_rate", "max_hp_rate", "max_sp_rate",
+            // 對齊尾巴批新池（SC 與裝備同池）
+            "exp_rate", "job_exp_rate", "drop_rate",
+            "heal_power", "use_sp_rate", "long_atk_rate",
+            "crit_atk_rate", "hp_regen_rate", "sp_regen_rate",
+            "cast_rate", "delay_rate",
+            "perfect_hit_add_rate" }))
+        if (intp(status[key])) bonus[key] += status[key];
+    mapping flat = flat_bonus_keys();
+    mapping cond = cond_bonus_keys();
+    mapping worn = player->query_equipment();
+    foreach (mixed slot in keys(worn)) {
+        string aegis = worn[slot];
+        // 穿著實例為準：實例已不在背包（賣出/移交）/損壞/到期
+        // 者無加成；legacy 未遷移欄位退回 aegis 計數檢查。
+        mapping inst = player->query_equipped_instance(slot);
+        if (inst) {
+            if (inst["broken"]) continue;
+            if (inst["expire"] && inst["expire"] <= time())
+                continue;
+        } else if (player->query_item_count(aegis) < 1)
+            continue;
+        mapping item = query_by_aegis(aegis);
+        if (!item) continue;
+        // 轉職/升級後不再符合限制的已穿裝備不給加成（仍留在
+        // 欄位上，卸下或條件恢復後即回復；不自動卸裝）。
+        if (!can_equip(player, item)["ok"]) continue;
+        bonus["attack"] += item["attack"];
+        bonus["magic_attack"] +=
+            item["magic_attack"] ? item["magic_attack"] : 0;
+        bonus["defense"] += item["defense"];
+        // 精煉加成（Renewal 形狀）：武器 ATK（有 MagicAttack 者
+        // 同額 MATK）、防具 DEF；表在 refine_bonus()
+        mapping rb = refine_bonus(item,
+            inst ? inst["refine"] : player->query_refine(aegis));
+        bonus["attack"] += rb["attack"];
+        bonus["magic_attack"] += rb["magic_attack"];
+        bonus["defense"] += rb["defense"];
+        // 附魔/隨機選項結算（option_config 表；未知 id 不結算）
+        if (inst && arrayp(inst["options"])) {
+            mapping ocfg = option_config();
+            foreach (mixed opt in inst["options"]) {
+                mapping def = ocfg[opt["id"]];
+                if (def && def["key"])
+                    bonus[def["key"]] += opt["value"];
+            }
+        }
+        foreach (mixed entry in player->query_equip_bonuses(slot)) {
+            bonus["entries"] += ({ entry });
+            string name = entry["name"];
+            mixed *args = entry["args"];
+            if (entry["kind"] == "bonus" &&
+                member_array(name, ({ "bAtkEle", "bDefEle",
+                                      "bMagicAtkEle" })) >= 0) {
+                // 屬性宣告：參數為 Ele_* 選擇器 id 或屬性名
+                string ele = element_name(args[0]);
+                if (ele) {
+                    if (name == "bAtkEle")
+                        bonus["atk_element"] = ele;
+                    else if (name == "bDefEle")
+                        bonus["def_element"] = ele;
+                    else
+                        bonus["magic_atk_element"] = ele;
+                }
+            } else if (entry["kind"] == "bonus" &&
+                       unbreakable_bonus_keys()[name]) {
+                // 不可破壞：參數無意義，宣告存在即立旗標
+                mixed *ub = unbreakable_bonus_keys()[name];
+                bonus[ub[0]] = 1;
+                bonus["unbreakable"][ub[1]] = 1;
+            } else if (entry["kind"] == "bonus") {
+                int value = intp(args[0]) ? args[0] : 0;
+                if (name == "bAllStats")
+                    foreach (mixed stat in
+                             ({ "str", "agi", "vit", "int", "dex", "luk" }))
+                        bonus[stat] += value;
+                else if (flat[name]) {
+                    bonus[flat[name]] += value;
+                    // 裝備特性點同步 traits 子表（特性池形狀）
+                    if (member_array(flat[name],
+                            ({ "pow", "sta", "wis", "spl",
+                               "con", "crt" })) >= 0)
+                        bonus["traits"][flat[name]] =
+                            bonus[flat[name]];
+                }
+            } else if (entry["kind"] == "bonus2" && cond[name]) {
+                add_cond(bonus, cond[name], args[0],
+                         intp(args[1]) ? args[1] : 0);
+            } else if (name == "bAutoSpell") {
+                bonus["auto_spell"] += ({ entry });
+            } else if (name == "bAutoSpellWhenHit") {
+                bonus["auto_spell_when_hit"] += ({ entry });
+            } else if (name == "bAutoSpellOnSkill") {
+                // bonus4 bAutoSpellOnSkill,觸發技能,施放技能,等級,機率千分比
+                bonus["auto_spell_on_skill"] += ({ entry });
+            } else if (name == "bAddEff") {
+                // bonus3 bAddEff,Eff_X,機率千分比（bonus4 加持續毫秒）
+                bonus["add_eff"] += ({ entry });
+            } else if (name == "bAddEff2") {
+                // bonus3 bAddEff2,Eff_X,機率千分比：攻擊時對自身
+                bonus["add_eff2"] += ({ entry });
+            } else if (name == "bAddEffWhenHit") {
+                // bonus3 bAddEffWhenHit,Eff_X,機率千分比：受擊時對攻擊者
+                bonus["add_eff_when_hit"] += ({ entry });
+            } else if (name == "bHPDrainRate") {
+                // bonus2 bHPDrainRate,機率千分比,吸取傷害百分比
+                bonus["hp_drain_rate"] += ({ entry });
+            } else if (name == "bSPDrainRate") {
+                bonus["sp_drain_rate"] += ({ entry });
+            } else if (name == "bAddMonsterDropItem") {
+                // bonus3 bAddMonsterDropItem,物品,機率萬分比
+                // （bonus4 加種族選擇器，限該種族掉落）
+                bonus["add_monster_drop_item"] += ({ entry });
+            } else if (name == "bAddMonsterDropItemGroup") {
+                // bonus3 bAddMonsterDropItemGroup,群組名,機率萬分比
+                bonus["add_monster_drop_item_group"] += ({ entry });
+            } else if (name == "bAddMonsterIdDropItem") {
+                // bonus3 bAddMonsterIdDropItem,怪物id,物品,機率
+                bonus["add_monster_id_drop_item"] += ({ entry });
+            } else if (name == "bAddEffOnSkill") {
+                // bonus4/5 bAddEffOnSkill,技能,狀態,機率,持續
+                bonus["add_eff_on_skill"] += ({ entry });
+            } else if (member_array(name, ({
+                    "bAddSkillBlow", "bClassChange",
+                    "bGetZenyNum", "bNoMagicDamage",
+                    "bMagicAtkDef", "bAbsorbDmgMaxHP2",
+                    "bAgiVit" })) >= 0) {
+                // 擊退/變身/金幣/免疫等特殊形狀：entry 桶保留
+                // 宣告，結算路徑未建模誠實標記（不假造效果）
+                bonus["misc_bonus_entries"] += ({ entry });
+            } else if (name == "bSkillHeal") {
+                add_cond(bonus, "skill_heal", args[0],
+                         intp(args[1]) ? args[1] : 0);
+            } else if (name == "bSkillUseSP") {
+                add_cond(bonus, "skill_use_sp", args[0],
+                         intp(args[1]) ? args[1] : 0);
+            }
+            // 其餘 bonus3..5 宣告保留在 "entries" 供檢視；
+            // 上方已分流者由 map_d 戰鬥/掉落/技能路徑結算
+        }
+    }
+    // 裝備特性點結算：以角色配點為底算 trait_effects 增量
+    // （配點+裝備點）-（配點），避免與 map_d/char 已結算的
+    // 配點效果重複；增量折入既有池（命中/迴避/暴擊/防禦/
+    // 治療/攻速/詠唱/HP/SP 率與 P.ATK 等特性池），原始增量
+    // 留在 trait_bonus_effects。無裝備特性點時整段跳過。
+    if (bonus["pow"] || bonus["sta"] || bonus["wis"] ||
+        bonus["spl"] || bonus["con"] || bonus["crt"]) {
+        mapping base_traits = ([]);
+        mixed terr = catch(base_traits =
+            player->query_trait_stats());
+        if (terr || !mapp(base_traits)) base_traits = ([]);
+        mapping total_traits = ([]);
+        foreach (mixed tname in ({ "pow", "sta", "wis", "spl",
+                                   "con", "crt" }))
+            total_traits[tname] =
+                (intp(base_traits[tname])
+                    ? base_traits[tname] : 0) + bonus[tname];
+        object formula_d = load_object("/adm/daemons/formula_d");
+        mapping fx_total = formula_d->trait_effects(total_traits);
+        mapping fx_base = formula_d->trait_effects(base_traits);
+        mapping delta = ([]);
+        foreach (mixed key in keys(fx_total))
+            delta[key] = fx_total[key] -
+                (intp(fx_base[key]) ? fx_base[key] : 0);
+        bonus["trait_bonus_effects"] = delta;
+        bonus["p_atk"] += delta["p_atk"];
+        bonus["s_matk"] += delta["s_matk"];
+        bonus["res"] += delta["res"];
+        bonus["mres"] += delta["mres"];
+        bonus["c_rate"] += delta["c_rate"];
+        bonus["attack_rate"] += delta["attack_pct"];
+        bonus["magic_attack_rate"] += delta["magic_pct"];
+        bonus["heal_power"] += delta["heal_pct"];
+        bonus["crit_atk_rate"] += delta["crit_damage_pct"];
+        bonus["max_hp_rate"] += delta["max_hp_pct"];
+        bonus["max_sp_rate"] += delta["max_sp_pct"];
+        bonus["defense"] += delta["defense"];
+        bonus["magic_defense"] += delta["magic_defense"];
+        bonus["hit"] += delta["hit"];
+        bonus["flee"] += delta["flee"];
+        bonus["critical"] += delta["crit"];
+        bonus["aspd_rate"] += delta["aspd_pct"];
+        bonus["variable_cast_rate"] -= delta["cast_pct"];
+        bonus["status_resist_rate"] +=
+            delta["status_resist_pct"];
+        // pow_atk/spl_matk 為狀態攻擊 flat 增量，併入攻/魔攻
+        bonus["attack"] += delta["pow_atk"];
+        bonus["magic_attack"] += delta["spl_matk"];
+    }
+    bonus["attack"] += bonus["str"];
+    bonus["magic_attack"] += bonus["int"];
+    bonus["defense"] += bonus["vit"] / 2;
+    bonus["magic_defense"] += bonus["int"] / 2;
+    bonus["max_hp"] += bonus["vit"] * 5;
+    bonus["max_sp"] += bonus["int"] * 3;
+    bonus["hit"] += bonus["dex"];
+    bonus["flee"] += bonus["agi"];
+    bonus["critical"] += bonus["luk"];
+    if (bonus["attack_rate"])
+        bonus["attack"] = (player->query_attack() + bonus["attack"]) *
+            (100 + bonus["attack_rate"]) / 100 - player->query_attack();
+    if (bonus["defense_rate"])
+        bonus["defense"] = (player->query_defense() + bonus["defense"]) *
+            (100 + bonus["defense_rate"]) / 100 - player->query_defense();
+    // 段A：magic 率池此前只收集（bMatkRate/bMdefRate/SC_MDEF_RATE
+    // 等）未折算，現比照 attack/defense 折入。魔攻基礎為 INT
+    // （map_d 魔法池 base INT + magic_attack），故以基礎 INT 為
+    // 底；魔防無基礎池欄位（soft mdef 另算），只折 bonus 池，
+    // 為近似。率欄位本身保留供 script 查詢（matkrate 等）。
+    if (bonus["magic_attack_rate"]) {
+        int base_int = 0;
+        mixed ierr = catch(base_int = player->query_base_stat("int"));
+        if (ierr || !intp(base_int)) base_int = 0;
+        bonus["magic_attack"] = (base_int + bonus["magic_attack"]) *
+            (100 + bonus["magic_attack_rate"]) / 100 - base_int;
+    }
+    if (bonus["magic_defense_rate"])
+        bonus["magic_defense"] += bonus["magic_defense"] *
+            bonus["magic_defense_rate"] / 100;
+    if (bonus["max_hp_rate"])
+        bonus["max_hp"] = (player->query_base_max_hp() + bonus["max_hp"]) *
+            (100 + bonus["max_hp_rate"]) / 100 - player->query_base_max_hp();
+    if (bonus["max_sp_rate"])
+        bonus["max_sp"] = (player->query_base_max_sp() + bonus["max_sp"]) *
+            (100 + bonus["max_sp_rate"]) / 100 - player->query_base_max_sp();
+    player->sync_pool_bonuses(bonus);
+    return bonus;
+}
+
+// Ele_* 選擇器（id 或名）-> 屬性名；未知回 0。
+string element_name(mixed ele_ref) {
+    mapping ids = selector_ids()["element"];
+    if (stringp(ele_ref)) return ids[ele_ref] ? ele_ref : 0;
+    if (intp(ele_ref))
+        foreach (mixed name in keys(ids))
+            if (ids[name] == ele_ref) return name;
+    return 0;
+}
+
+// script_d 常數指派給 race/element/size/class 名稱的
+// selector id，對映回它們選的 mob_db 字串。
+mapping selector_ids() {
+    return ([
+        "race": ([ "Formless": 1, "Undead": 2, "Brute": 3, "Plant": 4,
+                   "Insect": 5, "Fish": 6, "Demon": 7, "DemiHuman": 8,
+                   "Angel": 9, "Dragon": 10 ]),
+        "element": ([ "Neutral": 1, "Water": 2, "Earth": 3, "Fire": 4,
+                      "Wind": 5, "Poison": 6, "Holy": 7, "Dark": 8,
+                      "Ghost": 9, "Undead": 10 ]),
+        "size": ([ "Small": 1, "Medium": 2, "Large": 3 ]),
+        "class": ([ "Normal": 1, "Boss": 2, "Guardian": 3 ]),
+    ]);
+}
+
+int cond_pct(mapping table, string kind, string value) {
+    if (!mapp(table)) return 0;
+    int id = selector_ids()[kind][value];
+    // specific id + All + 字串選擇器（bonus2 bAddRace,"Goblin",20
+    // 這類以名稱寫的選擇器，含 RaceGroups 群組名）
+    return table[id] + table[99] + (value ? table[value] : 0);
+}
+
+// 種族條件百分比：Race 本身 + RaceGroups 每個群組（mob_db
+// RaceGroups 欄位；群組選擇器以字串名比對）。
+int race_cond_pct(mapping table, mapping def) {
+    if (!def || !mapp(table)) return 0;
+    int pct = cond_pct(table, "race", def["race"]);
+    if (arrayp(def["race_groups"]))
+        foreach (mixed group in def["race_groups"])
+            // 群組名與 RC2_ 前綴選擇器名（bAddRace2 的
+            // RC2_BIO5_* 形狀）皆比對
+            pct += table[group] + table["RC2_" + group];
+    return pct;
+}
+
+// 段C：條件型 SC 的 RaceGroups 群組對映（status.yml
+// Script 的 bAddRace2/bSubRace2 形狀）：SC 名 -> 群組名。
+// LHZ_DUN_N1..4 val1 = 對該群組增傷%（物理+魔法）、
+// val2 = 受該群組減傷%（N1/N2 官方 sub 群組與 add 相同、
+// N3 sub 為 BIO5_SWORDMAN_THIEF、N4 同 add）；
+// GLASTHEIM_HIDDEN val1 = 受 OGH_HIDDEN 群組減傷%。
+mapping race2_sc_groups() {
+    return ([
+        "SC_LHZ_DUN_N1": "BIO5_SWORDMAN_THIEF",
+        "SC_LHZ_DUN_N2": "BIO5_ACOLYTE_MERCHANT",
+        "SC_LHZ_DUN_N3": "BIO5_MAGE_ARCHER",
+        "SC_LHZ_DUN_N4": "BIO5_MVP",
+        "SC_GLASTHEIM_HIDDEN": "OGH_HIDDEN",
+    ]);
+}
+mapping race2_sc_sub_groups() {
+    return ([
+        "SC_LHZ_DUN_N1": "BIO5_SWORDMAN_THIEF",
+        "SC_LHZ_DUN_N2": "BIO5_ACOLYTE_MERCHANT",
+        "SC_LHZ_DUN_N3": "BIO5_SWORDMAN_THIEF",
+        "SC_LHZ_DUN_N4": "BIO5_MVP",
+        "SC_GLASTHEIM_HIDDEN": "OGH_HIDDEN",
+    ]);
+}
+int mob_in_group(mapping def, string group) {
+    return def && arrayp(def["race_groups"]) &&
+        member_array(group, def["race_groups"]) >= 0 ? 1 : 0;
+}
+// 玩家身上條件型 SC 對此 mob 的增傷%（LHZ_DUN val1）。
+int query_sc_race2_damage_pct(object player, mapping def) {
+    if (!player || !def) return 0;
+    int pct = 0;
+    mapping groups = race2_sc_groups();
+    foreach (mixed sc in keys(groups)) {
+        if (sc == "SC_GLASTHEIM_HIDDEN") continue;
+        mapping rec = player->query_status(sc);
+        if (rec && mob_in_group(def, groups[sc]))
+            pct += rec["value"];
+    }
+    return pct;
+}
+// 玩家身上條件型 SC 對此 mob 的減傷%（LHZ_DUN val2、
+// GLASTHEIM_HIDDEN val1），正值 = 減免。
+int query_sc_race2_sub_pct(object player, mapping def) {
+    if (!player || !def) return 0;
+    int pct = 0;
+    mapping groups = race2_sc_sub_groups();
+    foreach (mixed sc in keys(groups)) {
+        mapping rec = player->query_status(sc);
+        if (!rec || !mob_in_group(def, groups[sc])) continue;
+        pct += sc == "SC_GLASTHEIM_HIDDEN"
+            ? rec["value"] : rec["value2"];
+    }
+    return pct;
+}
+
+// 裝備對一個 mob 定義給的額外傷害百分比
+// （具名技能的 skill_atk、add_race/ele/size/class）。
+int query_damage_bonus_pct(object player, string skill, mapping def) {
+    if (!def) return 0;
+    mapping bonus = query_equip_bonus(player);
+    int pct = skill ? bonus["skill_atk"][skill] : 0;
+    pct += race_cond_pct(bonus["add_race"], def);
+    // 段C：bAddRace2 條件池 + LHZ_DUN 條件型 SC 真結算
+    pct += race_cond_pct(bonus["add_race2"], def);
+    pct += query_sc_race2_damage_pct(player, def);
+    pct += cond_pct(bonus["add_ele"], "element", def["element"]);
+    pct += cond_pct(bonus["add_size"], "size", def["size"]);
+    pct += cond_pct(bonus["add_class"], "class",
+                    def["class"] ? def["class"] : "Normal");
+    // P.ATK 特性池（bPAtk + 裝備 POW 增量）：物理傷害百分比
+    pct += bonus["p_atk"];
+    // 對齊尾巴批：武器傷害率/近戰率/怪物階級增傷進物理池
+    // （遠攻率與非暴擊率需攻擊形狀，map_d 普攻路徑另套）
+    pct += bonus["weapon_damage_rate"] + bonus["weapon_atk_rate"];
+    pct += cond_pct(bonus["add_damage_class"], "class",
+                    def["class"] ? def["class"] : "Normal");
+    return pct;
+}
+
+// 裝備對一個 mob 移除的 incoming 傷害百分比
+// （sub_race/ele/size/class），以正的減傷百分比表示。
+int query_sub_bonus_pct(object player, mapping def) {
+    if (!def) return 0;
+    mapping bonus = query_equip_bonus(player);
+    int pct = race_cond_pct(bonus["sub_race"], def);
+    // 段C：bSubRace2 條件池 + LHZ/GLASTHEIM SC 減傷
+    pct += race_cond_pct(bonus["sub_race2"], def);
+    pct += query_sc_race2_sub_pct(player, def);
+    pct += cond_pct(bonus["sub_ele"], "element", def["element"]);
+    pct += cond_pct(bonus["sub_size"], "size", def["size"]);
+    pct += cond_pct(bonus["sub_class"], "class",
+                    def["class"] ? def["class"] : "Normal");
+    return pct;
+}
+
+// 一個 mob 定義的一個條件子對映表百分比
+// （exp_add_race / drop_add_race / ...），specific + All。
+int query_cond_pct(object player, string key, string kind,
+                   string value) {
+    return cond_pct(query_equip_bonus(player)[key], kind, value);
+}
+
+// 魔法傷害百分比（bMagicAddRace/bMagicAddEle/bMagicAtkEle +
+// bSkillAtk）：map_d 魔法技能結算用，與物理
+// query_damage_bonus_pct 對稱。
+int query_magic_damage_bonus_pct(object player, string skill,
+                                 mapping def) {
+    if (!def) return 0;
+    mapping bonus = query_equip_bonus(player);
+    int pct = skill ? bonus["skill_atk"][skill] : 0;
+    pct += race_cond_pct(bonus["magic_add_race"], def);
+    // 段C：bMagicAddRace2 條件池 + LHZ_DUN SC（官方
+    // bAddRace2 與 bMagicAddRace2 同 val1）
+    pct += race_cond_pct(bonus["magic_add_race2"], def);
+    pct += query_sc_race2_damage_pct(player, def);
+    pct += cond_pct(bonus["magic_add_ele"], "element",
+                    def["element"]);
+    pct += cond_pct(bonus["magic_add_size"], "size", def["size"]);
+    pct += cond_pct(bonus["magic_add_class"], "class",
+                    def["class"] ? def["class"] : "Normal");
+    // S.MATK 特性池（bSMatk + 裝備 SPL 增量）：魔法傷害百分比
+    pct += bonus["s_matk"];
+    return pct;
+}
+
+// 不可破壞查詢：kind = weapon/helm/armor/shield/garment/
+// shoes（bUnbreakable* 旗標）；破壞/精煉損壞路徑接線用。
+int query_unbreakable(object player, string kind) {
+    mapping bonus = query_equip_bonus(player);
+    return bonus["unbreakable"][kind] ? 1 : 0;
+}
+
+// 狀態抗性百分比（bResEff 條件池 + STA 裝備增量的全域
+// status_resist_rate）：eff_ref 為 Eff_* 選擇器 id 或名稱，
+// clamp 0..100；受擊狀態結算接線用。
+int query_res_eff_pct(object player, mixed eff_ref) {
+    mapping bonus = query_equip_bonus(player);
+    int pct = bonus["res_eff"][eff_ref] +
+        bonus["status_resist_rate"];
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+// 無視防禦百分比（物理 def / 魔法 mdef）：種族 + 階級兩池相加，
+// clamp 0..100。map_d 結算時以此折減 mob 防禦。
+int query_ignore_def_pct(object player, mapping def, int magic) {
+    if (!def) return 0;
+    mapping bonus = query_equip_bonus(player);
+    int pct = race_cond_pct(
+        bonus[magic ? "ignore_mdef_race_rate"
+                    : "ignore_def_race_rate"], def);
+    pct += cond_pct(
+        bonus[magic ? "ignore_mdef_class_rate"
+                    : "ignore_def_class_rate"],
+        "class", def["class"] ? def["class"] : "Normal");
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+// bAddMonsterDropItemGroup 群組表（LPC 設定）：群組名 -> aegis
+// 清單，擊殺時隨機挑一。rAthena 的 IG_* 群組在此以小表對映，
+// 未知群組回 0（map_d 明確 log，不靜默）。
+mapping drop_groups() {
+    return ([
+        "IG_Recover": ({ "Red_Potion", "Orange_Potion", "Apple" }),
+        "IG_Potion": ({ "Red_Potion", "Orange_Potion",
+                        "Yellow_Potion", "White_Potion" }),
+        "IG_Food": ({ "Apple", "Clover" }),
+        "IG_Ore": ({ "Jellopy", "Sticky_Mucus" }),
+    ]);
+}
+
+// 種族條件池查詢（exp_add_race/drop_add_race/crit_add_race/
+// hp_gain_value...）：Race + RaceGroups + All。
+int query_race_cond_pct(object player, string key, mapping def) {
+    return race_cond_pct(query_equip_bonus(player)[key], def);
+}
+
+// 掉落/bonus 物品參照解析：id（int）或 AegisName/AliasName（string）。
+mapping resolve_drop_item(mixed item_ref) {
+    if (intp(item_ref)) return by_id[item_ref];
+    if (stringp(item_ref)) return by_aegis[item_ref];
+    return 0;
+}
+
+// ---- 精煉（Renewal 形狀，+0..+20）--------------------------------
+// 機率/材料/安全值形狀對照 rAthena db/re/refine.yml；數值為
+// 本遊戲 LPC 設定。安全值內必成；濃縮礦成功率 = 一般 +
+// enriched_rate_bonus（封頂 10000）；HD 礦同一般率但失敗
+// 保護：降 hd_downgrade 級、不破壞，高段（目前 >=10）降級
+// 下限 hd_floor（10），即 +10 衝 +11 失敗停在 +10。
+// 一般/濃縮礦失敗：目標 <=10 破壞銷毀（destroyed，rAthena
+// 形狀）；目標 >10 實例損壞（broken=1、精煉保留、不可穿、
+// 修復後可用，high_break_mode="broken" 可改 "destroy"）。
+mapping refine_config() {
+    return ([
+        "max_refine": 20,
+        "break_on_fail": 1,
+        "high_break_mode": "broken",
+        "hd_downgrade": 1,
+        "hd_floor": 10,
+        "enriched_rate_bonus": 3000,
+        // 安全精煉值（衝到此值必成）：武器等級 1-5 / 防具等級 1-2
+        "safe_weapon": ([ 1: 7, 2: 6, 3: 5, 4: 4, 5: 3 ]),
+        "safe_armor": ([ 1: 4, 2: 3 ]),
+        // 目標精煉值 -> 一般礦成功率（萬分比）；安全值內覆寫
+        // 10000。+11..+20 高段形狀：10% 遞減至 0.5%。
+        "rates": ([ 1: 10000, 2: 10000, 3: 10000, 4: 10000,
+                    5: 6000, 6: 4000, 7: 4000, 8: 2000,
+                    9: 2000, 10: 1000, 11: 1000, 12: 800,
+                    13: 600, 14: 500, 15: 400, 16: 300,
+                    17: 200, 18: 150, 19: 100, 20: 50 ]),
+        // 材料（AegisName 原文欄位相容）：一般 / 濃縮 / HD。
+        // 高段沿用同表（HD 保護走 hd 礦）；要換高段專屬礦
+        // 改 material_high 覆寫（目標 >10 時優先）。
+        "material_high": ([ "weapon": ([ "normal": "Oridecon",
+                "enriched": "Enriched_Oridecon",
+                "hd": "HD_Oridecon" ]),
+            "armor": ([ "normal": "Elunium",
+                "enriched": "Enriched_Elunium",
+                "hd": "HD_Elunium" ]) ]),
+        "material_weapon": ([
+            1: ([ "normal": "Phracon",
+                  "enriched": "Enriched_Oridecon",
+                  "hd": "HD_Oridecon" ]),
+            2: ([ "normal": "Emveretarcon",
+                  "enriched": "Enriched_Oridecon",
+                  "hd": "HD_Oridecon" ]),
+            3: ([ "normal": "Oridecon",
+                  "enriched": "Enriched_Oridecon",
+                  "hd": "HD_Oridecon" ]),
+            4: ([ "normal": "Oridecon",
+                  "enriched": "Enriched_Oridecon",
+                  "hd": "HD_Oridecon" ]),
+            5: ([ "normal": "Etherdeocon",
+                  "enriched": "Enriched_Etherdeocon",
+                  "hd": "HD_Oridecon" ]),
+        ]),
+        "material_armor": ([
+            1: ([ "normal": "Elunium",
+                  "enriched": "Enriched_Elunium",
+                  "hd": "HD_Elunium" ]),
+            2: ([ "normal": "Ethernium",
+                  "enriched": "Enriched_Ethernium",
+                  "hd": "HD_Elunium" ]),
+        ]),
+        // 精煉費用（zeny）：武器依等級 / 防具；高段費用倍率
+        // = 目標-9（+11 兩倍、+20 十一倍，LPC 設定）
+        "fee_weapon": ([ 1: 50, 2: 200, 3: 1000, 4: 1000, 5: 1000 ]),
+        "fee_armor": 2000,
+        "high_fee": 1,
+        // 每級精煉加成：武器 ATK 依武器等級（2/3/5/7/8）、
+        // 防具 DEF 每級 +1；+11 起每級以 over_multiplier 倍
+        // 計（over-refine 加成形狀）
+        "atk_per_refine": ([ 1: 2, 2: 3, 3: 5, 4: 7, 5: 8 ]),
+        "def_per_refine": 1,
+        "over_multiplier": 2,
+    ]);
+}
+
+int weapon_level_of(mapping item) {
+    int lv = item && intp(item["weapon_level"])
+        ? item["weapon_level"] : 0;
+    return lv >= 1 && lv <= 5 ? lv : 1;
+}
+int armor_level_of(mapping item) {
+    int lv = item && intp(item["armor_level"])
+        ? item["armor_level"] : 0;
+    return lv >= 1 && lv <= 2 ? lv : 1;
+}
+int is_weapon(mapping item) {
+    return item && item["type"] == "Weapon" ? 1 : 0;
+}
+
+// 安全精煉值；不可精煉回 -1。
+int refine_safe(mapping item) {
+    if (!item || !item["refineable"]) return -1;
+    mapping cfg = refine_config();
+    return is_weapon(item)
+        ? cfg["safe_weapon"][weapon_level_of(item)]
+        : cfg["safe_armor"][armor_level_of(item)];
+}
+
+// 衝 target（目前值+1）的成功率萬分比；ore_kind =
+// "normal"/"enriched"/"hd"。不可精煉/超上限回 -1。
+int refine_rate(mapping item, int target, string ore_kind) {
+    mapping cfg = refine_config();
+    if (!item || !item["refineable"]) return -1;
+    if (target < 1 || target > cfg["max_refine"]) return -1;
+    if (target <= refine_safe(item)) return 10000;
+    int rate = cfg["rates"][target];
+    // battle config 精煉加成（adm/battle_config）
+    rate += load_object("/adm/battle_config")
+        ->query("refine_rate_bonus");
+    if (ore_kind == "enriched") {
+        rate += cfg["enriched_rate_bonus"];
+        if (rate > 10000) rate = 10000;
+    }
+    if (rate > 10000) rate = 10000;
+    if (rate < 0) rate = 0;
+    return rate;
+}
+
+// 材料：target>10 時 material_high 覆寫優先（weapon/armor）。
+string refine_material_for(mapping item, string ore_kind,
+                           int target) {
+    mapping cfg = refine_config();
+    if (target > 10) {
+        mapping high = cfg["material_high"]
+            [is_weapon(item) ? "weapon" : "armor"];
+        if (high && high[ore_kind]) return high[ore_kind];
+    }
+    mapping table = is_weapon(item)
+        ? cfg["material_weapon"][weapon_level_of(item)]
+        : cfg["material_armor"][armor_level_of(item)];
+    return table ? table[ore_kind] : 0;
+}
+string refine_material(mapping item, string ore_kind) {
+    return refine_material_for(item, ore_kind, 0);
+}
+
+// 費用：target>10 且 high_fee 時乘 (target-9)。
+int refine_fee_for(mapping item, int target) {
+    mapping cfg = refine_config();
+    int fee = is_weapon(item)
+        ? cfg["fee_weapon"][weapon_level_of(item)]
+        : cfg["fee_armor"];
+    if (cfg["high_fee"] && target > 10) fee *= target - 9;
+    return fee;
+}
+int refine_fee(mapping item) { return refine_fee_for(item, 0); }
+
+// 精煉加成結算（query_equip_bonus 用）：+10 內每級 atk_per，
+// +11.. 每級 atk_per*over_multiplier；防具 DEF 同形。
+mapping refine_bonus(mapping item, int refine) {
+    mapping out = ([ "attack": 0, "magic_attack": 0,
+                     "defense": 0 ]);
+    if (!item || refine <= 0) return out;
+    mapping cfg = refine_config();
+    if (refine > cfg["max_refine"]) refine = cfg["max_refine"];
+    int base = refine < 10 ? refine : 10;
+    int over = refine > 10 ? refine - 10 : 0;
+    if (is_weapon(item)) {
+        int per = cfg["atk_per_refine"][weapon_level_of(item)];
+        int atk = per * base +
+            per * cfg["over_multiplier"] * over;
+        out["attack"] = atk;
+        if (item["magic_attack"]) out["magic_attack"] = atk;
+    } else {
+        out["defense"] = cfg["def_per_refine"] * base +
+            cfg["def_per_refine"] * cfg["over_multiplier"] * over;
+    }
+    return out;
+}
+
+// 精煉一件實例。roll 0..9999 確定性擲骰。
+// 回 ([ "ok":1, "success":, "refine":新值, "uid":, "aegis":,
+//       "broken":0/1（銷毀或損壞）, "destroyed":0/1,
+//       "downgraded":0/1, "protected":0/1（HD 下限保護）,
+//       "rate":, "material":, "fee": ])
+// 或 ([ "ok":0, "code":, "error":繁中 ])
+// code: 1 未知/不可精煉 2 不在背包 3 已達上限 4 材料不足
+//       5 zeny 不足 6 礦種不合法 7 裝備損壞（先修復）。
+// 材料/費用嘗試即消耗。銷毀時穿著先卸下、實例移除（卡片
+// 一併消失）；高段損壞時穿著先卸下、broken=1 保留實例。
+mapping refine_instance(object player, int uid, string ore_kind,
+                        int roll, mapping p) {
+    mapping cfg = refine_config();
+    mapping inst = player->query_instance(uid);
+    if (!inst)
+        return ([ "ok": 0, "code": 2, "error": "裝備不在背包中" ]);
+    string aegis = inst["aegis"];
+    mapping item = query_by_aegis(aegis);
+    if (!item || !item["refineable"] || !equip_slot(item))
+        return ([ "ok": 0, "code": 1, "error": "此裝備無法精煉" ]);
+    if (member_array(ore_kind,
+                     ({ "normal", "enriched", "hd" })) < 0)
+        return ([ "ok": 0, "code": 6, "error": "礦石種類不合法" ]);
+    if (inst["broken"])
+        return ([ "ok": 0, "code": 7,
+                  "error": "裝備已損壞，請先修復" ]);
+    int cur = inst["refine"];
+    if (cur >= cfg["max_refine"])
+        return ([ "ok": 0, "code": 3, "error": "已達精煉上限" ]);
+    string material = refine_material_for(item, ore_kind, cur + 1);
+    if (!material || player->query_item_count(material) < 1)
+        return ([ "ok": 0, "code": 4,
+                  "error": "精煉材料不足：" +
+                           (material ? material : "?") ]);
+    int fee = refine_fee_for(item, cur + 1);
+    if (player->query_zeny() < fee)
+        return ([ "ok": 0, "code": 5, "error": "zeny 不足" ]);
+    int rate = refine_rate(item, cur + 1, ore_kind);
+    player->add_item(material, -1);
+    player->spend_zeny(fee);
+    int success = (roll % 10000) < rate ? 1 : 0;
+    mapping out = ([ "ok": 1, "success": success, "rate": rate,
+                     "material": material, "fee": fee, "uid": uid,
+                     "aegis": aegis, "broken": 0, "destroyed": 0,
+                     "downgraded": 0, "protected": 0,
+                     "refine": cur ]);
+    if (success) {
+        player->update_instance(uid, ([ "refine": cur + 1 ]));
+        out["refine"] = cur + 1;
+    } else if (ore_kind == "hd" && cfg["hd_downgrade"]) {
+        int down = cur - cfg["hd_downgrade"];
+        if (cur >= cfg["hd_floor"] && down < cfg["hd_floor"])
+            down = cfg["hd_floor"];
+        if (down < 0) down = 0;
+        player->update_instance(uid, ([ "refine": down ]));
+        out["refine"] = down;
+        out["downgraded"] = down < cur ? 1 : 0;
+        out["protected"] = down == cur ? 1 : 0;
+    } else if (cfg["break_on_fail"]) {
+        // 穿著中先卸下（bonus 結束）
+        mapping worn = player->query_equipment_uids();
+        foreach (mixed slot in keys(worn))
+            if (worn[slot] == uid) unequip(player, slot, p);
+        if (cur + 1 > 10 && cfg["high_break_mode"] == "broken") {
+            player->update_instance(uid, ([ "broken": 1 ]));
+            out["broken"] = 1;
+            out["refine"] = cur;
+        } else {
+            player->take_instance(uid);
+            out["broken"] = 1;
+            out["destroyed"] = 1;
+            out["refine"] = 0;
+        }
+    }
+    query_equip_bonus(player);
+    return out;
+}
+
+// 精煉（aegis 相容入口）：代表實例（穿著中優先）。
+mapping refine(object player, string aegis, string ore_kind,
+               int roll, mapping p) {
+    mapping item = query_by_aegis(aegis);
+    if (!item || !item["refineable"] || !equip_slot(item))
+        return ([ "ok": 0, "code": 1, "error": "此裝備無法精煉" ]);
+    if (member_array(ore_kind,
+                     ({ "normal", "enriched", "hd" })) < 0)
+        return ([ "ok": 0, "code": 6, "error": "礦石種類不合法" ]);
+    mapping inst = player->preferred_instance(aegis);
+    if (!inst)
+        return ([ "ok": 0, "code": 2, "error": "裝備不在背包中" ]);
+    return refine_instance(player, inst["uid"], ore_kind, roll, p);
+}
+
+// ---- 卡片鑲嵌 ------------------------------------------------------
+// 卡片為 Type: Card 物品（堆疊），EquipScript bonus 宣告即
+// 鑲嵌效果（rAthena 形狀）。鑲嵌消耗卡片、佔該實例 Slots
+// 一洞；卸卡費用與成功率 LPC 設定，失敗卡片消失、裝備無損
+// （fail_loses_card 設定可改為卡片保留）。
+mapping card_config() {
+    return ([
+        "remove_fee": 10000,
+        "remove_rate": 9000,       // 萬分比
+        "fail_loses_card": 1,
+    ]);
+}
+
+// 收集一件實例已鑲卡片的 bonus entries（bonus-only）。
+mapping collect_card_bonuses_uid(object player, int uid,
+                                 mapping p) {
+    p = script_player(player, p);
+    object script_d = load_object("/adm/daemons/script_d");
+    mixed *entries = ({});
+    mapping inst = player->query_instance(uid);
+    if (!inst) return ([ "ok": 1, "bonuses": entries ]);
+    foreach (mixed card_aegis in inst["cards"]) {
+        mapping card = query_by_aegis(card_aegis);
+        if (!card)
+            return ([ "ok": 0,
+                      "error": "未知卡片 " + card_aegis ]);
+        mapping r = script_d->run_equip_script(p["conn"], p, card,
+                                               "equip", 1);
+        if (!r["ok"]) return r;
+        entries += r["bonuses"];
+    }
+    return ([ "ok": 1, "bonuses": entries ]);
+}
+
+// aegis 相容入口（代表實例）。
+mapping collect_card_bonuses(object player, string aegis,
+                             mapping p) {
+    mapping inst = player->preferred_instance(aegis);
+    if (!inst) return ([ "ok": 1, "bonuses": ({}) ]);
+    return collect_card_bonuses_uid(player, inst["uid"], p);
+}
+
+// 穿著中實例的欄位 bonus 重算（本體 bonus-only + 卡片）。
+mapping refresh_slot_bonuses_uid(object player, int uid,
+                                 mapping p) {
+    mapping worn = player->query_equipment_uids();
+    string slot = 0;
+    foreach (mixed s in keys(worn))
+        if (worn[s] == uid) slot = s;
+    if (!slot) return ([ "ok": 1, "worn": 0 ]);
+    mapping inst = player->query_instance(uid);
+    if (!inst) return ([ "ok": 1, "worn": 0 ]);
+    p = script_player(player, p);
+    mapping item = query_by_aegis(inst["aegis"]);
+    mapping r = load_object("/adm/daemons/script_d")
+        ->run_equip_script(p["conn"], p, item, "equip", 1);
+    if (!r["ok"]) return r;
+    mapping cards = collect_card_bonuses_uid(player, uid, p);
+    if (!cards["ok"]) return cards;
+    player->set_equip_bonuses(slot, r["bonuses"] + cards["bonuses"]);
+    query_equip_bonus(player);
+    return ([ "ok": 1, "worn": 1, "slot": slot ]);
+}
+
+mapping refresh_slot_bonuses(object player, string aegis,
+                             mapping p) {
+    mapping inst = player->preferred_instance(aegis);
+    if (!inst) return ([ "ok": 1, "worn": 0 ]);
+    return refresh_slot_bonuses_uid(player, inst["uid"], p);
+}
+
+// 鑲卡到指定實例：消耗背包卡片一張。
+// code: 1 未知裝備/卡片 2 裝備不在背包 3 卡片不在背包
+//       4 無空洞 5 卡片 EquipScript 錯誤（不消耗、rollback）。
+mapping insert_card_instance(object player, int uid,
+                             string card_aegis, mapping p) {
+    mapping inst = player->query_instance(uid);
+    if (!inst)
+        return ([ "ok": 0, "code": 2, "error": "裝備不在背包中" ]);
+    string aegis = inst["aegis"];
+    mapping item = query_by_aegis(aegis);
+    mapping card = query_by_aegis(card_aegis);
+    if (!item || !equip_slot(item) || !card ||
+        card["type"] != "Card")
+        return ([ "ok": 0, "code": 1,
+                  "error": "裝備或卡片不合法" ]);
+    if (player->query_item_count(card_aegis) < 1)
+        return ([ "ok": 0, "code": 3, "error": "卡片不在背包中" ]);
+    mixed *cards = player->copy_array(inst["cards"]);
+    if (sizeof(cards) >= item["slots"])
+        return ([ "ok": 0, "code": 4,
+                  "error": "此裝備沒有空的卡片洞" ]);
+    // 先驗卡片 script 可收集，再消耗（失敗不吃卡）
+    player->update_instance(uid,
+        ([ "cards": cards + ({ card_aegis }) ]));
+    mapping check = collect_card_bonuses_uid(player, uid, p);
+    if (!check["ok"]) {
+        player->update_instance(uid, ([ "cards": cards ]));
+        return ([ "ok": 0, "code": 5, "error": check["error"] ]);
+    }
+    player->add_item(card_aegis, -1);
+    mapping refreshed = refresh_slot_bonuses_uid(player, uid, p);
+    return ([ "ok": 1, "aegis": aegis, "uid": uid,
+              "card": card_aegis,
+              "slots_used": sizeof(cards) + 1,
+              "slots": item["slots"], "worn": refreshed["worn"] ]);
+}
+
+mapping insert_card(object player, string aegis,
+                    string card_aegis, mapping p) {
+    mapping item = query_by_aegis(aegis);
+    mapping card = query_by_aegis(card_aegis);
+    if (!item || !equip_slot(item) || !card ||
+        card["type"] != "Card")
+        return ([ "ok": 0, "code": 1,
+                  "error": "裝備或卡片不合法" ]);
+    mapping inst = player->preferred_instance(aegis);
+    if (!inst)
+        return ([ "ok": 0, "code": 2, "error": "裝備不在背包中" ]);
+    return insert_card_instance(player, inst["uid"],
+                                card_aegis, p);
+}
+
+// 自指定實例卸卡：idx 為卡片序。roll 0..9999。費用嘗試即收；
+// 成功卡片回背包（堆疊），失敗依 card_config。
+// code: 1 未知裝備 2 無此卡片 3 zeny 不足。
+mapping remove_card_instance(object player, int uid, int idx,
+                             int roll, mapping p) {
+    mapping cfg = card_config();
+    mapping inst = player->query_instance(uid);
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "未知裝備" ]);
+    string aegis = inst["aegis"];
+    mapping item = query_by_aegis(aegis);
+    mixed *cards = player->copy_array(inst["cards"]);
+    if (idx < 0 || idx >= sizeof(cards))
+        return ([ "ok": 0, "code": 2, "error": "沒有這張卡片" ]);
+    if (player->query_zeny() < cfg["remove_fee"])
+        return ([ "ok": 0, "code": 3, "error": "zeny 不足" ]);
+    string card_aegis = cards[idx];
+    player->spend_zeny(cfg["remove_fee"]);
+    int success = (roll % 10000) < cfg["remove_rate"] ? 1 : 0;
+    if (success || cfg["fail_loses_card"]) {
+        mixed *rest = cards[0..idx-1] + cards[idx+1..];
+        player->update_instance(uid, ([ "cards": rest ]));
+        if (success) player->add_item(card_aegis, 1);
+        refresh_slot_bonuses_uid(player, uid, p);
+    }
+    return ([ "ok": 1, "success": success, "aegis": aegis,
+              "uid": uid, "card": card_aegis,
+              "fee": cfg["remove_fee"],
+              "slots_used": sizeof(
+                  player->query_cards_uid(uid)),
+              "slots": item ? item["slots"] : 0 ]);
+}
+
+mapping remove_card(object player, string aegis, int idx,
+                    int roll, mapping p) {
+    mapping item = query_by_aegis(aegis);
+    if (!item) return ([ "ok": 0, "code": 1, "error": "未知裝備" ]);
+    mapping inst = player->preferred_instance(aegis);
+    if (!inst)
+        return ([ "ok": 0, "code": 2, "error": "沒有這張卡片" ]);
+    return remove_card_instance(player, inst["uid"], idx, roll, p);
+}

@@ -1,0 +1,664 @@
+// 副本（instance）daemon：建立/進入/重置/銷毀/超時清理骨架。
+//
+// 形狀比照 rAthena instance_db + instance_* npc 指令：副本定義
+// 是 LPC 設定（definitions()），driver 不含副本概念；建立時
+// 向 map_d 註冊一張實例地圖（模板地圖格子 + 模板 spawn 的
+// 獨立複本，map 名 inst<定義id>_<實例id>），成員 warp 進去；
+// 銷毀/超時把成員送回 return 點、清怪、註銷地圖。instance
+// 變數（script 'var 作用域）存實例紀錄，script_d 以 segment
+// 進出同步（見 script_d instance_vars_in/out）。
+//
+// 段B 真流程：建立時快照綁定隊員（bound_members，之後
+// 換隊/退隊不影響資格、新隊員不可進）、完成獎勵結算
+// （complete_instance：exp/job_exp/zeny/物品發給在場
+// 成員、冪等防重發）、冷卻（完成後 cooldown 秒內
+// 同擁有者/同隊伍不可重建，code 4）、狀態機
+// （open->completed->destroyed）、剩餘時間查詢、
+// 封包形狀（0x00dc instance info，packet_for 產生、
+// 成員 conn 經 map_d send_core 送出；ro 模式未對映
+// 真 client memorial 封包，誠實近似）。
+//
+// NPC 複製（段B）：定義 no_npc=0（對齊 instance_db
+// NoNpc=false）時建立即把模板地圖 script NPC + shop 複製
+// 進實例地圖（clone 名 "<id>@<原名>"，instance_npcname
+// 同形狀；. 變數作用域獨立、'var 走實例作用域、OnInit
+// 在實例內重跑），銷毀清理、重置重新複製（變數歸零）。
+// warp 不複製（出口走 leave_instance）。
+//
+// 冷卻持久化（段B）：cooldowns + next_id 落 journal
+// store（mmorpg_store_*，/data/instance.journal/.snapshot，
+// 比照 account_d：journal 為權威、save_object
+// /data/instance.o 相容檢視），重啟不清除；過期條目在
+// 開機/查詢/sweep 時清理（記憶體 + journal delete）。
+// 實例本身不跨重啟（地圖/clone 皆 runtime）。
+//
+// 誠實缺口：單人也可建立（骨架形狀，rAthena 多數副本
+// 要求組隊）；node 分圖時實例地圖只存在建立它的
+// process，map node role 不落盤（冷卻為該 process
+// 記憶體形狀，coordinator 權威路由未接）；ro 模式
+// clone NPC 無 entity/NAID 呈現（demo 對話以 clone 名）。
+
+nosave mapping instances;   // id -> 實例紀錄（runtime）
+int next_id;                // 實例 id 序號（持久化不重用）
+mapping cooldowns;          // "def:owner:char"/"def:party:id"
+                            // -> 到期 epoch（持久化）
+nosave int remote;          // map node role 不落盤
+nosave int store_ready;
+
+string save_path() { return "/data/instance"; }
+
+// store 被外部關閉（mmorpg_reset/測試順序）時懶重開，
+// 比照 account_d ensure_store。
+void ensure_store() {
+    if (remote || !store_ready) return;
+    if (member_array("instance", mmorpg_store_list()) >= 0) return;
+    catch(mkdir("/data"));
+    mmorpg_store_open("instance", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ]));
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+    if (!store_ready) return;
+    ensure_store();
+    mmorpg_store_put("instance", "meta",
+                     ([ "next_id": next_id ]));
+    foreach (mixed key in keys(cooldowns))
+        mmorpg_store_put("instance", "cooldown:" + key,
+                         ([ "until": cooldowns[key] ]));
+}
+
+// 過期冷卻清理（記憶體 + journal）；回清除數。
+int prune_cooldowns(int now) {
+    int n = 0;
+    foreach (mixed key in keys(cooldowns))
+        if (cooldowns[key] <= now) {
+            map_delete(cooldowns, key);
+            n++;
+            if (!remote && store_ready) {
+                ensure_store();
+                catch(mmorpg_store_delete("instance",
+                                          "cooldown:" + key));
+            }
+        }
+    if (n) persist();
+    return n;
+}
+
+// 從 journal store 還原冷卻/next_id；有資料回 1。
+int restore_from_store() {
+    mapping all = mmorpg_store_all("instance");
+    if (!mapp(all["meta"])) return 0;
+    cooldowns = ([]);
+    int now = time();
+    foreach (mixed key in keys(all)) {
+        if (strlen(key) < 9 || key[0..8] != "cooldown:")
+            continue;
+        int until = mapp(all[key]) ? all[key]["until"] : 0;
+        if (until > now) cooldowns[key[9..]] = until;
+        else catch(mmorpg_store_delete("instance", key));
+    }
+    next_id = all["meta"]["next_id"] ? all["meta"]["next_id"] : 1;
+    return 1;
+}
+
+void create() {
+    instances = ([]);
+    cooldowns = ([]);
+    next_id = 1;
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    store_ready = 0;
+    if (remote) return;
+    catch(mkdir("/data"));
+    catch(mmorpg_store_open("instance", "/data",
+        ([ "fsync": "batch", "snapshot_every": 64 ])));
+    store_ready = 1;
+    if (restore_from_store()) {
+        write("[instance] restored cooldowns=" +
+              sizeof(cooldowns) + " next_id=" + next_id +
+              " from journal store\n");
+        return;
+    }
+    if (file_size(save_path() + ".o") > 0 &&
+        restore_object(save_path())) {
+        if (!mapp(cooldowns)) cooldowns = ([]);
+        if (!next_id) next_id = 1;
+        // restore_object 會重置全域（含 nosave）；先還原
+        // runtime 旗標再清理/遷移，persist 才進 journal。
+        instances = ([]);
+        remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") ==
+            "map";
+        store_ready = 1;
+        prune_cooldowns(time());
+        persist();   // 遷移進 journal store
+        write("[instance] restored cooldowns=" +
+              sizeof(cooldowns) + " next_id=" + next_id +
+              " from save file\n");
+    }
+}
+
+// 副本定義（LPC 設定）：id/name_zh/template（模板地圖）/
+// enter_x,enter_y/return_map,return_x,return_y/time_limit
+// （秒，0=無限）/idle_timeout（秒無人活動銷毀，0=無限）/
+// min_level（進入等級門檻）/cooldown（完成後獎勵冷卻
+// 秒）/max_members（0=不限）/destroyable（手動銷毀開關，
+// 對齊 instance_db Destroyable）/no_npc（1=不複製模板
+// NPC，對齊 instance_db NoNpc）/reward（完成獎勵：
+// exp/job_exp/zeny/items aegis->數量）。
+mapping definitions() {
+    return ([
+        1: ([ "id": 1, "name_zh": "封印試煉場",
+              "template": "prt_maze01",
+              "enter_x": 50, "enter_y": 12,
+              "return_map": "prontera", "return_x": 50,
+              "return_y": 55, "time_limit": 3600,
+              "idle_timeout": 300, "min_level": 1,
+              "cooldown": 3600, "max_members": 12,
+              "destroyable": 1, "no_npc": 0,
+              "reward": ([ "exp": 1000, "job_exp": 500,
+                           "zeny": 10000,
+                           "items": ([ "White_Potion": 3 ]) ]) ]),
+    ]);
+}
+
+// 狀態碼（封包 state 欄位）：0 open 1 completed 2 destroyed
+int state_code(string state) {
+    if (state == "completed") return 1;
+    if (state == "destroyed") return 2;
+    return 0;
+}
+
+// 剩餘秒數（無時限回 -1；已到期回 0）。
+int remaining_time(int id) {
+    mapping inst = instances[id];
+    if (!inst || !inst["expires"]) return -1;
+    int left = inst["expires"] - time();
+    return left > 0 ? left : 0;
+}
+
+// 冷卻剩餘秒數（同擁有者或同隊伍任一命中取大者；
+// 查詢順手清理過期條目）。
+int cooldown_remaining(mixed def_ref, int owner_char_id,
+                       int party_id) {
+    mapping def = query_definition(def_ref);
+    if (!def) return 0;
+    int now = time();
+    prune_cooldowns(now);
+    int left = 0;
+    mixed *keys_list = ({ def["id"] + ":owner:" + owner_char_id });
+    if (party_id)
+        keys_list += ({ def["id"] + ":party:" + party_id });
+    foreach (mixed key in keys_list)
+        if (cooldowns[key] && cooldowns[key] - now > left)
+            left = cooldowns[key] - now;
+    return left;
+}
+
+void start_cooldown(mapping inst) {
+    mapping def = query_definition(inst["def_id"]);
+    int cd = intp(inst["cooldown"]) ? inst["cooldown"]
+        : (def && def["cooldown"] ? def["cooldown"] : 0);
+    if (!cd) return;
+    int until = time() + cd;
+    cooldowns[inst["def_id"] + ":owner:" + inst["owner"]] = until;
+    if (inst["party_id"])
+        cooldowns[inst["def_id"] + ":party:" +
+                  inst["party_id"]] = until;
+    persist();
+    write("[instance] cooldown def=" + inst["def_id"] +
+          " owner=" + inst["owner"] + " party=" +
+          inst["party_id"] + " until=" + until + "\n");
+}
+
+// 清除冷卻（管理/script 入口，如活動重置）；回清除條數。
+int clear_cooldown(mixed def_ref, int owner_char_id,
+                   int party_id) {
+    mapping def = query_definition(def_ref);
+    if (!def) return 0;
+    mixed *keys_list = ({ def["id"] + ":owner:" + owner_char_id });
+    if (party_id)
+        keys_list += ({ def["id"] + ":party:" + party_id });
+    int n = 0;
+    foreach (mixed key in keys_list)
+        if (member_array(key, keys(cooldowns)) >= 0) {
+            map_delete(cooldowns, key);
+            n++;
+            if (!remote && store_ready) {
+                ensure_store();
+                catch(mmorpg_store_delete("instance",
+                                          "cooldown:" + key));
+            }
+        }
+    if (n) persist();
+    return n;
+}
+
+// 封包形狀（0x00dc server->client instance info）：
+// op 1 建立 2 進入 3 完成 4 銷毀 5 查詢 6 離開。
+mapping packet_for(int id, int op) {
+    mapping inst = instances[id];
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "op": op,
+                  "instance_id": id, "def_id": 0, "state": 2,
+                  "remaining": 0, "members": 0,
+                  "max_members": 0, "cooldown": 0,
+                  "name": "", "map": "" ]);
+    mapping def = query_definition(inst["def_id"]);
+    return ([ "ok": 1, "code": 0, "op": op,
+              "instance_id": id, "def_id": inst["def_id"],
+              "state": state_code(inst["state"]),
+              "remaining": remaining_time(id),
+              "members": sizeof(inst["members"]),
+              "max_members": def ? def["max_members"] : 0,
+              "cooldown": cooldown_remaining(inst["def_id"],
+                  inst["owner"], inst["party_id"]),
+              "name": inst["name_zh"], "map": inst["map"] ]);
+}
+
+// 把封包送給在場成員（有 conn 者；ro 模式 send_core
+// 未對映時不送，形狀以 packet_for 為準）。
+void notify_members(mapping inst, int op) {
+    mapping packet = packet_for(inst["id"], op);
+    object map_d = load_object("/adm/daemons/map_d");
+    foreach (mixed char_id in keys(inst["member_records"])) {
+        mapping p = inst["member_records"][char_id];
+        if (p && p["conn"])
+            map_d->send_core(p["conn"], 0x00dc, packet);
+    }
+}
+
+// 以 id 或繁中名查定義；查無回 0。
+mixed query_definition(mixed def_ref) {
+    mapping defs = definitions();
+    if (intp(def_ref)) return defs[def_ref] ? defs[def_ref] : 0;
+    if (stringp(def_ref))
+        foreach (mixed id in keys(defs))
+            if (defs[id]["name_zh"] == def_ref) return defs[id];
+    return 0;
+}
+
+mapping query_instance(int id) { return instances[id]; }
+int query_count() { return sizeof(instances); }
+mixed *query_instance_ids() { return keys(instances); }
+
+// NPC 複製編排：npc_d 建 clone 紀錄、script_d 註冊
+// compiled/. 作用域並跑 OnInit（'var 寫入本實例，故實例
+// 紀錄必須先存在）。回 clone script 名陣列。
+mixed *clone_instance_npcs(mapping inst) {
+    object npc_d = load_object("/adm/daemons/npc_d");
+    object script_d = load_object("/adm/daemons/script_d");
+    mixed *names = npc_d->clone_instance_npcs(inst["template"],
+                                              inst["map"],
+                                              inst["id"]);
+    foreach (mixed clone in names) {
+        mapping rec = npc_d->query_script_by_name(clone);
+        if (rec)
+            script_d->register_instance_npc(clone,
+                                            rec["base_name"],
+                                            inst["id"]);
+    }
+    write("[instance] npc clones id=" + inst["id"] + " count=" +
+          sizeof(names) + "\n");
+    return names;
+}
+
+// NPC clone 清理：script_d 註銷（compiled/. 變數/timer）
+// + npc_d 移除紀錄（script+shop）。
+void remove_instance_npcs(mapping inst) {
+    object script_d = load_object("/adm/daemons/script_d");
+    mixed *names = load_object("/adm/daemons/npc_d")
+        ->remove_instance_npcs(inst["id"]);
+    foreach (mixed clone in names)
+        script_d->unregister_instance_npc(clone);
+    inst["npcs"] = ({});
+}
+
+// 玩家目前所在的實例 id（成員表比對）；不在副本回 0。
+int instance_of_char(int char_id) {
+    foreach (mixed id in keys(instances))
+        if (instances[id]["members"][char_id]) return id;
+    return 0;
+}
+
+// 同定義同擁有者（或同隊伍）的既有實例 id；無回 0。
+int find_for(mixed def_ref, int owner_char_id, int party_id) {
+    mapping def = query_definition(def_ref);
+    if (!def) return 0;
+    foreach (mixed id in keys(instances)) {
+        mapping inst = instances[id];
+        if (inst["def_id"] != def["id"]) continue;
+        if (inst["owner"] == owner_char_id) return id;
+        if (party_id && inst["party_id"] == party_id) return id;
+    }
+    return 0;
+}
+
+// 建立實例。opts 可覆寫 time_limit/idle_timeout/cooldown/
+// no_npc（測試/活動用 LPC 設定；cooldown 覆寫寫入實例供
+// start_cooldown 用）。回 ([ "ok":1, "id":, "map":,
+// "npcs": clone 名陣列, "packet": ]) 或
+// ([ "ok":0, "code":, "error": 繁中 ])；
+// code: 1 未知副本 2 已有同副本實例（id 欄帶既有 id）
+// 3 地圖註冊失敗 4 冷卻中（cooldown 欄帶剩餘秒）。
+mapping create_instance(mixed def_ref, int owner_char_id,
+                        int party_id, mapping opts) {
+    mapping def = query_definition(def_ref);
+    if (!def)
+        return ([ "ok": 0, "code": 1,
+                  "error": "未知副本：" + def_ref ]);
+    int existing = find_for(def["id"], owner_char_id, party_id);
+    if (existing)
+        return ([ "ok": 0, "code": 2, "id": existing,
+                  "error": "已有進行中的「" + def["name_zh"] +
+                           "」副本" ]);
+    int cd_left = cooldown_remaining(def["id"], owner_char_id,
+                                     party_id);
+    if (cd_left > 0 && !(opts && opts["ignore_cooldown"]))
+        return ([ "ok": 0, "code": 4, "cooldown": cd_left,
+                  "error": "「" + def["name_zh"] +
+                           "」冷卻中，剩餘 " + cd_left + " 秒" ]);
+    int id = next_id++;
+    string map = "inst" + def["id"] + "_" + id;
+    object map_d = load_object("/adm/daemons/map_d");
+    if (!map_d->register_instance_map(map, def["template"]))
+        return ([ "ok": 0, "code": 3,
+                  "error": "副本的地圖註冊失敗" ]);
+    int now = time();
+    int limit = opts && intp(opts["time_limit"])
+        ? opts["time_limit"] : def["time_limit"];
+    int idle = opts && intp(opts["idle_timeout"])
+        ? opts["idle_timeout"] : def["idle_timeout"];
+    // 隊伍綁定快照：建立當下隊員名單（擁有者必含）；
+    // 之後退隊/換隊不影響資格、新入隊者不可進。
+    mapping bound = ([ owner_char_id: 1 ]);
+    if (party_id) {
+        mapping party = load_object("/adm/daemons/social_d")
+            ->party_of(owner_char_id);
+        if (party && party["id"] == party_id)
+            foreach (mixed cid in party["members"])
+                bound[cid] = 1;
+    }
+    instances[id] = ([ "id": id, "def_id": def["id"],
+        "name_zh": def["name_zh"], "map": map,
+        "template": def["template"], "owner": owner_char_id,
+        "party_id": party_id, "members": ([]),
+        "member_records": ([]), "vars": ([]),
+        "bound_members": bound, "state": "open",
+        "rewarded": ([]), "npcs": ({}),
+        "no_npc": opts && intp(opts["no_npc"])
+            ? opts["no_npc"] : (def["no_npc"] ? 1 : 0),
+        "cooldown": opts && intp(opts["cooldown"])
+            ? opts["cooldown"] : def["cooldown"],
+        "created": now, "last_active": now,
+        "time_limit": limit, "idle_timeout": idle,
+        "expires": limit > 0 ? now + limit : 0 ]);
+    persist();   // next_id 落盤，crash 後 id 不重用
+    if (limit > 0) call_out("expire_instance", limit + 0.0, id);
+    if (idle > 0) call_out("idle_check", idle + 0.0, id);
+    // NPC 複製（no_npc=0）：紀錄先存在，clone OnInit 的
+    // 'var 寫入才有實例作用域可落。
+    if (!instances[id]["no_npc"])
+        instances[id]["npcs"] =
+            clone_instance_npcs(instances[id]);
+    write("[instance] created " + def["name_zh"] + " id=" + id +
+          " map=" + map + " owner=" + owner_char_id + "\n");
+    return ([ "ok": 1, "id": id, "map": map,
+              "npcs": instances[id]["npcs"],
+              "packet": packet_for(id, 1) ]);
+}
+
+// 進入資格：擁有者或建立時綁定隊員（快照）、等級門檻。
+// 舊實例無綁定表時退回同隊伍判定。回 1 可進。
+int can_enter(int id, mapping p) {
+    mapping inst = instances[id];
+    if (!inst || !p) return 0;
+    mapping def = query_definition(inst["def_id"]);
+    if (p["ob"] && p["ob"]->query_level() < def["min_level"])
+        return 0;
+    if (p["char_id"] == inst["owner"]) return 1;
+    if (mapp(inst["bound_members"]))
+        return inst["bound_members"][p["char_id"]] ? 1 : 0;
+    if (inst["party_id"]) {
+        mapping party = load_object("/adm/daemons/social_d")
+            ->party_of(p["char_id"]);
+        if (party && party["id"] == inst["party_id"]) return 1;
+    }
+    return 0;
+}
+
+// 把玩家送進實例（warp 走 map_d；headless/無連線時只改
+// 紀錄地圖，測試形狀）。回 ok mapping。
+mapping enter_instance(int id, mapping p) {
+    mapping inst = instances[id];
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "副本不存在" ]);
+    if (!can_enter(id, p))
+        return ([ "ok": 0, "code": 2,
+                  "error": "你沒有進入此副本的資格（需建立時綁定隊員）" ]);
+    mapping def = query_definition(inst["def_id"]);
+    if (inst["state"] != "open" &&
+        !inst["members"][p["char_id"]])
+        return ([ "ok": 0, "code": 4,
+                  "error": "副本已完成或關閉，不可再進入" ]);
+    if (def["max_members"] &&
+        !inst["members"][p["char_id"]] &&
+        sizeof(inst["members"]) >= def["max_members"])
+        return ([ "ok": 0, "code": 5,
+                  "error": "副本人數已滿" ]);
+    inst["members"][p["char_id"]] = 1;
+    inst["member_records"][p["char_id"]] = p;
+    inst["last_active"] = time();
+    if (p["conn"]) {
+        int ok = load_object("/adm/daemons/map_d")->script_warp(
+            p["conn"], p, inst["map"], def["enter_x"],
+            def["enter_y"]);
+        if (!ok) {
+            map_delete(inst["members"], p["char_id"]);
+            map_delete(inst["member_records"], p["char_id"]);
+            return ([ "ok": 0, "code": 3,
+                      "error": "傳送進副本失敗" ]);
+        }
+    } else {
+        p["map"] = inst["map"];
+    }
+    write("[instance] " + p["name"] + " entered id=" + id +
+          " map=" + inst["map"] + "\n");
+    notify_members(inst, 2);
+    return ([ "ok": 1, "id": id, "map": inst["map"],
+              "packet": packet_for(id, 2) ]);
+}
+
+// 把一名成員送回 return 點並移出成員表。
+void evacuate(mapping inst, int char_id) {
+    mapping p = inst["member_records"][char_id];
+    mapping def = query_definition(inst["def_id"]);
+    if (p) {
+        if (p["conn"] && p["map"] == inst["map"])
+            load_object("/adm/daemons/map_d")->script_warp(
+                p["conn"], p, def["return_map"], def["return_x"],
+                def["return_y"]);
+        else if (p["map"] == inst["map"])
+            p["map"] = def["return_map"];
+    }
+    map_delete(inst["members"], char_id);
+    map_delete(inst["member_records"], char_id);
+}
+
+// 完成副本：獎勵結算給在場成員（exp/job_exp/zeny/物品，
+// 定義 reward 形狀）、狀態 open->completed、起冷卻、
+// 通知成員封包。冪等：已完成再呼叫回 code 2 不重發。
+// opts 可覆寫 reward（活動/測試 LPC 設定）。
+mapping complete_instance(int id, mapping opts) {
+    mapping inst = instances[id];
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "副本不存在" ]);
+    if (inst["state"] == "completed")
+        return ([ "ok": 0, "code": 2,
+                  "error": "副本已完成，獎勵已結算" ]);
+    mapping def = query_definition(inst["def_id"]);
+    mapping reward = opts && mapp(opts["reward"])
+        ? opts["reward"] : def["reward"];
+    mapping granted = ([]);
+    foreach (mixed char_id in keys(inst["member_records"])) {
+        mapping p = inst["member_records"][char_id];
+        if (!p || !p["ob"] || inst["rewarded"][char_id])
+            continue;
+        inst["rewarded"][char_id] = 1;
+        if (reward) {
+            if (reward["exp"] || reward["job_exp"])
+                p["ob"]->gain_exp(reward["exp"] ? reward["exp"] : 0,
+                    reward["job_exp"] ? reward["job_exp"] : 0);
+            if (reward["zeny"])
+                p["ob"]->gain_zeny(reward["zeny"]);
+            if (mapp(reward["items"]))
+                foreach (mixed aegis in keys(reward["items"]))
+                    p["ob"]->add_item(aegis,
+                                      reward["items"][aegis]);
+        }
+        granted[char_id] = 1;
+    }
+    inst["state"] = "completed";
+    inst["completed"] = time();
+    inst["last_active"] = time();
+    start_cooldown(inst);
+    notify_members(inst, 3);
+    write("[instance] completed id=" + id + " rewarded=" +
+          sizeof(granted) + "\n");
+    return ([ "ok": 1, "id": id, "granted": granted,
+              "reward": reward, "packet": packet_for(id, 3) ]);
+}
+
+// 離開副本：單一成員送回 return 點（實例保留）。
+mapping leave_instance(int id, int char_id) {
+    mapping inst = instances[id];
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "副本不存在" ]);
+    if (!inst["members"][char_id])
+        return ([ "ok": 0, "code": 2, "error": "不在此副本中" ]);
+    evacuate(inst, char_id);
+    inst["last_active"] = time();
+    return ([ "ok": 1, "id": id, "packet": packet_for(id, 6) ]);
+}
+
+// 銷毀實例：通知成員、成員送回、清怪、註銷地圖、
+// 變數清除。冷卻只在完成時起算（防獎勵重刷；手動/
+// 超時/閒置銷毀不罰冷卻，可立即重建）。
+// reason 供 log（manual/expired/idle/reset）；manual 且
+// 定義 destroyable=0 時拒絕（回 0）。
+int destroy_instance(int id, string reason) {
+    mapping inst = instances[id];
+    if (!inst) return 0;
+    mapping def = query_definition(inst["def_id"]);
+    if (reason == "manual" && def &&
+        member_array("destroyable", keys(def)) >= 0 &&
+        !def["destroyable"])
+        return 0;
+    inst["state"] = "destroyed";
+    notify_members(inst, 4);
+    foreach (mixed char_id in keys(inst["members"]))
+        evacuate(inst, char_id);
+    remove_instance_npcs(inst);
+    load_object("/adm/daemons/map_d")
+        ->unregister_instance_map(inst["map"]);
+    map_delete(instances, id);
+    write("[instance] destroyed id=" + id + " (" + reason + ")\n");
+    return 1;
+}
+
+// 重置實例：變數清除、怪重生（地圖註銷重註冊）、NPC
+// clone 清理後重新複製（. 變數歸零、OnInit 重跑）、時限
+// 重計；成員留在副本內並送回入口。回 ok mapping。
+mapping reset_instance(int id) {
+    mapping inst = instances[id];
+    if (!inst)
+        return ([ "ok": 0, "code": 1, "error": "副本不存在" ]);
+    object map_d = load_object("/adm/daemons/map_d");
+    remove_instance_npcs(inst);
+    map_d->unregister_instance_map(inst["map"]);
+    if (!map_d->register_instance_map(inst["map"],
+                                      inst["template"]))
+        return ([ "ok": 0, "code": 2,
+                  "error": "副本重置失敗（地圖註冊）" ]);
+    inst["vars"] = ([]);
+    if (!inst["no_npc"])
+        inst["npcs"] = clone_instance_npcs(inst);
+    inst["state"] = "open";
+    inst["rewarded"] = ([]);
+    int now = time();
+    inst["created"] = now;
+    inst["last_active"] = now;
+    inst["expires"] = inst["time_limit"] > 0
+        ? now + inst["time_limit"] : 0;
+    if (inst["time_limit"] > 0)
+        call_out("expire_instance", inst["time_limit"] + 0.0, id);
+    mapping def = query_definition(inst["def_id"]);
+    foreach (mixed char_id in keys(inst["member_records"])) {
+        mapping p = inst["member_records"][char_id];
+        if (p["conn"])
+            map_d->script_warp(p["conn"], p, inst["map"],
+                               def["enter_x"], def["enter_y"]);
+    }
+    write("[instance] reset id=" + id + "\n");
+    return ([ "ok": 1, "id": id, "map": inst["map"] ]);
+}
+
+void expire_instance(int id) {
+    mapping inst = instances[id];
+    if (!inst) return;
+    // 重置後舊 call_out 提前觸發時以 expires 為準再排
+    int now = time();
+    if (inst["expires"] && now < inst["expires"]) {
+        call_out("expire_instance",
+                 (inst["expires"] - now) + 0.0, id);
+        return;
+    }
+    destroy_instance(id, "expired");
+}
+
+void idle_check(int id) {
+    mapping inst = instances[id];
+    if (!inst || !inst["idle_timeout"]) return;
+    int idle_for = time() - inst["last_active"];
+    if (!sizeof(inst["members"]) &&
+        idle_for >= inst["idle_timeout"]) {
+        destroy_instance(id, "idle");
+        return;
+    }
+    call_out("idle_check", inst["idle_timeout"] + 0.0, id);
+}
+
+// 以指定時刻掃描超時/閒置實例並銷毀（call_out 之外的
+// 確定性清理入口，測試與維護用；順手清理過期冷卻）。
+// 回銷毀數。
+int sweep(int now) {
+    prune_cooldowns(now);
+    int n = 0;
+    foreach (mixed id in keys(instances)) {
+        mapping inst = instances[id];
+        if (!inst) continue;
+        if (inst["expires"] && now >= inst["expires"]) {
+            destroy_instance(id, "expired");
+            n++;
+        } else if (inst["idle_timeout"] &&
+                   !sizeof(inst["members"]) &&
+                   now - inst["last_active"] >=
+                       inst["idle_timeout"]) {
+            destroy_instance(id, "idle");
+            n++;
+        }
+    }
+    return n;
+}
+
+// instance 變數存取（script_d 同步用）。
+mapping query_vars(int id) {
+    return instances[id] ? instances[id]["vars"] : ([]);
+}
+void set_vars(int id, mapping vars) {
+    if (instances[id]) instances[id]["vars"] = vars;
+}
+void touch(int id) {
+    if (instances[id]) instances[id]["last_active"] = time();
+}

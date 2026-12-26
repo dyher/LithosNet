@@ -1,0 +1,242 @@
+// Char server daemon：驗證 login auth code、提供角色
+// 清單（重複紀錄）、建立／刪除，並交接給 map server。
+
+int map_port;
+mapping conns;   // conn -> account_id
+
+void create() { conns = ([]); }
+void set_map_port(int port) { map_port = port; }
+
+void on_connect(int conn, mapping info) {
+    write("[char] connect " + info["remote"] + "\n");
+}
+
+void on_disconnect(int conn, string reason) {
+    map_delete(conns, conn);
+    write("[char] disconnect " + conn + " " + reason + "\n");
+}
+
+void on_error(int conn, string message) {
+    write("[char] error conn=" + conn + " " + message + "\n");
+}
+
+int ro_mode() {
+    return load_object("/adm/daemons/packetver_d")->query_mode() == "ro";
+}
+
+// CHARACTER_INFO 紀錄：以角色存檔欄位填，缺的給骨架預設。
+mapping charinfo_record(mapping ch, int slot) {
+    return ([
+        "char_id": ch["char_id"], "exp": ch["base_exp"] ? ch["base_exp"] : 0,
+        "money": ch["zeny"] ? ch["zeny"] : 0,
+        "jobexp": ch["job_exp"] ? ch["job_exp"] : 0,
+        "joblevel": ch["job_level"] ? ch["job_level"] : 1,
+        "bodystate": 0, "healthstate": 0, "effectstate": 0,
+        "virtue": 0, "honor": 0, "jobpoint": 0,
+        "hp": ch["hp"] ? ch["hp"] : 100,
+        "maxhp": ch["max_hp"] ? ch["max_hp"] : 100,
+        "sp": ch["sp"] ? ch["sp"] : 50,
+        "maxsp": ch["max_sp"] ? ch["max_sp"] : 50,
+        "walkspeed": 150, "job": ch["job"], "hair": 1, "weapon": 0,
+        "level": ch["level"], "skillpoint": 0,
+        "head_bottom": 0, "shield": 0, "head_top": 0, "head_mid": 0,
+        "hair_color": 0, "clothes_color": 0, "name": ch["name"],
+        "str": ch["str"] ? ch["str"] : 1, "agi": ch["agi"] ? ch["agi"] : 1,
+        "vit": ch["vit"] ? ch["vit"] : 1, "int": ch["int"] ? ch["int"] : 1,
+        "dex": ch["dex"] ? ch["dex"] : 1, "luk": ch["luk"] ? ch["luk"] : 1,
+        "slot": slot, "rename": 0, "map": ch["map"] + ".gat",
+        "delete_date": 0, "robe": 0, "slotchange": 0,
+        "rename_addon": 0,
+        "sex": ch["gender"] == "female" ? 0 : 1,
+    ]);
+}
+
+void send_char_list(int conn, int account_id) {
+    mixed *chars = load_object("/adm/daemons/account_d")->chars_of(account_id);
+    mixed *records = ({});
+    int slot;
+    for (slot = 0; slot < sizeof(chars); slot++) {
+        mapping ch = chars[slot];
+        records += ({ ([
+            "char_id": ch["char_id"], "slot": slot, "name": ch["name"],
+            "job": ch["job"], "level": ch["level"], "map": ch["map"],
+            "x": ch["x"], "y": ch["y"],
+        ]) });
+    }
+    if (ro_mode()) {
+        mixed *infos = ({});
+        for (slot = 0; slot < sizeof(chars); slot++)
+            infos += ({ charinfo_record(chars[slot], slot) });
+        mmorpg_conn_send(conn, 0x006b, ([
+            "total": sizeof(infos), "premium_start": 0,
+            "premium_end": 0, "extension": "", "chars": infos,
+        ]));
+        return;
+    }
+    mmorpg_conn_send(conn, 0x006b,
+        ([ "count": sizeof(records), "chars": records ]));
+}
+
+void on_char_enter(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    object account_d = load_object("/adm/daemons/account_d");
+    if (!account_d->verify_auth(f["account_id"], f["auth"], f["login2"])) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 1 ]));
+        return;
+    }
+    conns[conn] = f["account_id"];
+    if (ro_mode()) {
+        // 真 client 形狀：char server 先回送 4 bytes account_id
+        mmorpg_conn_send_raw(conn,
+            mmorpg_pack("<I", f["account_id"]));
+    }
+    write("[char] account " + f["account_id"] + " char list\n");
+    send_char_list(conn, f["account_id"]);
+}
+
+void on_char_create(int conn, mapping packet) {
+    int account_id = conns[conn];
+    if (!account_id) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 3 ]));
+        return;
+    }
+    mapping f = packet["fields"];
+    mapping ch = load_object("/adm/daemons/account_d")
+        ->create_char(account_id, f["name"], f["job"]);
+    if (!ch) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 4 ]));
+        return;
+    }
+    write("[char] created " + ch["name"] + " id=" + ch["char_id"] + "\n");
+    send_char_list(conn, account_id);
+}
+
+void on_char_delete(int conn, mapping packet) {
+    int account_id = conns[conn];
+    if (!account_id) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 3 ]));
+        return;
+    }
+    if (!load_object("/adm/daemons/account_d")
+            ->delete_char(account_id, packet["fields"]["slot"])) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 5 ]));
+        return;
+    }
+    send_char_list(conn, account_id);
+}
+
+void on_char_select(int conn, mapping packet) {
+    int account_id = conns[conn];
+    if (!account_id) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 3 ]));
+        return;
+    }
+    mapping ch = load_object("/adm/daemons/account_d")
+        ->char_of(account_id, packet["fields"]["slot"]);
+    if (!ch) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 2 ]));
+        return;
+    }
+    // 依 char 儲存的地圖路由：本地地圖 -> 直接交接；
+    // 別的 process 服務的地圖 -> 在那邊準備 handoff token
+    // （node_d），等它 ack 再回覆。
+    object node_d = load_object("/adm/daemons/node_d");
+    mapping route = node_d->route_for_map(ch["map"]);
+    if (!route) {
+        mmorpg_conn_send(conn, 0x006c, ([ "code": 6 ]));
+        write("[char] select refused: no node serves " + ch["map"] +
+              "\n");
+        return;
+    }
+    if (route["local"]) {
+        send_zonesvr(conn, ch["char_id"], ch["map"], map_port, "");
+        return;
+    }
+    object account_d2 = load_object("/adm/daemons/account_d");
+    mapping snapshot = ([
+        "account_id": account_id, "char": ch,
+        "account_vars": account_d2->account_vars(account_id),
+        "uid_block": account_d2->reserve_item_uid_block(100000),
+        "map": ch["map"], "x": ch["x"], "y": ch["y"],
+    ]);
+    string id = node_d->request_handoff(snapshot, this_object(),
+        "handoff_ready",
+        ([ "conn": conn, "char_id": ch["char_id"],
+           "map": ch["map"], "x": ch["x"], "y": ch["y"] ]));
+    if (!id) mmorpg_conn_send(conn, 0x006c, ([ "code": 6 ]));
+}
+
+// node_d ack：告訴 client 遠端 map port + token。
+void handoff_ready(mapping data) {
+    if (!data["ok"]) {
+        mmorpg_conn_send(data["conn"], 0x006c, ([ "code": 6 ]));
+        return;
+    }
+    write("[char] handoff char=" + data["char_id"] + " -> " +
+          data["map"] + " map_port=" + data["map_port"] + "\n");
+    send_zonesvr(data["conn"], data["char_id"], data["map"],
+                 data["map_port"], data["token"]);
+}
+
+// HC_NOTIFY_ZONESVR：ro 模式真形狀（map 名加 .gat、ip/port/domain；
+// 跨 process token 無欄位可放，ro 模式跨 process 移交為缺口，
+// 見 docs/協定對齊.md）；demo 模式維持自有形狀。
+void send_zonesvr(int conn, int char_id, string map, int port,
+                  string token) {
+    if (ro_mode()) {
+        string ip = mmorpg_env("NEOLITH_PUBLIC_IP", "127.0.0.1");
+        int a, b, c, d;
+        sscanf(ip, "%d.%d.%d.%d", a, b, c, d);
+        mapping body = ([
+            "char_id": char_id, "map": map + ".gat",
+            "ip": a + (b << 8) + (c << 16) + (d << 24),
+            "port": port,
+        ]);
+        if (load_object("/adm/daemons/packetver_d")
+                ->query_packetver() >= 20170315) {
+            body["domain"] = ip;
+            mmorpg_conn_send(conn, 0x0ac5, body);
+        } else {
+            mmorpg_conn_send(conn, 0x0071, body);
+        }
+        return;
+    }
+    mapping ch = load_object("/adm/daemons/account_d")->char_by_id(char_id);
+    mmorpg_conn_send(conn, 0x0071, ([
+        "char_id": char_id, "map": map, "map_port": port,
+        "x": ch ? ch["x"] : 0, "y": ch ? ch["y"] : 0,
+        "token": token,
+    ]));
+}
+
+// CH_MAKE_CHAR（ro）：job 欄位為起始職業（0 初心者）；成功回
+// char list（真 client 另有 0x0b6f 單筆回覆，骨架以清單代替，
+// 缺口文件化），失敗回 0x006e。
+void on_ro_char_create(int conn, mapping packet) {
+    int account_id = conns[conn];
+    mapping f = packet["fields"];
+    mapping ch = account_id && load_object("/adm/daemons/account_d")
+        ->create_char(account_id, f["name"], f["job"]);
+    if (!ch) {
+        mmorpg_conn_send(conn, 0x006e, ([ "code": 0 ]));
+        return;
+    }
+    send_char_list(conn, account_id);
+}
+
+// CH_DELETE_CHAR（ro）：以 char_id 找 slot 刪除；成功 0x006f。
+void on_ro_char_delete(int conn, mapping packet) {
+    int account_id = conns[conn];
+    mixed *chars = account_id
+        ? load_object("/adm/daemons/account_d")->chars_of(account_id)
+        : ({});
+    int slot = -1;
+    for (int i = 0; i < sizeof(chars); i++)
+        if (chars[i]["char_id"] == packet["fields"]["char_id"]) slot = i;
+    if (slot < 0 || !load_object("/adm/daemons/account_d")
+            ->delete_char(account_id, slot)) {
+        mmorpg_conn_send(conn, 0x0070, ([ "code": 0 ]));
+        return;
+    }
+    mmorpg_conn_send(conn, 0x006f, ([]));
+}

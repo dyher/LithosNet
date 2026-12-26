@@ -1,0 +1,66 @@
+// Login server daemon（骨架）：驗證帳號、發 auth code、
+// 告訴 client char server 在哪監聽。全部 wire format 在
+// protocols.lpc；本檔是純遊戲邏輯。
+
+int char_port;
+
+void set_char_port(int port) { char_port = port; }
+
+void on_connect(int conn, mapping info) {
+    write("[login] connect " + info["remote"] + "\n");
+}
+
+void on_disconnect(int conn, string reason) {
+    write("[login] disconnect " + conn + " " + reason + "\n");
+}
+
+void on_error(int conn, string message) {
+    write("[login] error conn=" + conn + " " + message + "\n");
+}
+
+void on_login(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    object account_d = load_object("/adm/daemons/account_d");
+    mapping acct = account_d->check_login(f["name"], f["pass"]);
+    if (!acct) {
+        if (load_object("/adm/daemons/packetver_d")->query_mode() == "ro")
+            mmorpg_conn_send(conn, 0x006a,
+                ([ "code": 1, "block_date": "" ]));
+        else
+            mmorpg_conn_send(conn, 0x006a, ([ "code": 1 ]));
+        return;
+    }
+    mapping auth = account_d->issue_auth(acct["id"]);
+    write("[login] " + f["name"] + " ok, account " + acct["id"] + "\n");
+    object pv = load_object("/adm/daemons/packetver_d");
+    if (pv->query_mode() == "ro") {
+        // 真形狀 AC_ACCEPT_LOGIN：char server 清單一筆（本機
+        // 127.0.0.1；部署時以 NEOLITH_PUBLIC_IP 覆寫，LPC 設定）
+        string ip = mmorpg_env("NEOLITH_PUBLIC_IP", "127.0.0.1");
+        int a, b, c, d;
+        sscanf(ip, "%d.%d.%d.%d", a, b, c, d);
+        mapping server = ([
+            "ip": a + (b << 8) + (c << 16) + (d << 24),
+            "port": char_port, "name": "NeolithSharp",
+            "users": 0, "type": 0, "new": 0,
+        ]);
+        mapping body = ([
+            "auth": auth["auth"], "account_id": acct["id"],
+            "login2": auth["login2"], "last_ip": 0,
+            "last_login": "", "sex": acct["sex"],
+            "servers": ({ server }),
+        ]);
+        if (pv->query_packetver() >= 20170315) {
+            server["unknown"] = allocate_buffer(128);
+            body["token"] = "";
+            mmorpg_conn_send(conn, 0x0ac4, body);
+        } else {
+            mmorpg_conn_send(conn, 0x0069, body);
+        }
+        return;
+    }
+    mmorpg_conn_send(conn, 0x0069, ([
+        "auth": auth["auth"], "account_id": acct["id"],
+        "login2": auth["login2"], "char_port": char_port, "sex": acct["sex"],
+    ]));
+}

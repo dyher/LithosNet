@@ -1,0 +1,433 @@
+// Quest daemon（ES2 adm/daemons 風格）：透過 driver 的通用
+// YAML parser 匯入 rAthena quest_db YAML（欄位對映是此處的
+// LPC 設定），並持有 npc script 指令（script_d 中的
+// setquest/checkquest/completequest/erasequest/changequest）
+// 與地圖擊殺 hook 呼叫的任務狀態規則。
+//
+// 使用的 rAthena 欄位：Id、Title、TimeLimit（秒，0 = 無）、
+// Targets[{Mob,Count,Race,Size,Element,MinLevel,MaxLevel,Location}]
+// （Mob 是 mob aegis 名；沒有 Mob 的目標以 Race/Size/
+// Element/等級過濾條件比對）、Drops[{Mob,Item,Count,Rate}]
+// （任務物品掉落由下方 on_kill_drops 在擊殺時擲骰：Rate 以
+// 萬分之一計，Count 是玩家自此任務最多可持有的數量）。
+// Rewards{BaseExp,JobExp,Zeny,Items[{Item,Count}]} 是供任務
+// 清單封包使用的 LPC 設定擴充——rAthena quest_db 沒有獎勵
+// 欄位，npc script 在 completequest 後給獎（getitem/getexp），
+// 我們的也一樣。
+//
+// 每角色狀態在玩家物件的 feature/quest，持久化於角色紀錄；
+// 此處每個函式都接收該狀態 mapping 並就地修改，
+// 其形狀如下：
+//   ([ quest_id: ([ "state": "active"|"done", "counts": ({...}),
+//                   "start": 接取時的 unix 時間 ]) ])
+//
+// checkquest 語意（rAthena）：-1 未接取（或已過期）、
+// 0 已接取、目標未完成，1 目標完成，
+// 2 已標記完成（已呼叫 completequest）。
+
+mapping by_id;
+int drop_seed;   // 確定性的任務掉落擲骰（可測試）
+
+void create() {
+    by_id = ([]);
+    drop_seed = 4242;
+}
+
+object resource_d() { return load_object("/adm/daemons/resource_d"); }
+
+mixed *normalize_targets(mixed targets) {
+    object rd = resource_d();
+    mixed *out = ({});
+    if (!arrayp(targets)) return out;
+    foreach (mixed t in targets) {
+        if (!mapp(t)) continue;
+        int count = rd->int_or(t, "Count", 0);
+        if (count <= 0) continue;   // rAthena：Count 0 跳過該目標
+        out += ({ ([
+            "mob": rd->str_or(t, "Mob", ""),
+            "mob_id": rd->int_or(t, "MobId", 0) + 0,
+            "count": count,
+            "race": rd->str_or(t, "Race", ""),
+            "size": rd->str_or(t, "Size", ""),
+            "element": rd->str_or(t, "Element", ""),
+            "min_level": rd->int_or(t, "MinLevel", 0) + 0,
+            "max_level": rd->int_or(t, "MaxLevel", 0) + 0,
+            "location": rd->str_or(t, "Location", ""),
+        ]) });
+    }
+    return out;
+}
+
+mixed *normalize_drops(mixed drops) {
+    object rd = resource_d();
+    mixed *out = ({});
+    if (!arrayp(drops)) return out;
+    foreach (mixed d in drops)
+        if (mapp(d) && d["Item"])
+            out += ({ ([ "mob": rd->str_or(d, "Mob", ""),
+                         "mob_id": rd->int_or(d, "MobId", 0) + 0,
+                         "item": d["Item"],
+                         "count": rd->int_or(d, "Count", 1),
+                         "rate": rd->int_or(d, "Rate", 0) + 0 ]) });
+    return out;
+}
+
+mapping normalize_rewards(mixed rewards) {
+    object rd = resource_d();
+    mapping out = ([ "base_exp": 0, "job_exp": 0, "zeny": 0,
+                     "items": ({}) ]);
+    if (!mapp(rewards)) return out;
+    out["base_exp"] = rd->int_or(rewards, "BaseExp", 0) + 0;
+    out["job_exp"] = rd->int_or(rewards, "JobExp", 0) + 0;
+    out["zeny"] = rd->int_or(rewards, "Zeny", 0) + 0;
+    if (arrayp(rewards["Items"]))
+        foreach (mixed it in rewards["Items"])
+            if (mapp(it) && it["Item"])
+                out["items"] += ({ ([ "item": it["Item"],
+                    "count": rd->int_or(it, "Count", 1) ]) });
+    return out;
+}
+
+mapping normalize(mapping row) {
+    object rd = resource_d();
+    return ([
+        "id": rd->int_or(row, "Id", 0),
+        "title": rd->str_or(row, "Title", ""),
+        "time_limit": rd->int_or(row, "TimeLimit", 0) + 0,
+        "targets": normalize_targets(row["Targets"]),
+        "drops": normalize_drops(row["Drops"]),
+        "rewards": normalize_rewards(row["Rewards"]),
+    ]);
+}
+
+int add_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows) {
+        if (!mapp(row)) continue;
+        mapping quest = normalize(row);
+        if (!quest["id"]) continue;
+        by_id[quest["id"]] = quest;
+        n++;
+    }
+    return n;
+}
+
+int load_yaml(string path) {
+    mapping doc = resource_d()->parse_db_yaml_file(path);
+    if (!doc) { write("[quest_d] missing " + path + "\n"); return 0; }
+    return add_rows(doc["body"]);
+}
+
+// ---- Hercules .conf 形狀（雙相容第二輸入）--------------------------
+// quest_db.conf: Name 為標題、Targets/Drops 以 MobId/ItemId
+// 數字參照。載入時以 mob_d/item_d 已載入表解析成 aegis 名
+// （先載 item/mob 再載 quest，tools/hercules_import.py 的
+// 順序）；解析不到保留 MobId 供 target_matches 以 id 比對，
+// Mob 填 "#<id>" 哨兵避免空名誤配任何魔物。Hercules Drops
+// 無持有上限，Count 以 9999 近似（rAthena Count 為上限）。
+string conf_mob_name(int mob_id) {
+    if (!mob_id) return "";
+    mapping mob = load_object("/adm/daemons/mob_d")->query_mob(mob_id);
+    return mob ? mob["aegis"] : "#" + mob_id;
+}
+
+mapping translate_conf(mapping row) {
+    mapping out = ([ "Id": row["Id"] ]);
+    if (stringp(row["Name"])) out["Title"] = row["Name"];
+    if (intp(row["TimeLimit"])) out["TimeLimit"] = row["TimeLimit"];
+    if (arrayp(row["Targets"])) {
+        mixed *targets = ({});
+        foreach (mixed t in row["Targets"]) {
+            if (!mapp(t)) continue;
+            mapping target = ([ "Count": t["Count"] ]);
+            if (intp(t["MobId"]) && t["MobId"]) {
+                target["Mob"] = conf_mob_name(t["MobId"]);
+                target["MobId"] = t["MobId"];
+            }
+            if (arrayp(t["Level"]) && sizeof(t["Level"]) >= 2) {
+                target["MinLevel"] = t["Level"][0];
+                target["MaxLevel"] = t["Level"][1];
+            }
+            if (stringp(t["MapName"]))
+                target["Location"] = t["MapName"];
+            if (mapp(t["MobType"])) {
+                mapping mt = t["MobType"];
+                if (stringp(mt["Race"]))
+                    target["Race"] = mt["Race"];
+                if (stringp(mt["Size"]))
+                    target["Size"] = mt["Size"];
+                if (stringp(mt["Element"]))
+                    target["Element"] = mt["Element"];
+            }
+            targets += ({ target });
+        }
+        out["Targets"] = targets;
+    }
+    if (arrayp(row["Drops"])) {
+        mixed *drops = ({});
+        foreach (mixed d in row["Drops"]) {
+            if (!mapp(d)) continue;
+            mapping drop = ([ "Rate": d["Rate"], "Count": 9999 ]);
+            if (intp(d["ItemId"])) {
+                mapping item = load_object(
+                    "/adm/daemons/item_d")->query_item(d["ItemId"]);
+                drop["Item"] = item ? item["aegis"] : d["ItemId"];
+            }
+            if (intp(d["MobId"]) && d["MobId"]) {
+                drop["Mob"] = conf_mob_name(d["MobId"]);
+                drop["MobId"] = d["MobId"];
+            }
+            drops += ({ drop });
+        }
+        out["Drops"] = drops;
+    }
+    return out;
+}
+
+// 載入 Hercules quest_db.conf（root quest_db），與 load_yaml
+// 並存：同 id 後載覆寫。
+int load_conf_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows)
+        if (mapp(row)) n += add_rows(({ translate_conf(row) }));
+    return n;
+}
+
+int load_conf(string path) {
+    mixed *rows = resource_d()->parse_conf_db_file(path, "quest_db");
+    if (!rows) { write("[quest_d] missing " + path + "\n"); return 0; }
+    return load_conf_rows(rows);
+}
+
+mapping query_quest(int id) { return by_id[id]; }
+int query_count() { return sizeof(by_id); }
+
+// ---- 狀態規則 ------------------------------------------------------
+
+int objectives_met(mapping def, mapping rec) {
+    mixed *targets = def["targets"];
+    int i;
+    for (i = 0; i < sizeof(targets); i++) {
+        int have = i < sizeof(rec["counts"]) ? rec["counts"][i] : 0;
+        if (have < targets[i]["count"]) return 0;
+    }
+    return 1;
+}
+
+// 超過 TimeLimit 的進行中任務過期：紀錄被丟棄，
+// checkquest 再次回報 -1（rAthena 遊玩時間過期）。
+int expired(mapping def, mapping rec) {
+    return def["time_limit"] > 0 && rec["state"] == "active" &&
+           rec["start"] && time() > rec["start"] + def["time_limit"];
+}
+
+// setquest：開始任務。回 1；未知 / 已接取 / 已完成時回 0
+// （狀態永不默默重置）。
+int set_quest(mapping state, int id) {
+    mapping def = by_id[id];
+    if (!def || state[id]) return 0;
+    mixed *counts = ({});
+    foreach (mixed t in def["targets"]) counts += ({ 0 });
+    state[id] = ([ "state": "active", "counts": counts,
+                   "start": time() ]);
+    return 1;
+}
+
+// checkquest：-1 / 0 / 1 / 2，如上所述。可選的 mode
+// （rAthena PLAYTIME/HUNTING）由 script_d 接受並忽略：
+// 本骨架對每個 mode 都回報合併狀態。
+int check_quest(mapping state, int id) {
+    mapping def = by_id[id];
+    mapping rec = state[id];
+    if (!def || !rec) return -1;
+    if (expired(def, rec)) {
+        map_delete(state, id);
+        return -1;
+    }
+    if (rec["state"] == "done") return 2;
+    return objectives_met(def, rec) ? 1 : 0;
+}
+
+// completequest：將已接取任務標記完成（rAthena 不管目標
+// 是否達成都標記；script 先檢查 checkquest == 1 並自行
+// 給獎）。回 1，未接取時回 0。
+int complete_quest(mapping state, int id) {
+    mapping rec = state[id];
+    if (!rec || rec["state"] == "done") return 0;
+    rec["state"] = "done";
+    return 1;
+}
+
+// erasequest：完全丟棄紀錄（任務可再次接取）。
+int erase_quest(mapping state, int id) {
+    if (!state[id]) return 0;
+    map_delete(state, id);
+    return 1;
+}
+
+// changequest old,new：原子地抹除舊任務並開始新任務——
+// 新任務未知/已接取時，舊任務不受影響。
+int change_quest(mapping state, int old_id, int new_id) {
+    if (!by_id[new_id] || state[new_id]) return 0;
+    erase_quest(state, old_id);
+    return set_quest(state, new_id);
+}
+
+// 跨目標的總進度 / 目標（任務封包 + script 的
+// questprogress/questgoal 擴充）。
+int quest_progress(mapping state, int id) {
+    mapping rec = state[id];
+    if (!rec) return 0;
+    int n = 0;
+    foreach (mixed c in rec["counts"]) n += c;
+    return n;
+}
+
+int quest_goal(int id) {
+    mapping def = by_id[id];
+    if (!def) return 0;
+    int n = 0;
+    foreach (mixed t in def["targets"]) n += t["count"];
+    return n;
+}
+
+// 在地圖上被擊殺的 mob（mob_d 定義）是否符合某個目標？
+int target_matches(mapping target, mapping mob, string map) {
+    if (target["mob_id"] && target["mob_id"] != mob["id"])
+        return 0;
+    if (!target["mob_id"] && target["mob"] != "" &&
+        lower_case(target["mob"]) != lower_case(mob["aegis"]))
+        return 0;
+    if (target["race"] != "" && target["race"] != mob["race"]) return 0;
+    if (target["size"] != "" && target["size"] != mob["size"]) return 0;
+    if (target["element"] != "" && target["element"] != mob["element"])
+        return 0;
+    if (target["min_level"] && mob["level"] < target["min_level"])
+        return 0;
+    if (target["max_level"] && mob["level"] > target["max_level"])
+        return 0;
+    if (target["location"] != "" && target["location"] != map) return 0;
+    return 1;
+}
+
+// 擊殺 hook（map_d kill_mob）：推進每個目標符合的進行中
+// 任務；計數以目標上限封頂。回傳有進展的 quest id，
+// 供更新封包 / log 使用。
+mixed *on_kill(mapping state, mapping mob, string map) {
+    mixed *updated = ({});
+    foreach (mixed id in keys(state)) {
+        mapping def = by_id[id];
+        mapping rec = state[id];
+        if (!def || rec["state"] != "active") continue;
+        if (expired(def, rec)) { map_delete(state, id); continue; }
+        int advanced = 0, i;
+        for (i = 0; i < sizeof(def["targets"]); i++) {
+            mapping target = def["targets"][i];
+            if (rec["counts"][i] >= target["count"]) continue;
+            if (!target_matches(target, mob, map)) continue;
+            rec["counts"][i] = rec["counts"][i] + 1;
+            advanced = 1;
+        }
+        if (advanced) updated += ({ id });
+    }
+    return updated;
+}
+
+// 一筆任務清單/更新封包紀錄（adm/protocols.lpc 0x00aa/
+// 0x00ab 欄位形狀）。state：0 進行中、1 目標完成、2 已完成、
+// 3 已抹除（僅經 map_d 更新封包的 code 覆寫）。
+// 計算出的 0 加 +0：儲存的 LPC 0 讀回為 undefined，封包
+// 編碼會將其回報為缺少欄位。
+mapping quest_record(mapping state, int id) {
+    mapping def = by_id[id];
+    int code = check_quest(state, id);
+    mapping rewards = def ? def["rewards"] : ([]);
+    string target_mob = "";
+    if (def && sizeof(def["targets"]))
+        target_mob = def["targets"][0]["mob"];
+    return ([
+        "quest_id": id,
+        "state": (code < 0 ? 3 : code) + 0,
+        "progress": quest_progress(state, id) + 0,
+        "goal": quest_goal(id) + 0,
+        "title": def ? def["title"] : "",
+        "target_mob": target_mob,
+        "reward_exp": (rewards["base_exp"] ? rewards["base_exp"] : 0) + 0,
+        "reward_zeny": (rewards["zeny"] ? rewards["zeny"] : 0) + 0,
+    ]);
+}
+
+// 所有已接取任務的封包紀錄，依 id 排序以求輸出穩定。
+mixed *quest_list(mapping state) {
+    mixed *ids = sort_array(keys(state), 0);
+    mixed *out = ({});
+    foreach (mixed id in ids)
+        if (by_id[id]) out += ({ quest_record(state, id) });
+    return out;
+}
+
+// ---- 任務物品掉落（Drops[{Mob,Item,Count,Rate}]）-------------------
+
+// 與 map_d mob drop_roll 相同的 LCG 串流形狀，自有種子，
+// 使任務擲骰不擾動 mob 掉落序列。供測試注入種子。
+void set_drop_seed(int n) { drop_seed = n; }
+int query_drop_seed() { return drop_seed; }
+
+int drop_roll() {
+    drop_seed = (drop_seed * 1103515245 + 12345) & 0x7fffffff;
+    return drop_seed % 10000;
+}
+
+// 為一次擊殺擲任務物品掉落。state 是玩家的任務狀態
+// mapping，mob_aegis 是被擊殺 mob 的 aegis 名，held 是
+// 玩家目前物品計數（aegis -> 計數；逐件
+// feature/inventory query_item_count，或 query_inventory()）。
+// 只有進行中、未過期的任務擲骰；Drops 項目在其 Mob 為
+// 被擊殺 mob 時符合（不分大小寫；Mob 為空符合任何 mob）。
+// Count 是持有上限：held >= Count 時不擲骰（也不給予），
+// 使任務永不過量發放收集物品；同一次呼叫中較早的給予
+// 計入上限。每個符合資格的符合項目消耗一次擲骰，
+// roll < Rate 時成功（Rate >= 10000 必成功，
+// Rate <= 0 永不成功）。回傳 ({ ([ "quest_id":, "item":,
+// "count": 1 ]) }) 供 map_d 給予（背包或地面由 map_d 的
+// 掉落模式設定決定）；本 daemon 本身不給予任何東西。
+mixed *roll_quest_drops(mapping state, string mob_aegis, mapping held) {
+    mixed *out = ({});
+    mapping granted = ([]);
+    foreach (mixed id in sort_array(keys(state), 0)) {
+        mapping def = by_id[id];
+        mapping rec = state[id];
+        if (!def || rec["state"] != "active") continue;
+        if (expired(def, rec)) { map_delete(state, id); continue; }
+        foreach (mixed drop in def["drops"]) {
+            if (drop["mob"] != "" &&
+                lower_case(drop["mob"]) != lower_case(mob_aegis))
+                continue;
+            int have = (held && held[drop["item"]] ?
+                        held[drop["item"]] : 0) +
+                       (granted[drop["item"]] ?
+                        granted[drop["item"]] : 0);
+            if (have >= drop["count"]) continue;
+            if (drop_roll() >= drop["rate"]) continue;
+            granted[drop["item"]] = (granted[drop["item"]] ?
+                                     granted[drop["item"]] : 0) + 1;
+            out += ({ ([ "quest_id": id, "item": drop["item"],
+                         "count": 1 ]) });
+        }
+    }
+    return out;
+}
+
+// 供 map_d 擊殺 hook 使用的玩家物件形式：自玩家讀取任務
+// 狀態與持有計數（feature/quest + feature/inventory）。
+mixed *on_kill_drops(object player, string mob_aegis) {
+    mapping held = ([]);
+    foreach (mixed id in keys(player->query_quests())) {
+        mapping def = by_id[id];
+        if (!def) continue;
+        foreach (mixed drop in def["drops"])
+            held[drop["item"]] =
+                player->query_item_count(drop["item"]) + 0;
+    }
+    return roll_quest_drops(player->query_quests(), mob_aegis, held);
+}

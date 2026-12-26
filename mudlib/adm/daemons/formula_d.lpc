@@ -1,0 +1,947 @@
+// 戰鬥/交易公式 daemon（ES2 adm/daemons 風格）：本遊戲的公式
+// 設定集中於此，map_d（普攻/技能/受擊/商店）與 skill_d（屬性
+// 倍率查詢）共用同一套，不各算各的。driver 只提供通用
+// mmorpg_combat_batch（variance/crit 擲骰，seed 確定性）；
+// 命中/迴避/暴擊率/體型/屬性/防禦的「數值形狀」是這裡的
+// LPC 資料，換遊戲只換本檔。
+//
+// 對齊原則（誠實註記，詳見 docs/FORMULAS.md）：形狀比照
+// rAthena（10 屬性 x 4 級相剋表、武器 x 體型修正表、
+// hit = level + DEX、flee = level + AGI、命中率
+// 80 + hit - flee、暴擊 LUK/3、硬防 + 軟防、低買/高賣
+// 百分比表），數值為骨架量級近似，非 rAthena 逐值複刻：
+// 硬防百分比已進戰鬥池（combat_atk_def，battle_config
+// renewal_hard_defense 旋鈕預設開，可切回線性扣除）；
+// 軟防 VIT/2、魔法 INT/2。屬性表同屬性/被剋的負值
+// （吸收回復）夾到 0，不做屬性吸收治療。
+
+mapping element_table;  // 攻擊屬性 -> 防禦屬性 -> ({ lv1..lv4 }) 百分比
+mapping size_table;     // 武器 SubType -> 體型 -> 百分比
+mapping trait_table_cache; // 特性逐值表快取（trait_table 建）
+
+void create() {
+    // 屬性相剋表（百分比）：列 = 攻擊屬性，欄 = 防禦屬性，
+    // 每格為防禦方 ElementLevel 1..4 的倍率。段C 逐值對齊
+    // rAthena db/re/attr_fix.yml（10x10x4=400 格，renewal
+    // 表值域 0..200 無負值吸收格；element_factor 夾 0 為
+    // 防禦形狀、raw 查詢回原表值）。
+    // 例：無打靈1=90（非舊骨架 0）、水打毒1=150、毒打
+    // 地1=150、火打水1=90。
+    element_table = ([
+        "Neutral": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 100, 100, 100, 100 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 100, 100, 100, 100 }),
+            "Holy": ({ 100, 100, 100, 100 }), "Dark": ({ 100, 100, 100, 100 }), "Ghost": ({ 90, 70, 50, 0 }),
+            "Undead": ({ 100, 100, 100, 100 }),
+        ]),
+        "Water": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 25, 0, 0, 0 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 150, 175, 200, 200 }), "Wind": ({ 90, 80, 70, 60 }), "Poison": ({ 150, 150, 125, 125 }),
+            "Holy": ({ 100, 100, 100, 100 }), "Dark": ({ 100, 100, 100, 100 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 100, 100, 100, 100 }),
+        ]),
+        "Earth": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 25, 0, 0, 0 }),
+            "Fire": ({ 90, 80, 70, 60 }), "Wind": ({ 150, 175, 200, 200 }), "Poison": ({ 150, 150, 125, 125 }),
+            "Holy": ({ 100, 100, 100, 100 }), "Dark": ({ 100, 100, 100, 100 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 100, 100, 100, 100 }),
+        ]),
+        "Fire": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 90, 80, 70, 60 }), "Earth": ({ 150, 175, 200, 200 }),
+            "Fire": ({ 25, 0, 0, 0 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 150, 150, 125, 125 }),
+            "Holy": ({ 100, 100, 100, 100 }), "Dark": ({ 100, 100, 100, 100 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 125, 150, 175, 200 }),
+        ]),
+        "Wind": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 150, 175, 200, 200 }), "Earth": ({ 90, 80, 70, 60 }),
+            "Fire": ({ 100, 100, 100, 100 }), "Wind": ({ 25, 0, 0, 0 }), "Poison": ({ 150, 150, 125, 125 }),
+            "Holy": ({ 100, 100, 100, 100 }), "Dark": ({ 100, 100, 100, 100 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 100, 100, 100, 100 }),
+        ]),
+        "Poison": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 150, 150, 125, 125 }), "Earth": ({ 150, 150, 125, 125 }),
+            "Fire": ({ 150, 150, 125, 125 }), "Wind": ({ 150, 150, 125, 125 }), "Poison": ({ 0, 0, 0, 0 }),
+            "Holy": ({ 75, 75, 50, 50 }), "Dark": ({ 75, 75, 50, 50 }), "Ghost": ({ 75, 75, 50, 50 }),
+            "Undead": ({ 75, 50, 25, 0 }),
+        ]),
+        "Holy": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 100, 100, 100, 100 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 75, 75, 50, 50 }),
+            "Holy": ({ 0, 0, 0, 0 }), "Dark": ({ 125, 150, 175, 200 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 125, 150, 175, 200 }),
+        ]),
+        "Dark": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 100, 100, 100, 100 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 75, 75, 50, 50 }),
+            "Holy": ({ 125, 150, 175, 200 }), "Dark": ({ 0, 0, 0, 0 }), "Ghost": ({ 100, 100, 100, 100 }),
+            "Undead": ({ 0, 0, 0, 0 }),
+        ]),
+        "Ghost": ([
+            "Neutral": ({ 90, 70, 50, 0 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 100, 100, 100, 100 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 75, 75, 50, 50 }),
+            "Holy": ({ 90, 80, 70, 60 }), "Dark": ({ 90, 80, 70, 60 }), "Ghost": ({ 125, 150, 175, 200 }),
+            "Undead": ({ 100, 125, 150, 175 }),
+        ]),
+        "Undead": ([
+            "Neutral": ({ 100, 100, 100, 100 }), "Water": ({ 100, 100, 100, 100 }), "Earth": ({ 100, 100, 100, 100 }),
+            "Fire": ({ 90, 80, 70, 60 }), "Wind": ({ 100, 100, 100, 100 }), "Poison": ({ 75, 50, 25, 0 }),
+            "Holy": ({ 125, 150, 175, 200 }), "Dark": ({ 0, 0, 0, 0 }), "Ghost": ({ 100, 125, 150, 175 }),
+            "Undead": ({ 0, 0, 0, 0 }),
+        ]),
+    ]);
+    // 武器體型修正（百分比）：列 = item_db SubType，
+    // 欄 = mob_db Size（Small/Medium/Large）。空手/未知
+    // SubType 回 100（不修正）。形狀比照 rAthena 體型表：
+    // 短劍打小型滿傷、打大型半傷；長槍/斧打大型滿傷；
+    // 弓打大型 75；杖/拳套等依表。
+    size_table = ([
+        "Dagger":   ([ "Small": 100, "Medium": 75,  "Large": 50 ]),
+        "1hSword":  ([ "Small": 75,  "Medium": 100, "Large": 75 ]),
+        "2hSword":  ([ "Small": 75,  "Medium": 75,  "Large": 100 ]),
+        "1hSpear":  ([ "Small": 75,  "Medium": 75,  "Large": 100 ]),
+        "2hSpear":  ([ "Small": 75,  "Medium": 75,  "Large": 100 ]),
+        "1hAxe":    ([ "Small": 50,  "Medium": 75,  "Large": 100 ]),
+        "2hAxe":    ([ "Small": 50,  "Medium": 75,  "Large": 100 ]),
+        "Mace":     ([ "Small": 75,  "Medium": 100, "Large": 100 ]),
+        "Staff":    ([ "Small": 100, "Medium": 100, "Large": 100 ]),
+        "2hStaff":  ([ "Small": 100, "Medium": 100, "Large": 100 ]),
+        "Bow":      ([ "Small": 100, "Medium": 100, "Large": 75 ]),
+        "Knuckle":  ([ "Small": 100, "Medium": 75,  "Large": 50 ]),
+        "Katar":    ([ "Small": 75,  "Medium": 100, "Large": 75 ]),
+        "Book":     ([ "Small": 100, "Medium": 100, "Large": 50 ]),
+        "Instrument": ([ "Small": 75, "Medium": 100, "Large": 75 ]),
+        "Whip":     ([ "Small": 75,  "Medium": 100, "Large": 75 ]),
+    ]);
+}
+
+// 10 屬性名（mob_db/skill_db Element 字串形狀）。
+mixed *elements() {
+    return ({ "Neutral", "Water", "Earth", "Fire", "Wind",
+              "Poison", "Holy", "Dark", "Ghost", "Undead" });
+}
+mapping query_element_table() { return element_table; }
+mapping query_size_table() { return size_table; }
+
+// 屬性倍率（百分比）：未知/空屬性視為 Neutral；防禦等級
+// clamp 1..4。例：火打地1 = 150、火打地4 = 200、
+// 無打靈1 = 0、水打火1 = 150、聖打不死1 = 150。
+int element_factor_raw(string atk_ele, string def_ele,
+                       int def_level) {
+    if (!atk_ele || atk_ele == "" || !element_table[atk_ele])
+        atk_ele = "Neutral";
+    if (!def_ele || def_ele == "" ||
+        !element_table[atk_ele][def_ele])
+        def_ele = "Neutral";
+    if (def_level < 1) def_level = 1;
+    if (def_level > 4) def_level = 4;
+    return element_table[atk_ele][def_ele][def_level - 1];
+}
+// 結算倍率：負值夾 0（renewal 表無負值，防禦形狀）。
+int element_factor(string atk_ele, string def_ele, int def_level) {
+    int pct = element_factor_raw(atk_ele, def_ele, def_level);
+    return pct < 0 ? 0 : pct;
+}
+
+// 體型修正（百分比）：武器 SubType x 目標 Size。
+int size_factor(string weapon_sub_type, string size) {
+    mapping row = weapon_sub_type ? size_table[weapon_sub_type] : 0;
+    if (!row) return 100;
+    int pct = size ? row[size] : 0;
+    return pct ? pct : 100;
+}
+
+// ---- 命中 / 迴避 / 暴擊 -------------------------------------
+// hit = base level + DEX + 裝備/狀態 hit 加成（呼叫端把
+// 素質折算外的 flat 加成傳入，見 map_d player_hit）；
+// flee = base level + AGI + flat flee 加成。mob 同形狀
+// （level + dex / level + agi，mob_db 六圍）。
+int hit_value(int level, int dex, int flat_bonus) {
+    return level + dex + flat_bonus;
+}
+int flee_value(int level, int agi, int flat_bonus) {
+    return level + agi + flat_bonus;
+}
+// 命中率（百分比）：80 + hit - flee，clamp 5..100
+// （骨架近似：上限 100 使低階怪必中、教學流程穩定；
+// rAthena 另有完全迴避 flee2，本骨架以 bFlee2 機率
+// 在 map_d 受擊路徑另擲）。
+int hit_rate(int hit, int flee) {
+    int rate = 80 + hit - flee;
+    if (rate < 5) rate = 5;
+    if (rate > 100) rate = 100;
+    return rate;
+}
+// 確定性擲骰：同 seed 同結果（map_d combat_seed 序列）。
+// seed 只做線性混雜取百分比，不消耗額外隨機狀態。
+int roll_pct(int rate, int seed) {
+    if (rate >= 100) return 1;
+    if (rate <= 0) return 0;
+    int roll = (seed * 31 + 17) % 100;
+    if (roll < 0) roll = -roll;
+    return roll < rate ? 1 : 0;
+}
+// 暴擊率（百分比）：LUK/3 + flat 暴擊加成（bCritical、
+// bCritAddRace 等呼叫端彙總）- 目標 LUK/5（目標幸運
+// 抵銷，rAthena 形狀），clamp 0..100。
+int crit_rate(int luk, int flat_bonus, int target_luk) {
+    int rate = luk / 3 + flat_bonus - target_luk / 5;
+    if (rate < 0) rate = 0;
+    if (rate > 100) rate = 100;
+    return rate;
+}
+// 暴擊傷害倍率（rAthena renewal 形狀 +40%）。
+float crit_factor() { return 1.4; }
+
+// ---- 命中/迴避逐值校準形狀（Renewal 形狀，誠實近似）------
+// Renewal HIT 另含 LUK/3、FLEE 另含 LUK/5；既有
+// hit_value/flee_value（map_d 現行結算）不變，下方
+// *_renewal 供逐值校準/顯示對照，接線切換時只換呼叫端。
+// 完全迴避（flee2）= LUK/10 + flat（bFlee2 彙總），
+// clamp 0..100，與 hit_rate 分開擲（map_d 受擊路徑）。
+mapping hit_rate_bounds() {
+    return ([ "base": 80, "min": 5, "max": 100 ]);
+}
+int hit_value_renewal(int level, int dex, int luk,
+                      int flat_bonus) {
+    return level + dex + (luk > 0 ? luk / 3 : 0) + flat_bonus;
+}
+int flee_value_renewal(int level, int agi, int luk,
+                       int flat_bonus) {
+    return level + agi + (luk > 0 ? luk / 5 : 0) + flat_bonus;
+}
+int perfect_dodge_rate(int luk, int flat_bonus) {
+    int rate = (luk > 0 ? luk / 10 : 0) + flat_bonus;
+    if (rate < 0) rate = 0;
+    if (rate > 100) rate = 100;
+    return rate;
+}
+// 命中/迴避分解表（校準對照/顯示用）：各成分與總值。
+mapping hit_flee_breakdown(int level, int dex, int agi,
+                           int luk, int hit_flat,
+                           int flee_flat) {
+    int hit = hit_value_renewal(level, dex, luk, hit_flat);
+    int flee = flee_value_renewal(level, agi, luk, flee_flat);
+    return ([ "level": level, "dex": dex, "agi": agi,
+              "luk": luk, "hit_luk_part": luk > 0 ? luk / 3 : 0,
+              "flee_luk_part": luk > 0 ? luk / 5 : 0,
+              "hit_flat": hit_flat, "flee_flat": flee_flat,
+              "hit": hit, "flee": flee,
+              "perfect_dodge": perfect_dodge_rate(luk, 0) ]);
+}
+
+// ---- ASPD 換算（攻速逐值形狀）------------------------------
+// ASPD 與攻擊間隔換算（rAthena 形狀）：每秒攻擊次數 =
+// 50 / (200 - ASPD)，間隔毫秒 = (200 - ASPD) * 20
+// （ASPD 150 -> 1000ms/1.00 次、193 -> 140ms/7.14 次）。
+// 上限形狀：一般職業 193、養子（Baby）190（LPC 設定，
+// job_d aspd() 現行上限 193 不變，本表供校準/顯示與
+// 未來逐職上限接線）。
+int aspd_cap_for(string class_type) {
+    return class_type == "Baby" ? 190 : 193;
+}
+int aspd_delay_ms(int aspd) {
+    if (aspd > 193) aspd = 193;
+    if (aspd < 0) aspd = 0;
+    return (200 - aspd) * 20;
+}
+int aspd_attacks_per_sec_x100(int aspd) {
+    if (aspd > 193) aspd = 193;
+    if (aspd >= 200) return 0;
+    return 5000 / (200 - aspd);
+}
+// ASPD 里程碑表（校準對照）：ASPD -> 間隔/每秒次數。
+mixed *aspd_table() {
+    mixed *out = ({});
+    foreach (mixed aspd in ({ 150, 160, 170, 180, 185, 190,
+                              193 }))
+        out += ({ ([ "aspd": aspd,
+                     "delay_ms": aspd_delay_ms(aspd),
+                     "attacks_per_sec_x100":
+                         aspd_attacks_per_sec_x100(aspd) ]) });
+    return out;
+}
+
+// ---- 防禦減傷 -------------------------------------------------
+// 軟防：物理 VIT/2、魔法 INT/2（mob_db/player 六圍）。
+int soft_defense(int vit) { return vit > 0 ? vit / 2 : 0; }
+int soft_magic_defense(int int_stat) {
+    return int_stat > 0 ? int_stat / 2 : 0;
+}
+// 有效防禦（傳給 mmorpg_combat_batch 的 def 扣除量）：
+// 硬防經無視防禦百分比折減後 + 軟防。ignore_pct 由
+// item_d 的 bIgnoreDefRaceRate 等彙總（0..100）。
+int effective_defense(int hard_def, int soft_def, int ignore_pct) {
+    if (ignore_pct < 0) ignore_pct = 0;
+    if (ignore_pct > 100) ignore_pct = 100;
+    int hard = hard_def > 0 ? hard_def * (100 - ignore_pct) / 100 : 0;
+    return hard + (soft_def > 0 ? soft_def : 0);
+}
+// 減傷百分比（顯示/測試用）：防禦扣除佔未減傷傷害的比例，
+// clamp 0..100。未減傷傷害 = base + atk（combat batch 形狀）。
+int defense_reduction_pct(int atk, int base, int defense) {
+    int raw = base + atk;
+    if (raw <= 0) return defense > 0 ? 100 : 0;
+    int pct = defense * 100 / raw;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+// ---- 硬防/軟防逐值校準形狀（Renewal 形狀，誠實近似）------
+// 現行戰鬥池為線性硬防扣除（檔頭量級理由），下方為
+// Renewal 形狀對照：硬防先經無視防禦百分比折減，再以
+// (4000+DEF)/(4000+DEF*10) 倍率減傷，最後扣軟防；
+// raw > 0 時至少 1 點（不歸零，rAthena 形狀）。供逐值
+// 校準/顯示與未來切換接線，數值形狀對齊、非逐值複刻
+// （軟防成分見 soft_defense_renewal 分解）。
+int renewal_damage_after_defense(int raw, int hard_def,
+                                 int soft_def, int ignore_pct) {
+    if (raw <= 0) return 0;
+    if (ignore_pct < 0) ignore_pct = 0;
+    if (ignore_pct > 100) ignore_pct = 100;
+    int hard = hard_def > 0
+        ? hard_def * (100 - ignore_pct) / 100 : 0;
+    int dmg = raw * hard_defense_factor_pct(hard) / 100;
+    dmg -= soft_def > 0 ? soft_def : 0;
+    return dmg < 1 ? 1 : dmg;
+}
+// 硬防里程碑表（校準對照）：DEF -> 傷害倍率/減傷百分比。
+mixed *hard_defense_table() {
+    mixed *out = ({});
+    foreach (mixed def in ({ 0, 50, 100, 200, 300, 500, 800 }))
+        out += ({ ([ "hard_def": def,
+                     "factor_pct": hard_defense_factor_pct(def),
+                     "reduction_pct":
+                         100 - hard_defense_factor_pct(def) ]) });
+    return out;
+}
+// 軟防分解表（Renewal 形狀）：物理 VIT/2 + AGI/5 +
+// BaseLv/2、魔法 INT/2 + VIT/5 + BaseLv/4，各成分與
+// 總值（總值同 soft_defense_renewal /
+// soft_magic_defense_renewal）。
+mapping soft_defense_breakdown(int level, int vit, int agi,
+                               int int_stat) {
+    return ([
+        "level": level, "vit": vit, "agi": agi,
+        "int": int_stat,
+        "physical": ([ "vit_part": vit / 2,
+                       "agi_part": agi / 5,
+                       "level_part": level / 2,
+                       "total": soft_defense_renewal(
+                           level, vit, agi) ]),
+        "magical": ([ "int_part": int_stat / 2,
+                      "vit_part": vit / 5,
+                      "level_part": level / 4,
+                      "total": soft_magic_defense_renewal(
+                          level, int_stat, vit) ]),
+    ]);
+}
+
+// ---- 商人技能：低買 / 高賣 -----------------------------------
+// MC_DISCOUNT 低買：買價折扣百分比（等級 1..10 表形狀，
+// rAthena 近似 7..24）；MC_OVERCHARGE 高賣同表加成賣價。
+int discount_pct(int level) {
+    mixed *table = ({ 0, 7, 9, 11, 13, 15, 17, 19, 21, 23, 24 });
+    if (level < 0) level = 0;
+    if (level > 10) level = 10;
+    return table[level];
+}
+int overcharge_pct(int level) { return discount_pct(level); }
+// 折扣後買價（至少 1 zeny，免費品維持 0）。
+int buy_price(int price, int discount_level) {
+    if (price <= 0) return price;
+    int p = price * (100 - discount_pct(discount_level)) / 100;
+    return p < 1 ? 1 : p;
+}
+// 加成後賣價。
+int sell_price(int price, int overcharge_level) {
+    if (price <= 0) return price;
+    return price * (100 + overcharge_pct(overcharge_level)) / 100;
+}
+
+// ---- 被動技能形狀 ---------------------------------------------
+// TF_DOUBLE 連續攻擊：每級 +5% 雙擊機率（上限 50%，
+// 與 bDoubleRate 同池，map_d 普攻結算）。
+int double_attack_rate(int level) {
+    if (level < 0) level = 0;
+    int rate = level * 5;
+    return rate > 50 ? 50 : rate;
+}
+
+// ---- Renewal 等級差經驗/掉落修正（LPC 設定表）----------------
+// 形狀比照 rAthena level_penalty：差值 = 魔物等級 - 玩家等級，
+// 率為百分比。打高於自己約 10 級的怪經驗加成最高（140%），
+// 高太多（>=16）驟降（40%）；打遠低於自己的怪經驗遞減至
+// 10%。掉落只遞減不加成（差 >=4 起遞減，雙向）。表為
+// ({ 差值門檻, 率 }) 由高至低，取第一個門檻 <= 差值者；
+// 無符合（經驗差 -5..2、掉落差 -3..3）回 100。
+mixed *exp_level_table() {
+    return ({ ({ 16, 40 }), ({ 15, 115 }), ({ 14, 120 }),
+              ({ 13, 125 }), ({ 12, 130 }), ({ 11, 135 }),
+              ({ 10, 140 }), ({ 9, 135 }), ({ 8, 130 }),
+              ({ 7, 125 }), ({ 6, 120 }), ({ 5, 115 }),
+              ({ 4, 110 }), ({ 3, 105 }), ({ -6, 95 }),
+              ({ -11, 90 }), ({ -16, 85 }), ({ -21, 60 }),
+              ({ -26, 35 }), ({ -31, 10 }) });
+}
+mixed *drop_level_table() {
+    return ({ ({ 16, 50 }), ({ 13, 60 }), ({ 10, 70 }),
+              ({ 7, 80 }), ({ 4, 90 }), ({ -4, 90 }),
+              ({ -7, 80 }), ({ -10, 70 }), ({ -13, 60 }),
+              ({ -16, 50 }) });
+}
+int level_factor(mixed *table, int player_level, int mob_level) {
+    int diff = mob_level - player_level;
+    if (diff >= 0) {
+        // 正差：門檻由高至低，取第一個門檻 <= 差值者
+        foreach (mixed row in table)
+            if (row[0] >= 0 && diff >= row[0]) return row[1];
+        return 100;
+    }
+    // 負差：取滿足 diff <= 門檻的最小（最負）門檻；
+    // 無符合（經驗差 -5..-1、掉落差 -3..-1）回 100
+    int best = 0, rate = 100;
+    foreach (mixed row in table)
+        if (row[0] < 0 && diff <= row[0] &&
+            (!best || row[0] < best)) {
+            best = row[0];
+            rate = row[1];
+        }
+    return rate;
+}
+int exp_level_factor(int player_level, int mob_level) {
+    return level_factor(exp_level_table(), player_level, mob_level);
+}
+int drop_level_factor(int player_level, int mob_level) {
+    return level_factor(drop_level_table(), player_level, mob_level);
+}
+
+// ---- battle config 倍率（adm/battle_config，Hercules
+// battle.conf 形狀）：經驗/掉落倍率真讀取，map_d 結算。
+object battle_config() {
+    return load_object("/adm/battle_config");
+}
+int base_exp_with_rate(int value) {
+    return battle_config()->apply_rate(value, "base_exp_rate");
+}
+int job_exp_with_rate(int value) {
+    return battle_config()->apply_rate(value, "job_exp_rate");
+}
+// 掉落率（萬分比）套倍率：裝備/卡片分項非 0 時優先，
+// 否則總倍率（Hercules item_rate_* 分類形狀簡化）。
+int drop_rate_with_rate(int rate, string item_type) {
+    object bc = battle_config();
+    string key = item_type == "Weapon" || item_type == "Armor"
+        ? "drop_rate_equip"
+        : item_type == "Card" ? "drop_rate_card" : "drop_rate";
+    if (key != "drop_rate" && !bc->query(key)) key = "drop_rate";
+    int out = bc->apply_rate(rate, key);
+    return out > 10000 ? 10000 : out;
+}
+
+// ---- Renewal 素質公式形狀 -------------------------------------
+// status ATK（近戰）= BaseLv/4 + STR + DEX/5 + LUK/3；遠程
+// 以 DEX 為主項、STR/5 為副項。status MATK = BaseLv/4 + INT
+// + DEX/5 + LUK/3。軟防 DEF = VIT/2 + AGI/5 + BaseLv/2，軟
+// 魔防 MDEF = INT/2 + VIT/5 + BaseLv/4（整數除法近似）。
+// 硬防減傷倍率（Renewal 形狀）= (4000+DEF)/(4000+DEF*10)，
+// 以百分比回傳。誠實註記：本骨架戰鬥池仍為線性硬防扣除
+// （見檔頭量級理由），下列函式供 readparam 查詢/顯示與
+// 未來校準真表時接線，數值形狀對齊 Renewal、非逐值複刻。
+int status_atk(int level, int str, int dex, int luk, int ranged) {
+    if (ranged)
+        return level / 4 + dex + str / 5 + luk / 3;
+    return level / 4 + str + dex / 5 + luk / 3;
+}
+int status_matk(int level, int int_stat, int dex, int luk) {
+    return level / 4 + int_stat + dex / 5 + luk / 3;
+}
+int soft_defense_renewal(int level, int vit, int agi) {
+    return vit / 2 + agi / 5 + level / 2;
+}
+int soft_magic_defense_renewal(int level, int int_stat, int vit) {
+    return int_stat / 2 + vit / 5 + level / 4;
+}
+int hard_defense_factor_pct(int hard_def) {
+    if (hard_def <= 0) return 100;
+    return (4000 + hard_def) * 100 / (4000 + hard_def * 10);
+}
+
+// ---- 特性素質結算（四轉 POW/STA/WIS/SPL/CON/CRT）--------------
+// 逐值查表形狀：trait_table() 回 trait 名 -> 101 列清單
+// （index = 配點值 0..100，每列為該點數的結算加成 mapping），
+// trait_effects(stats) 逐項查表彙總，trait_value_at 供單值
+// 校準查詢。表由下方公式生成但以表呈現：匯入 rAthena 真
+// 逐值表時只換 trait_table 的生成來源，呼叫端不變。數值為
+// 文件化近似（形狀比照四轉特性方向，非真表逐值）：每項皆
+// 單調不減、滿 100 時量級如下——
+//   POW attack_pct +50、pow_atk +100（狀態攻擊 flat）、
+//       p_atk +20（P.ATK 形狀，物理傷害百分比池）
+//   SPL magic_pct +50、spl_matk +100、heal_pct +25、
+//       s_matk +20（S.MATK 形狀，魔法傷害百分比池）
+//   STA max_hp_pct +50、defense +20、status_resist_pct +25、
+//       res +20（RES 形狀，物理減傷池）
+//   WIS max_sp_pct +50、magic_defense +20、
+//       mres +20（MRES 形狀，魔法減傷池）
+//   CON hit +50、flee +25、cast_pct +25（詠唱縮短百分比）、
+//       aspd_pct +10（攻速百分比形狀）
+//   CRT crit +33（暴擊率百分點）、crit_damage_pct +50、
+//       c_rate +33（C.RATE 形狀，同 crit 值供對照）
+// 例：POW 10 -> attack_pct 5、pow_atk 10（既有測試值）。
+// max_hp_pct/max_sp_pct 由 std/char recompute_pools 納入池
+// 上限；其餘鍵供 map_d 戰鬥結算讀取（接線進度見 COMPAT）。
+int trait_clamp(mapping stats, string name) {
+    int v = stats && intp(stats[name]) ? stats[name] : 0;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    return v;
+}
+// 單一特性在 points 點的結算列（公式生成，trait_table 彙總）。
+mapping trait_row(string trait, int points) {
+    switch (trait) {
+        case "pow":
+            return ([ "attack_pct": points / 2,
+                      "pow_atk": points,
+                      "p_atk": points / 5 ]);
+        case "spl":
+            return ([ "magic_pct": points / 2,
+                      "spl_matk": points,
+                      "heal_pct": points / 4,
+                      "s_matk": points / 5 ]);
+        case "sta":
+            return ([ "max_hp_pct": points / 2,
+                      "defense": points / 5,
+                      "status_resist_pct": points / 4,
+                      "res": points / 5 ]);
+        case "wis":
+            return ([ "max_sp_pct": points / 2,
+                      "magic_defense": points / 5,
+                      "mres": points / 5 ]);
+        case "con":
+            return ([ "hit": points / 2, "flee": points / 4,
+                      "cast_pct": points / 4,
+                      "aspd_pct": points / 10 ]);
+        case "crt":
+            return ([ "crit": points / 3,
+                      "crit_damage_pct": points / 2,
+                      "c_rate": points / 3 ]);
+        default:
+            return ([]);
+    }
+}
+// 特性逐值表（快取於 trait_table_cache，呼叫端勿改表內容）：
+// ([ "pow": ({ 0 點列, 1 點列, ..., 100 點列 }), "sta": ... ])。
+mapping trait_table() {
+    if (trait_table_cache) return trait_table_cache;
+    mapping table = ([]);
+    foreach (mixed trait in
+             ({ "pow", "sta", "wis", "spl", "con", "crt" })) {
+        mixed *rows = ({});
+        for (int points = 0; points <= 100; points++)
+            rows += ({ trait_row(trait, points) });
+        table[trait] = rows;
+    }
+    trait_table_cache = table;
+    return table;
+}
+// 單值校準查詢：trait（大小寫不敏感）在 points 點（clamp
+// 0..100）的 key 加成；未知 trait/key 回 0。
+int trait_value_at(string trait, int points, string key) {
+    if (!trait || !key) return 0;
+    mixed *rows = trait_table()[lower_case(trait)];
+    if (!rows) return 0;
+    if (points < 0) points = 0;
+    if (points > 100) points = 100;
+    int v = rows[points][key];
+    return intp(v) ? v : 0;
+}
+// trait_effects(stats)：stats 為 std/char query_trait_stats()
+// 的 mapping（pow/sta/wis/spl/con/crt，缺鍵/非 mapping 視為
+// 0，逐項 clamp 0..100），查 trait_table 彙總回結算加成。
+mapping trait_effects(mapping stats) {
+    mapping table = trait_table();
+    mapping out = ([]);
+    foreach (mixed trait in keys(table)) {
+        mapping row = table[trait][trait_clamp(stats, trait)];
+        foreach (mixed key in keys(row)) out[key] = row[key];
+    }
+    return out;
+}
+// 特性表形狀中繼資料（校準對照）：source 明示公式近似、
+// calibrated 0 = 尚未以真逐值表校準（誠實標記）；匯入
+// 真表時換 trait_row 生成來源並改此標記，呼叫端不變。
+mapping trait_table_shape() {
+    return ([ "version": 1, "max_points": 100,
+              "traits": ({ "pow", "sta", "wis", "spl",
+                           "con", "crt" }),
+              "source": "formula_approx", "calibrated": 0 ]);
+}
+// 逐點差分：第 points 點相對前一點的增量（逐值校準時
+// 與真表逐點 diff 用）；points clamp 1..100，未知回 0。
+int trait_delta_at(string trait, int points, string key) {
+    if (points < 1) points = 1;
+    if (points > 100) points = 100;
+    return trait_value_at(trait, points, key) -
+        trait_value_at(trait, points - 1, key);
+}
+// 里程碑表：0/10/20/.../100 點的結算值（校準抽查與
+// 顯示用）；未知 trait/key 各列 value 為 0。
+mixed *trait_milestones(string trait, string key) {
+    mixed *out = ({});
+    for (int points = 0; points <= 100; points += 10)
+        out += ({ ([ "points": points,
+                     "value": trait_value_at(trait, points,
+                                             key) ]) });
+    return out;
+}
+
+// ---- 詠唱拆分校準形狀（變動/固定，Renewal 形狀）--------------
+// 現行 map_d effective_cast_ms 以 cast_rate 套總詠唱（骨架
+// 近似）；下方為拆分形狀供接線切換：變動詠唱套 cast_rate +
+// variable_cast_rate + 逐技能 skill_cast_rate /
+// skill_variable_cast_rate（皆帶號百分比、負值縮短）後加
+// variable_cast / skill_variable_cast 毫秒；固定詠唱套
+// fixed_cast_rate + skill_fixed_cast_rate 後加 fixed_cast /
+// skill_fixed_cast 毫秒。各段下限 0。bonus 為 item_d
+// query_equip_bonus 聚合（缺鍵視為 0），skill 為技能 aegis
+// 名（逐技能池鍵），可為 0。
+int bonus_int(mapping bonus, string key) {
+    return bonus && intp(bonus[key]) ? bonus[key] : 0;
+}
+int bonus_cond_int(mapping bonus, string key, string skill) {
+    if (!bonus || !skill || !mapp(bonus[key])) return 0;
+    int v = bonus[key][skill];
+    return intp(v) ? v : 0;
+}
+mapping cast_time_breakdown(int variable_ms, int fixed_ms,
+                            mapping bonus, string skill) {
+    int var_pct = bonus_int(bonus, "cast_rate") +
+        bonus_int(bonus, "variable_cast_rate") +
+        bonus_cond_int(bonus, "skill_cast_rate", skill) +
+        bonus_cond_int(bonus, "skill_variable_cast_rate", skill);
+    int fix_pct = bonus_int(bonus, "fixed_cast_rate") +
+        bonus_cond_int(bonus, "skill_fixed_cast_rate", skill);
+    int var_ms = variable_ms > 0
+        ? variable_ms * (100 + var_pct) / 100 : 0;
+    var_ms += bonus_int(bonus, "variable_cast") +
+        bonus_cond_int(bonus, "skill_variable_cast", skill);
+    int fix_ms = fixed_ms > 0
+        ? fixed_ms * (100 + fix_pct) / 100 : 0;
+    fix_ms += bonus_int(bonus, "fixed_cast") +
+        bonus_cond_int(bonus, "skill_fixed_cast", skill);
+    if (var_ms < 0) var_ms = 0;
+    if (fix_ms < 0) fix_ms = 0;
+    return ([ "variable_base_ms": variable_ms,
+              "fixed_base_ms": fixed_ms,
+              "variable_pct": var_pct, "fixed_pct": fix_pct,
+              "variable_ms": var_ms, "fixed_ms": fix_ms,
+              "total_ms": var_ms + fix_ms ]);
+}
+int apply_cast_bonus(int variable_ms, int fixed_ms,
+                     mapping bonus, string skill) {
+    return cast_time_breakdown(variable_ms, fixed_ms, bonus,
+                               skill)["total_ms"];
+}
+
+// ---- 冷卻套用校準形狀 ------------------------------------------
+// 有效冷卻 = 逐級冷卻 * (100 + delay_rate) / 100 +
+// skill_delay[skill] + skill_cooldown[skill]（毫秒帶號），
+// 下限 0。現行 map_d effective_cooldown_ms 缺 skill_cooldown
+// 池，接線時換本函式即涵蓋 bDelayrate 與 bSkillCooldown。
+int apply_cooldown_bonus(int base_ms, mapping bonus,
+                         string skill) {
+    if (base_ms <= 0) return 0;
+    int cd = base_ms * (100 + bonus_int(bonus, "delay_rate"))
+        / 100;
+    cd += bonus_cond_int(bonus, "skill_delay", skill);
+    cd += bonus_cond_int(bonus, "skill_cooldown", skill);
+    return cd < 0 ? 0 : cd;
+}
+
+// ---- 特性池倍率校準形狀（P.ATK/S.MATK/RES/MRES/C.RATE）-------
+// 池值來源：item_d 聚合 p_atk/s_matk/res/mres/c_rate（bPAtk
+// 等 + 裝備特性增量）與 trait_effects 配點效果，呼叫端相加
+// 後傳入。形狀（誠實近似、非真表逐值，calibrated 0）：
+//   P.ATK/S.MATK 為傷害百分比池：倍率 = 100 + 池值（下限 0）
+//   RES/MRES 為遞減減傷：減傷% = 池值*100/(池值+200)
+//     （池值 0->0%、50->20%、100->33%、200->50%，上限趨近
+//     100 不歸零傷害）
+//   C.RATE 為暴擊率百分點池：與 crit_rate 的 flat 相加
+//   perfect_hit_add_rate 為必中百分點（clamp 0..100）
+//   long_atk_def 為遠程受傷減免百分比（clamp 0..100）
+// 里程碑表供逐值校準抽查；匯入真公式時只換本段函式。
+mapping trait_pool_shape() {
+    return ([ "version": 1,
+              "pools": ({ "p_atk", "s_matk", "res", "mres",
+                          "c_rate" }),
+              "source": "formula_approx", "calibrated": 0 ]);
+}
+int p_atk_factor_pct(int p_atk) {
+    int pct = 100 + p_atk;
+    return pct < 0 ? 0 : pct;
+}
+int s_matk_factor_pct(int s_matk) { return p_atk_factor_pct(s_matk); }
+int res_reduction_pct(int res) {
+    if (res <= 0) return 0;
+    return res * 100 / (res + 200);
+}
+int mres_reduction_pct(int mres) { return res_reduction_pct(mres); }
+// RES/MRES 減傷後傷害（raw > 0 時至少 1，不歸零）。
+int damage_after_res(int raw, int res) {
+    if (raw <= 0) return 0;
+    int dmg = raw * (100 - res_reduction_pct(res)) / 100;
+    return dmg < 1 ? 1 : dmg;
+}
+int perfect_hit_rate(int add_rate) {
+    if (add_rate < 0) add_rate = 0;
+    return add_rate > 100 ? 100 : add_rate;
+}
+int ranged_damage_after_def(int raw, int long_atk_def) {
+    if (raw <= 0) return 0;
+    int pct = long_atk_def;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    int dmg = raw * (100 - pct) / 100;
+    return dmg < 1 ? 1 : dmg;
+}
+// 回復率套用（bHPrecovRate/bSPrecovRate 歸 regen 池）：
+// 基礎回復量 * (100 + rate) / 100，下限 0。
+int regen_amount(int base, int rate_pct) {
+    if (base <= 0) return 0;
+    int amount = base * (100 + rate_pct) / 100;
+    return amount < 0 ? 0 : amount;
+}
+// RES 里程碑表（校準抽查）：池值 -> 減傷百分比。
+mixed *res_table() {
+    mixed *out = ({});
+    foreach (mixed res in ({ 0, 25, 50, 100, 150, 200, 300 }))
+        out += ({ ([ "res": res,
+                     "reduction_pct": res_reduction_pct(res) ]) });
+    return out;
+}
+
+// ---- 段C 逐值：變動詠唱素質縮短 / ASPD renewal 形狀 --------
+// 變動詠唱素質係數（rAthena skill.cpp renewal 形狀）：
+// 剩餘率 = 1 - sqrt((DEX*2 + INT) / vcast_stat_scale)，
+// scale 預設 530（conf/battle/skill.conf）。回剩餘百分比
+// （整數截斷，DEX/INT 皆 10 -> 76%、2*DEX+INT >= 530
+// -> 0% 瞬發）。map_d effective_cast_ms 套於變動段。
+int variable_cast_stat_pct(int dex, int int_stat) {
+    int stat = dex * 2 + int_stat;
+    if (stat <= 0) return 100;
+    if (stat >= 530) return 0;
+    return to_int(100.0 - sqrt(to_float(stat) / 530.0) * 100.0);
+}
+int variable_cast_after_stat(int variable_ms, int dex,
+                             int int_stat) {
+    if (variable_ms <= 0) return 0;
+    return variable_ms * variable_cast_stat_pct(dex, int_stat)
+        / 100;
+}
+// ASPD renewal 形狀（status.cpp status_base_amotion_pc）：
+// temp = sqrt(DEX^2/5 + AGI^2/2) * 0.25 + 196（弓/樂器/
+// 鞭/槍械系 DEX^2/7）；ASPD = temp + fixed_bonus*AGI/200
+// - min(weapon_delay, 200)，上限 193（養子 190）。
+// weapon_delay 為 job_aspd 武器延遲（逐職逐武器真表見
+// 檔尾 aspd_delay_table，job_d aspd() 已接線）。
+int aspd_renewal(int agi, int dex, int ranged,
+                 int weapon_delay, int fixed_bonus,
+                 string class_type) {
+    if (agi < 0) agi = 0;
+    if (dex < 0) dex = 0;
+    float temp = sqrt(to_float(dex * dex) /
+                      (ranged ? 7.0 : 5.0) +
+                      to_float(agi * agi) * 0.5) * 0.25 + 196.0;
+    int delay = weapon_delay > 200 ? 200 : weapon_delay;
+    int value = to_int(temp +
+        to_float(fixed_bonus * agi) / 200.0) - delay;
+    int cap = aspd_cap_for(class_type);
+    if (value > cap) value = cap;
+    return value < 0 ? 0 : value;
+}
+
+// ---- ASPD 逐職武器延遲真表（job_aspd.yml 形狀）-----------
+// 逐職逐武器延遲懲罰值（renewal BaseASPD）：ASPD 公式
+// temp - min(delay,200)，盾牌另加 Shield 值、雙持副手
+// /4（status.cpp status_base_amotion_pc 形狀）。覆蓋
+// 本 lib 112 職中 110 職；Baby_Novice/Baby_Super_Novice
+// 真表無列，weapon_delay_for 回退 Novice/Super_Novice
+// 列（骨架近似，誠實標記）。表外武器（該職不可用）
+// 回 -1，呼叫端以 Fist 值近似。
+mapping aspd_delay_table_cache;
+mapping aspd_delay_table() {
+    if (aspd_delay_table_cache) return aspd_delay_table_cache;
+    aspd_delay_table_cache = ([
+        "Novice": ([ "Fist": 40, "Dagger": 55, "1hSword": 57, "1hAxe": 50, "Mace": 50, "2hMace": 55, "Staff": 65, "2hStaff": 65, "Shield": 10 ]),
+        "Swordman": ([ "Fist": 40, "Dagger": 47, "1hSword": 47, "2hSword": 54, "1hSpear": 57, "2hSpear": 65, "1hAxe": 55, "2hAxe": 60, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Mage": ([ "Fist": 50, "Dagger": 50, "Staff": 55, "2hStaff": 55, "Shield": 10 ]),
+        "Archer": ([ "Fist": 40, "Dagger": 55, "Bow": 50, "Shield": 9 ]),
+        "Acolyte": ([ "Fist": 40, "Mace": 45, "2hMace": 50, "Staff": 60, "2hStaff": 60, "Shield": 7 ]),
+        "Merchant": ([ "Fist": 40, "Dagger": 52, "1hSword": 52, "1hAxe": 48, "2hAxe": 55, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Thief": ([ "Fist": 40, "Dagger": 48, "1hSword": 50, "1hAxe": 60, "Bow": 53, "Shield": 6 ]),
+        "Knight": ([ "Fist": 40, "Dagger": 49, "1hSword": 45, "2hSword": 52, "1hSpear": 55, "2hSpear": 60, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "Priest": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 60, "Book": 44, "2hStaff": 60, "Shield": 5 ]),
+        "Wizard": ([ "Fist": 50, "Dagger": 54, "Staff": 53, "2hStaff": 53, "Shield": 8 ]),
+        "Blacksmith": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "1hAxe": 46, "2hAxe": 53, "Mace": 48, "2hMace": 53, "Shield": 5 ]),
+        "Hunter": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Shield": 9 ]),
+        "Assassin": ([ "Fist": 40, "Dagger": 42, "1hSword": 50, "1hAxe": 51, "Katar": 42, "Huuma": 110, "Shield": 6 ]),
+        "Crusader": ([ "Fist": 40, "Dagger": 48, "1hSword": 43, "2hSword": 55, "1hSpear": 53, "2hSpear": 52, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "Monk": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 40, "2hStaff": 58, "Shield": 5 ]),
+        "Sage": ([ "Fist": 45, "Dagger": 53, "1hSword": 60, "Staff": 55, "Book": 43, "2hStaff": 55, "Shield": 5 ]),
+        "Rogue": ([ "Fist": 40, "Dagger": 45, "1hSword": 50, "Bow": 50, "Shield": 5 ]),
+        "Alchemist": ([ "Fist": 40, "Dagger": 50, "1hSword": 45, "1hAxe": 45, "2hAxe": 52, "Mace": 45, "2hMace": 50, "Shield": 4 ]),
+        "Bard": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Musical": 45, "Shield": 7 ]),
+        "Dancer": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Whip": 45, "Shield": 7 ]),
+        "Rune_Knight": ([ "Fist": 40, "Dagger": 50, "1hSword": 52, "2hSword": 55, "1hSpear": 60, "2hSpear": 58, "1hAxe": 48, "2hAxe": 52, "Mace": 45, "2hMace": 52, "Shield": 5 ]),
+        "Warlock": ([ "Fist": 45, "Dagger": 52, "1hSword": 60, "Staff": 50, "2hStaff": 56, "Shield": 5 ]),
+        "Ranger": ([ "Fist": 40, "Dagger": 50, "Bow": 49, "Shield": 8 ]),
+        "Arch_Bishop": ([ "Fist": 45, "Mace": 45, "2hMace": 45, "Staff": 60, "Knuckle": 50, "Book": 44, "2hStaff": 55, "Shield": 5 ]),
+        "Mechanic": ([ "Fist": 40, "Dagger": 60, "1hSword": 65, "1hAxe": 45, "2hAxe": 48, "Mace": 48, "2hMace": 50, "Shield": 6 ]),
+        "Guillotine_Cross": ([ "Fist": 40, "Dagger": 42, "1hSword": 65, "1hAxe": 80, "Katar": 42, "Rifle": 95, "Gatling": 120, "Shotgun": 90, "Grenade": 100, "Huuma": 110, "Shield": 9 ]),
+        "Royal_Guard": ([ "Fist": 40, "Dagger": 47, "1hSword": 45, "2hSword": 53, "1hSpear": 50, "2hSpear": 50, "1hAxe": 48, "2hAxe": 52, "Mace": 44, "2hMace": 50, "Shield": 5 ]),
+        "Sorcerer": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "Staff": 45, "Book": 45, "2hStaff": 55, "Shield": 5 ]),
+        "Minstrel": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Musical": 44, "Shield": 7 ]),
+        "Wanderer": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Whip": 44, "Shield": 7 ]),
+        "Sura": ([ "Fist": 38, "Mace": 43, "2hMace": 45, "Staff": 48, "Knuckle": 39, "2hStaff": 50, "Shield": 5 ]),
+        "Genetic": ([ "Fist": 40, "Dagger": 50, "1hSword": 44, "1hAxe": 48, "2hAxe": 51, "Mace": 44, "2hMace": 48, "Shield": 4 ]),
+        "Shadow_Chaser": ([ "Fist": 40, "Dagger": 43, "1hSword": 47, "Bow": 47, "Shield": 4 ]),
+        "Dragon_Knight": ([ "Fist": 40, "Dagger": 50, "1hSword": 52, "2hSword": 55, "1hSpear": 60, "2hSpear": 58, "1hAxe": 48, "2hAxe": 52, "Mace": 45, "2hMace": 52, "Shield": 5 ]),
+        "Meister": ([ "Fist": 40, "Dagger": 60, "1hSword": 65, "1hAxe": 45, "2hAxe": 48, "Mace": 48, "2hMace": 50, "Shield": 6 ]),
+        "Shadow_Cross": ([ "Fist": 40, "Dagger": 42, "1hSword": 65, "1hAxe": 80, "Katar": 42, "Rifle": 95, "Gatling": 120, "Shotgun": 90, "Grenade": 100, "Huuma": 110, "Shield": 9 ]),
+        "Arch_Mage": ([ "Fist": 45, "Dagger": 52, "1hSword": 60, "Staff": 50, "2hStaff": 56, "Shield": 5 ]),
+        "Cardinal": ([ "Fist": 45, "Mace": 45, "2hMace": 45, "Staff": 60, "Knuckle": 50, "Book": 44, "2hStaff": 55, "Shield": 5 ]),
+        "Windhawk": ([ "Fist": 40, "Dagger": 50, "Bow": 49, "Shield": 8 ]),
+        "Imperial_Guard": ([ "Fist": 40, "Dagger": 47, "1hSword": 45, "2hSword": 53, "1hSpear": 50, "2hSpear": 50, "1hAxe": 48, "2hAxe": 52, "Mace": 44, "2hMace": 50, "Shield": 5 ]),
+        "Biolo": ([ "Fist": 40, "Dagger": 50, "1hSword": 44, "1hAxe": 48, "2hAxe": 51, "Mace": 44, "2hMace": 48, "Shield": 4 ]),
+        "Abyss_Chaser": ([ "Fist": 40, "Dagger": 43, "1hSword": 47, "Bow": 47, "Shield": 4 ]),
+        "Elemental_Master": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "Staff": 45, "Book": 45, "2hStaff": 55, "Shield": 5 ]),
+        "Inquisitor": ([ "Fist": 38, "Mace": 43, "2hMace": 45, "Staff": 48, "Knuckle": 39, "2hStaff": 50, "Shield": 5 ]),
+        "Troubadour": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Musical": 44, "Shield": 7 ]),
+        "Trouvere": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Whip": 44, "Shield": 7 ]),
+        "Novice_High": ([ "Fist": 40, "Dagger": 55, "1hSword": 57, "1hAxe": 50, "Mace": 50, "2hMace": 55, "Staff": 65, "2hStaff": 65, "Shield": 10 ]),
+        "Swordman_High": ([ "Fist": 40, "Dagger": 47, "1hSword": 47, "2hSword": 54, "1hSpear": 57, "2hSpear": 65, "1hAxe": 55, "2hAxe": 60, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Mage_High": ([ "Fist": 50, "Dagger": 50, "Staff": 55, "2hStaff": 55, "Shield": 10 ]),
+        "Archer_High": ([ "Fist": 40, "Dagger": 55, "Bow": 50, "Shield": 9 ]),
+        "Acolyte_High": ([ "Fist": 40, "Mace": 45, "2hMace": 50, "Staff": 60, "2hStaff": 60, "Shield": 7 ]),
+        "Merchant_High": ([ "Fist": 40, "Dagger": 52, "1hSword": 52, "1hAxe": 48, "2hAxe": 55, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Thief_High": ([ "Fist": 40, "Dagger": 48, "1hSword": 50, "1hAxe": 60, "Bow": 53, "Shield": 6 ]),
+        "Lord_Knight": ([ "Fist": 40, "Dagger": 49, "1hSword": 45, "2hSword": 52, "1hSpear": 55, "2hSpear": 60, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "High_Priest": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 60, "Book": 44, "2hStaff": 60, "Shield": 5 ]),
+        "High_Wizard": ([ "Fist": 50, "Dagger": 54, "Staff": 53, "2hStaff": 53, "Shield": 8 ]),
+        "Whitesmith": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "1hAxe": 46, "2hAxe": 53, "Mace": 48, "2hMace": 53, "Shield": 5 ]),
+        "Sniper": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Shield": 9 ]),
+        "Assassin_Cross": ([ "Fist": 40, "Dagger": 42, "1hSword": 50, "1hAxe": 51, "Katar": 42, "Huuma": 110, "Shield": 6 ]),
+        "Paladin": ([ "Fist": 40, "Dagger": 48, "1hSword": 43, "2hSword": 55, "1hSpear": 53, "2hSpear": 52, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "Champion": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 40, "2hStaff": 58, "Shield": 5 ]),
+        "Professor": ([ "Fist": 45, "Dagger": 53, "1hSword": 60, "Staff": 55, "Book": 43, "2hStaff": 55, "Shield": 5 ]),
+        "Stalker": ([ "Fist": 40, "Dagger": 45, "1hSword": 50, "Bow": 50, "Shield": 5 ]),
+        "Creator": ([ "Fist": 40, "Dagger": 50, "1hSword": 45, "1hAxe": 45, "2hAxe": 52, "Mace": 45, "2hMace": 50, "Shield": 4 ]),
+        "Clown": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Musical": 45, "Shield": 7 ]),
+        "Gypsy": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Whip": 45, "Shield": 7 ]),
+        "Baby_Swordman": ([ "Fist": 40, "Dagger": 47, "1hSword": 47, "2hSword": 54, "1hSpear": 57, "2hSpear": 65, "1hAxe": 55, "2hAxe": 60, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Baby_Mage": ([ "Fist": 50, "Dagger": 50, "Staff": 55, "2hStaff": 55, "Shield": 10 ]),
+        "Baby_Archer": ([ "Fist": 40, "Dagger": 55, "Bow": 50, "Shield": 9 ]),
+        "Baby_Acolyte": ([ "Fist": 40, "Mace": 45, "2hMace": 50, "Staff": 60, "2hStaff": 60, "Shield": 7 ]),
+        "Baby_Merchant": ([ "Fist": 40, "Dagger": 52, "1hSword": 52, "1hAxe": 48, "2hAxe": 55, "Mace": 50, "2hMace": 55, "Shield": 5 ]),
+        "Baby_Thief": ([ "Fist": 40, "Dagger": 48, "1hSword": 50, "1hAxe": 60, "Bow": 53, "Shield": 6 ]),
+        "Baby_Knight": ([ "Fist": 40, "Dagger": 49, "1hSword": 45, "2hSword": 52, "1hSpear": 55, "2hSpear": 60, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "Baby_Priest": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 60, "Book": 44, "2hStaff": 60, "Shield": 5 ]),
+        "Baby_Wizard": ([ "Fist": 50, "Dagger": 54, "Staff": 53, "2hStaff": 53, "Shield": 8 ]),
+        "Baby_Blacksmith": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "1hAxe": 46, "2hAxe": 53, "Mace": 48, "2hMace": 53, "Shield": 5 ]),
+        "Baby_Hunter": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Shield": 9 ]),
+        "Baby_Assassin": ([ "Fist": 40, "Dagger": 42, "1hSword": 50, "1hAxe": 51, "Katar": 42, "Huuma": 110, "Shield": 6 ]),
+        "Baby_Crusader": ([ "Fist": 40, "Dagger": 48, "1hSword": 43, "2hSword": 55, "1hSpear": 53, "2hSpear": 52, "1hAxe": 50, "2hAxe": 55, "Mace": 45, "2hMace": 50, "Shield": 5 ]),
+        "Baby_Monk": ([ "Fist": 40, "Mace": 43, "2hMace": 48, "Staff": 60, "Knuckle": 40, "2hStaff": 58, "Shield": 5 ]),
+        "Baby_Sage": ([ "Fist": 45, "Dagger": 53, "1hSword": 60, "Staff": 55, "Book": 43, "2hStaff": 55, "Shield": 5 ]),
+        "Baby_Rogue": ([ "Fist": 40, "Dagger": 45, "1hSword": 50, "Bow": 50, "Shield": 5 ]),
+        "Baby_Alchemist": ([ "Fist": 40, "Dagger": 50, "1hSword": 45, "1hAxe": 45, "2hAxe": 52, "Mace": 45, "2hMace": 50, "Shield": 4 ]),
+        "Baby_Bard": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Musical": 45, "Shield": 7 ]),
+        "Baby_Dancer": ([ "Fist": 40, "Dagger": 53, "Bow": 48, "Whip": 45, "Shield": 7 ]),
+        "Baby_Rune_Knight": ([ "Fist": 40, "Dagger": 50, "1hSword": 52, "2hSword": 55, "1hSpear": 60, "2hSpear": 58, "1hAxe": 48, "2hAxe": 52, "Mace": 45, "2hMace": 52, "Shield": 5 ]),
+        "Baby_Arch_Bishop": ([ "Fist": 45, "Mace": 45, "2hMace": 45, "Staff": 60, "Knuckle": 50, "Book": 44, "2hStaff": 55, "Shield": 5 ]),
+        "Baby_Warlock": ([ "Fist": 45, "Dagger": 52, "1hSword": 60, "Staff": 50, "2hStaff": 56, "Shield": 5 ]),
+        "Baby_Mechanic": ([ "Fist": 40, "Dagger": 60, "1hSword": 65, "1hAxe": 45, "2hAxe": 48, "Mace": 48, "2hMace": 50, "Shield": 6 ]),
+        "Baby_Ranger": ([ "Fist": 40, "Dagger": 50, "Bow": 49, "Shield": 8 ]),
+        "Baby_Guillotine_Cross": ([ "Fist": 40, "Dagger": 42, "1hSword": 65, "1hAxe": 80, "Katar": 42, "Rifle": 95, "Gatling": 120, "Shotgun": 90, "Grenade": 100, "Huuma": 110, "Shield": 9 ]),
+        "Baby_Royal_Guard": ([ "Fist": 40, "Dagger": 47, "1hSword": 45, "2hSword": 53, "1hSpear": 50, "2hSpear": 50, "1hAxe": 48, "2hAxe": 52, "Mace": 44, "2hMace": 50, "Shield": 5 ]),
+        "Baby_Sura": ([ "Fist": 38, "Mace": 43, "2hMace": 45, "Staff": 48, "Knuckle": 39, "2hStaff": 50, "Shield": 5 ]),
+        "Baby_Sorcerer": ([ "Fist": 40, "Dagger": 50, "1hSword": 50, "Staff": 45, "Book": 45, "2hStaff": 55, "Shield": 5 ]),
+        "Baby_Shadow_Chaser": ([ "Fist": 40, "Dagger": 43, "1hSword": 47, "Bow": 47, "Shield": 4 ]),
+        "Baby_Genetic": ([ "Fist": 40, "Dagger": 50, "1hSword": 44, "1hAxe": 48, "2hAxe": 51, "Mace": 44, "2hMace": 48, "Shield": 4 ]),
+        "Baby_Minstrel": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Musical": 44, "Shield": 7 ]),
+        "Baby_Wanderer": ([ "Fist": 40, "Dagger": 52, "Bow": 49, "Whip": 44, "Shield": 7 ]),
+        "Taekwon": ([ "Fist": 40, "Shield": 6 ]),
+        "Star_Gladiator": ([ "Fist": 40, "Book": 50, "Shield": 6 ]),
+        "Soul_Linker": ([ "Fist": 50, "Dagger": 50, "Staff": 53, "2hStaff": 55, "Shield": 8 ]),
+        "Ninja": ([ "Fist": 40, "Dagger": 43, "Huuma": 55, "Shield": 6 ]),
+        "Kagerou": ([ "Fist": 40, "Dagger": 45, "Huuma": 50, "Shield": 3 ]),
+        "Oboro": ([ "Fist": 40, "Dagger": 45, "Huuma": 50, "Shield": 3 ]),
+        "Gunslinger": ([ "Fist": 50, "Revolver": 45, "Rifle": 55, "Gatling": 50, "Shotgun": 90, "Grenade": 100, "Shield": 6 ]),
+        "Rebellion": ([ "Fist": 45, "Revolver": 50, "Rifle": 55, "Gatling": 48, "Shotgun": 75, "Grenade": 80, "Shield": 10 ]),
+        "Super_Novice": ([ "Fist": 40, "Dagger": 55, "1hSword": 57, "1hAxe": 50, "Mace": 50, "2hMace": 55, "Staff": 65, "2hStaff": 65, "Shield": 10 ]),
+        "Super_Novice_E": ([ "Fist": 40, "Dagger": 55, "1hSword": 57, "1hAxe": 50, "Mace": 50, "2hMace": 55, "Staff": 65, "2hStaff": 65, "Shield": 10 ]),
+        "Summoner": ([ "Fist": 40, "Staff": 60, "Shield": 7 ]),
+        "Spirit_Handler": ([ "Fist": 40, "Staff": 60, "Shield": 7 ]),
+    ]);
+    return aspd_delay_table_cache;
+}
+// 逐職武器延遲查詢：weapon 為 rAthena SubType（空字串/
+// "Fist" = 空手）；shield=1 另加 Shield 值。查無職業或
+// 武器不在該職表內回 -1。Baby_Novice/Baby_Super_Novice
+// 回退 Novice/Super_Novice 列（骨架近似）。
+int weapon_delay_for(string aegis, string weapon, int shield) {
+    if (!aegis) return -1;
+    if (aegis == "Baby_Novice") aegis = "Novice";
+    if (aegis == "Baby_Super_Novice") aegis = "Super_Novice";
+    mapping row = aspd_delay_table()[aegis];
+    if (!row) return -1;
+    if (!weapon || weapon == "") weapon = "Fist";
+    if (member_array(weapon, keys(row)) < 0) return -1;
+    int delay = row[weapon];
+    if (shield && member_array("Shield", keys(row)) >= 0)
+        delay += row["Shield"];
+    return delay;
+}
+// 真表覆蓋職數（測試/文件用）：回 ([ "covered": n,
+// "total": 112 ])；total 為本 lib 職業總數（job_d 112 職）。
+mapping aspd_table_coverage() {
+    return ([ "covered": sizeof(keys(aspd_delay_table())),
+              "total": 112 ]);
+}
+// 遠程武器判定（ASPD DEX^2/7 形狀）：弓/樂器/鞭/槍械系。
+int aspd_ranged_weapon(string weapon) {
+    return member_array(weapon,
+        ({ "Bow", "Musical", "Whip", "Revolver", "Rifle",
+           "Gatling", "Shotgun", "Grenade" })) >= 0;
+}
+// 逐職 ASPD（真表接線）：查延遲表 + aspd_renewal 公式；
+// 武器不在表內以 Fist 值近似（誠實標記），查無職業回 0。
+// fixed_bonus 為技能固定加成（SA_ADVANCEDBOOK 等，呼叫端
+// 彙總）；class_type "Baby" 上限 190。
+int aspd_for_job(string aegis, int agi, int dex, string weapon,
+                 int shield, int fixed_bonus, string class_type) {
+    int delay = weapon_delay_for(aegis, weapon, shield);
+    if (delay < 0) delay = weapon_delay_for(aegis, "Fist", shield);
+    if (delay < 0) return 0;
+    return aspd_renewal(agi, dex, aspd_ranged_weapon(weapon),
+                        delay, fixed_bonus, class_type);
+}
+
+// ---- 硬防百分比進戰鬥池 -----------------------------------
+// renewal_hard_defense 旋鈕（battle_config，預設 1）：
+// 開啟時硬防以 (4000+DEF)/(4000+DEF*10) 百分比倍率套在
+// atk 上、def 只留軟防（renewal 形狀）；關閉時回舊線性
+// 硬防扣除（atk 不變、def = 硬防折減 + 軟防）。回
+// ([ "atk": 套倍率後攻擊, "def": 傳給 combat_batch 的
+// 扣除量 ])。ignore_pct 先折減硬防再算倍率。
+mapping combat_atk_def(int atk, int hard_def, int soft_def,
+                       int ignore_pct) {
+    if (ignore_pct < 0) ignore_pct = 0;
+    if (ignore_pct > 100) ignore_pct = 100;
+    int hard = hard_def > 0
+        ? hard_def * (100 - ignore_pct) / 100 : 0;
+    int soft = soft_def > 0 ? soft_def : 0;
+    if (battle_config()->query("renewal_hard_defense"))
+        return ([ "atk": atk * hard_defense_factor_pct(hard) / 100,
+                  "def": soft ]);
+    return ([ "atk": atk, "def": hard + soft ]);
+}

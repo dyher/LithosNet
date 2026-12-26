@@ -1,0 +1,390 @@
+// 資源匯入協調者（ES2 adm/daemons 風格）。
+//
+// 既有遊戲資料的過渡橋：rAthena 風格 db/npc 資源原樣匯入，
+// 而非以 LPC 重寫。driver 只提供通用 parser
+// （mmorpg_parse_yaml / mmorpg_parse_table /
+// mmorpg_parse_kv / mmorpg_parse_grid）；每個遊戲專屬選擇——
+// 檔案佈局、欄位名、預設值——都在此處與各資源 daemon
+// （item_d / mob_d / skill_d / npc_d）以 LPC 設定表達。
+//
+// 預設路徑指向 /data/ 中手寫的小範例。要匯入真正的
+// rAthena 樹：將其複製/ symlink 進 mudlib（例如 /rathena），
+// set_root("/rathena")、set_path("item_db",
+// "/rathena/db/item_db.yml") 等——Footer Imports 隨後在樹內
+// 遞迴解析，並以 set_mode() 做 Mode 過濾。無需修改 driver
+// 或 daemon 程式碼。tools/rathena_import.py 正是對一個
+// checkout 做這件事，並回報計數/計時/抽查結果。
+//
+// 覆寫分層（auriga db/pre + 主檔 + db/addon 形狀借鑒，只學形狀）：
+// 每個資源 kind 可設定三層路徑清單，load_all 依 pre -> main ->
+// addon 順序載入；同 id 後層覆寫前層（各 daemon 以 id 索引的既有
+// 語意），addon 亦可新增 id。使用者改資料只動自己的 pre/addon
+// 檔、不動上游主檔，升級不衝突。設定形狀（LPC）：
+//   set_overlay("item_db", "pre",   "/data/item_db_pre_sample.yml");
+//   set_overlay("item_db", "addon", ({ "/data/a.yml", "/data/b.yml" }));
+//   set_overlay("item_db", "main",  "/rathena/db/item_db.yml");
+// 預設三層皆空（main = paths[kind]），行為與分層前完全相同；
+// 範例檔在 data/item_db_{pre,addon}_sample.yml（預設不啟用），
+// 說明見 mudlib/conf/README.md。運維差分（conf/import）是
+// battle_config 的同形機制，見 adm/battle_config.lpc。
+
+mapping paths;    // 資源種類 -> mudlib 路徑（main 層）
+mapping overlays; // 種類 -> ([ "pre": ({paths}), "addon": ({paths}) ])
+mapping counts;   // 資源種類 -> load_all() 載入的列數
+string mode;      // 匯入 mode 過濾（"Renewal" / "Prerenewal"）
+string root;      // 資源樹掛載的 mudlib 前綴
+
+void create() {
+    paths = ([
+        "item_db": "/data/item_db_sample.yml",
+        "mob_db": "/data/mob_db_sample.yml",
+        "skill_db": "/data/skill_db_sample.yml",
+        "skill_tree_db": "/data/skill_tree_db_sample.yml",
+        "quest_db": "/data/quest_db_sample.yml",
+        "npc": "/data/npc_sample.txt",
+        // 舊式 txt db（舊 rAthena CSV 格式）；"" 停用
+        "item_db_txt": "/data/item_db_sample.txt",
+        // Hercules .conf db（雙相容第二輸入）；"" 停用。
+        // 指向使用者自己的 Hercules 樹（如掛載 /hercules 後
+        // "/hercules/db/re/item_db.conf"），同 id 後載覆寫
+        // YAML 列。quest_conf 需在 item/mob 之後載（MobId/
+        // ItemId 解析），load_all 順序已如此安排。
+        "item_db_conf": "",
+        "mob_db_conf": "",
+        "skill_db_conf": "",
+        "skill_tree_conf": "",
+        "quest_db_conf": "",
+    ]);
+    overlays = ([]);
+    counts = ([]);
+    mode = "Renewal";
+    root = "/";
+}
+
+void set_path(string kind, string path) { paths[kind] = path; }
+void set_mode(string m) { mode = m; }
+string query_mode() { return mode; }
+// 資源樹在 mudlib 內的掛載點：樹複製/symlink 到 /rathena
+// 時，set_root("/rathena") 使其內部相對根目錄的匯入路徑
+// （"db/re/item_db.yml"）能解析。
+void set_root(string r) { root = r; }
+string query_root() { return root; }
+string query_path(string kind) { return paths[kind]; }
+mapping query_counts() { return counts; }
+
+// ---- 覆寫分層 API（pre/main/addon）----------------------------------
+// set_overlay(kind, layer, path|({paths})): layer 為 "pre"/"main"/
+// "addon"。"main" 只接受單一路徑（等同 set_path）；pre/addon 接受
+// 單一路徑或路徑陣列（依序載入）。kind 必須是 paths 已知 kind、
+// layer 必須合法，否則回 0 不改狀態。空字串路徑在載入時跳過
+// （與既有 "" 停用慣例一致）。
+int set_overlay(string kind, string layer, mixed spec) {
+    if (member_array(kind, keys(paths)) < 0) return 0;
+    if (layer == "main") {
+        if (!stringp(spec)) return 0;
+        paths[kind] = spec;
+        return 1;
+    }
+    if (layer != "pre" && layer != "addon") return 0;
+    mixed *list;
+    if (stringp(spec)) list = ({ spec });
+    else if (arrayp(spec)) list = spec;
+    else return 0;
+    foreach (mixed p in list) if (!stringp(p)) return 0;
+    if (!mapp(overlays)) overlays = ([]);
+    if (!mapp(overlays[kind]))
+        overlays[kind] = ([ "pre": ({}), "addon": ({}) ]);
+    overlays[kind][layer] = list;
+    return 1;
+}
+
+// 某 kind 的三層形狀：([ "pre": ({...}), "main": path, "addon": ({...}) ])
+mapping query_overlay(string kind) {
+    mapping ov = mapp(overlays) ? overlays[kind] : 0;
+    return ([ "pre": mapp(ov) ? ov["pre"] : ({}),
+              "main": paths[kind],
+              "addon": mapp(ov) ? ov["addon"] : ({}) ]);
+}
+
+void clear_overlays() { overlays = ([]); }
+
+// 通用列合併（供沒有 id 索引 daemon 的資源/測試用）：layer_rows 是
+// 陣列的陣列（pre 列、main 列、addon 列...），依序合併；同 id_key
+// 後層列整列取代前層列（位置保留首次出現處），新 id 依序追加。
+// 無 id（0/缺欄）的列原樣保留、不互相覆寫。
+mixed *merge_overlay_rows(mixed *layer_rows, string id_key) {
+    mixed *out = ({});
+    mapping pos = ([]);   // id -> 輸出索引
+    foreach (mixed rows in layer_rows) {
+        if (!arrayp(rows)) continue;
+        foreach (mixed row in rows) {
+            mixed id = mapp(row) ? row[id_key] : 0;
+            if (!id) { out += ({ row }); continue; }
+            if (member_array(id, keys(pos)) >= 0)
+                out[pos[id]] = row;
+            else {
+                pos[id] = sizeof(out);
+                out += ({ row });
+            }
+        }
+    }
+    return out;
+}
+
+// ---- 資源 daemon 共用的通用 helper ---------------------------------
+
+// 讀取整個 mudlib 檔案，否則回 0。
+string read_resource(string path) {
+    if (!path || path == "") return 0;
+    return read_file(path);
+}
+
+// 自記憶體解析 rAthena 風格 YAML db 文件：Header / Body /
+// Footer。回傳 ([ "header":, "body": ({ row, ... }),
+// "imports": ({ "db/re/item_db.yml", ... }) ])，imports 僅
+// 列出而不跟隨（無檔案 context）；載入請用 parse_db_yaml_file。
+mapping parse_db_yaml(string data) {
+    mixed doc = mmorpg_parse_yaml(data);
+    mapping out = ([ "header": ([]), "body": ({}), "imports": ({}) ]);
+    if (!mapp(doc)) return out;
+    if (mapp(doc["Header"])) out["header"] = doc["Header"];
+    if (arrayp(doc["Body"])) out["body"] = doc["Body"];
+    mapping footer = doc["Footer"];
+    if (mapp(footer) && arrayp(footer["Imports"]))
+        foreach (mixed imp in footer["Imports"])
+            if (mapp(imp) && imp["Path"]) out["imports"] += ({ imp["Path"] });
+    return out;
+}
+
+// 載入 rAthena 風格 YAML db 檔案，經 driver 的通用匯入
+// engine（mmorpg_parse_yaml_file）遞迴跟隨 Footer Imports：
+// db/item_db.yml -> db/re/item_db.yml ->
+// item_db_usable/equip/etc.yml。遊戲專屬選擇是下方 options：
+// 匯入清單位於 Footer/Imports、Path/Mode 鍵、Mode 以本
+// daemon 的 mode 設定過濾、路徑相對資源樹根目錄、Body 列
+// 依匯入順序附加（daemon 以 id 索引時，後檔案的列
+// 覆寫先檔案的同 Id 列，如 rAthena 的行為），缺少的
+// 可選檔案（db/import/*.yml）跳過，
+// 不視為錯誤。
+// 回傳 ([ "header":, "body":, "files":, "skipped": ])，
+// 頂層檔案不存在時回 0。
+mapping parse_db_yaml_file(string path) {
+    if (!path || path == "" || file_size(path) < 0) return 0;
+    mapping rep = mmorpg_parse_yaml_file(path, ([
+        "import_keys": ({ "Footer", "Imports" }),
+        "path_key": "Path",
+        "mode_key": "Mode",
+        "modes": ({ mode }),
+        "base": "root",
+        "root": root,
+        "merge": "append",
+        "missing": "skip",
+        "report": 1,
+    ]));
+    mixed doc = rep["doc"];
+    mapping out = ([ "header": ([]), "body": ({}),
+                     "files": rep["files"], "skipped": rep["skipped"] ]);
+    if (mapp(doc)) {
+        if (mapp(doc["Header"])) out["header"] = doc["Header"];
+        if (arrayp(doc["Body"])) out["body"] = doc["Body"];
+    }
+    return out;
+}
+
+// Hercules .conf（libconfig 形狀）解析：driver 通用
+// mmorpg_parse_libconfig（group/list/array/key:value/
+// @include 標記/角括號字串 <" ... ">/底線數字），語意由
+// 呼叫端 LPC 解讀。duplicates:"collect" 是本層的設定選擇：
+// 同鍵重複（如 mob Drops 同物品兩種機率）收成陣列不遺失，
+// 各 daemon 的欄位對映負責解讀陣列形狀。
+mapping parse_libconfig(string data) {
+    mixed doc = mmorpg_parse_libconfig(data,
+        ([ "duplicates": "collect" ]));
+    return mapp(doc) ? doc : ([]);
+}
+// item_db.conf 形狀：root_key 下為 entry list（每筆
+// group），回 entry 陣列。欄位名與 rAthena YAML 大致同形
+// 但不完全相同（Type:"IT_WEAPON"、Atk、Loc、Job、
+// SpriteName、Lv、SkillType、Requirements/SPCost 等），
+// 各 daemon 的 translate_conf() 在 LPC 做欄位對映後餵
+// 同一 normalize()，driver 不含遊戲欄位名。
+mixed *parse_conf_db(string data, string root_key) {
+    mapping doc = parse_libconfig(data);
+    mixed rows = doc[root_key];
+    return arrayp(rows) ? rows : ({});
+}
+
+// 逐級 group（{ Lv1: 8 Lv2: 8 ... }）轉 skill_d level_list
+// 吃的 ({ ([ "Level":, "Amount": ]), ... }) 形狀；非 group
+// 原樣回（scalar/array 由 level_list 自行解讀）。
+mixed level_group(mixed v) {
+    if (!mapp(v)) return v;
+    mixed *out = ({});
+    int lv;
+    for (lv = 1; lv <= 100; lv++)
+        if (member_array("Lv" + lv, keys(v)) >= 0)
+            out += ({ ([ "Level": lv, "Amount": v["Lv" + lv] ]) });
+    return sizeof(out) ? out : v;
+}
+
+// @include 跟隨（LPC 設定選擇）：路徑先相對資源樹 root
+// （set_root 掛載點，Hercules conf/ 的寫法），再相對
+// 含入檔目錄，最後當 mudlib 絕對路徑。含入內容先放、
+// 本檔覆寫；group 遞迴合併、list 串接（db overlay 形狀）。
+// 循環含入以 seen 集擋下（跳過不無限遞迴）。
+mapping merge_conf(mapping base, mapping over) {
+    foreach (mixed k in keys(over)) {
+        if (mapp(base[k]) && mapp(over[k]))
+            base[k] = merge_conf(base[k], over[k]);
+        else if (arrayp(base[k]) && arrayp(over[k]))
+            base[k] = base[k] + over[k];
+        else
+            base[k] = over[k];
+    }
+    return base;
+}
+
+string resolve_include(string from_path, string inc) {
+    string cand = (root == "/" ? "" : root) + "/" + inc;
+    if (file_size(cand) >= 0) return cand;
+    // 相對含入檔目錄
+    string dir = from_path;
+    int slash = -1, i;
+    for (i = 0; i < strlen(dir); i++)
+        if (dir[i] == '/') slash = i;
+    if (slash >= 0) {
+        cand = dir[0..slash] + inc;
+        if (file_size(cand) >= 0) return cand;
+    }
+    cand = "/" + inc;
+    return file_size(cand) >= 0 ? cand : 0;
+}
+
+mapping parse_libconfig_file_seen(string path, mapping seen) {
+    string data = read_resource(path);
+    if (!data) return 0;
+    mapping doc = parse_libconfig(data);
+    mixed incs = doc["@include"];
+    map_delete(doc, "@include");
+    if (!incs) return doc;
+    if (stringp(incs)) incs = ({ incs });
+    mapping merged = ([]);
+    foreach (mixed inc in incs) {
+        string resolved = resolve_include(path, inc);
+        if (!resolved || seen[resolved]) continue;
+        seen[resolved] = 1;
+        mapping sub = parse_libconfig_file_seen(resolved, seen);
+        if (sub) merged = merge_conf(merged, sub);
+    }
+    return merge_conf(merged, doc);
+}
+
+// 載入 .conf 檔（跟隨 @include）；檔不存在回 0。
+mapping parse_libconfig_file(string path) {
+    if (!path || path == "" || file_size(path) < 0) return 0;
+    return parse_libconfig_file_seen(path, ([ path: 1 ]));
+}
+
+// 載入 root_key 為 entry list 的 .conf db 檔；不存在回 0
+// （與空表 ({}) 區分，呼叫端據此 log 缺檔）。
+mixed *parse_conf_db_file(string path, string root_key) {
+    mapping doc = parse_libconfig_file(path);
+    if (!doc) return 0;
+    mixed rows = doc[root_key];
+    return arrayp(rows) ? rows : ({});
+}
+
+// 整數欄位，缺失時用 rAthena 風格預設值。
+int int_or(mapping row, string key, int def) {
+    mixed v = row[key];
+    return intp(v) ? v : def;
+}
+
+string str_or(mapping row, string key, string def) {
+    mixed v = row[key];
+    return stringp(v) ? v : def;
+}
+
+// ---- 載入全部 ------------------------------------------------------
+
+// 經各 daemon 載入 item/mob/skill/npc 資源並寫一行摘要
+// log（e2e 斷言它）。回傳計數 mapping。
+// 單一 kind 的載入器分派：回載入筆數（npc 回 counts mapping）。
+// 路徑 ""/0 跳過回 0（既有停用慣例）；未知 kind 回 0。
+mixed load_kind_path(string kind, string path) {
+    if (!path || path == "") return kind == "npc" ? ([]) : 0;
+    if (kind == "item_db")
+        return load_object("/adm/daemons/item_d")->load_yaml(path);
+    if (kind == "item_db_txt")
+        return load_object("/adm/daemons/item_d")->load_txt(path);
+    if (kind == "item_db_conf")
+        return load_object("/adm/daemons/item_d")->load_conf(path);
+    if (kind == "mob_db")
+        return load_object("/adm/daemons/mob_d")->load_yaml(path);
+    if (kind == "mob_db_conf")
+        return load_object("/adm/daemons/mob_d")->load_conf(path);
+    if (kind == "skill_db")
+        return load_object("/adm/daemons/skill_d")->load_yaml(path);
+    if (kind == "skill_db_conf")
+        return load_object("/adm/daemons/skill_d")->load_conf(path);
+    if (kind == "skill_tree_db")
+        return load_object("/adm/daemons/skill_d")->load_tree_yaml(path);
+    if (kind == "skill_tree_conf")
+        return load_object("/adm/daemons/skill_d")->load_tree_conf(path);
+    if (kind == "quest_db")
+        return load_object("/adm/daemons/quest_d")->load_yaml(path);
+    if (kind == "quest_db_conf")
+        return load_object("/adm/daemons/quest_d")->load_conf(path);
+    if (kind == "npc")
+        return load_object("/adm/daemons/npc_d")->load_npc(path);
+    return 0;
+}
+
+// 三層載入：pre -> main -> addon，筆數加總（npc 的 counts mapping
+// 逐鍵加總）。同 id 覆寫由各 daemon 的 id 索引完成。
+mixed load_kind(string kind) {
+    mapping ov = query_overlay(kind);
+    mixed total = kind == "npc"
+        ? ([ "warps": 0, "shops": 0, "spawns": 0, "scripts": 0 ]) : 0;
+    mixed *seq = ov["pre"] + ({ ov["main"] }) + ov["addon"];
+    foreach (mixed path in seq) {
+        mixed n = load_kind_path(kind, path);
+        if (mapp(total) && mapp(n))
+            foreach (mixed k in keys(n))
+                total[k] = (total[k] ? total[k] : 0) + n[k];
+        else if (intp(n))
+            total += n;
+    }
+    return total;
+}
+
+mapping load_all() {
+    counts = ([]);
+    counts["items"] = load_kind("item_db");
+    counts["items"] += load_kind("item_db_txt");
+    counts["mobs"] = load_kind("mob_db");
+    counts["skills"] = load_kind("skill_db");
+    counts["skill_trees"] = load_kind("skill_tree_db");
+    counts["quests"] = load_kind("quest_db");
+    // Hercules .conf 第二輸入（設定路徑才載；同 id 覆寫）
+    counts["items"] += load_kind("item_db_conf");
+    counts["mobs"] += load_kind("mob_db_conf");
+    counts["skills"] += load_kind("skill_db_conf");
+    counts["skill_trees"] += load_kind("skill_tree_conf");
+    counts["quests"] += load_kind("quest_db_conf");
+    // npc 表先 reset 再載入：load_all 重複呼叫冪等
+    // （item/mob/skill 以 id 覆寫本來就冪等）
+    load_object("/adm/daemons/npc_d")->reset();
+    mapping npc_counts = load_kind("npc");
+    foreach (mixed k in keys(npc_counts)) counts[k] = npc_counts[k];
+    write("[resource] items=" + counts["items"] +
+          " mobs=" + counts["mobs"] +
+          " skills=" + counts["skills"] +
+          " quests=" + counts["quests"] +
+          " warps=" + counts["warps"] +
+          " shops=" + counts["shops"] +
+          " spawns=" + counts["spawns"] +
+          " scripts=" + counts["scripts"] +
+          " skill_trees=" + counts["skill_trees"] + "\n");
+    return counts;
+}

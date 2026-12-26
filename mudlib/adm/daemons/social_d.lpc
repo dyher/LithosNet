@@ -1,0 +1,1687 @@
+// 社交系統 daemon：組隊（party）/ 公會（guild）/ 倉庫（storage）
+// / 結婚領養（family，本批 B 段）。規則與設定全在 LPC
+// （本檔 config 函式），driver 不含
+// 遊戲概念；封包在 adm/protocols.lpc、handler 在 map_d。
+//
+// 持久化：party/guild 存 /data/social.o（save_object，比照
+// script_d 存檔形狀）；邀請與倉庫開啟 session 為 nosave 執行期
+// 狀態（重啟失效，文件化形狀）。storage 物品存 account_d 帳號
+// 紀錄（帳號共享、journal 持久化），本檔只管容量/費用/session。
+//
+// 跨 process 路由（node_d topic 預留）：coordinator 為 party/
+// guild/storage 的權威寫者（同 account journal 單一寫者原則）。
+// map node 上的操作應以 node topic 送 coordinator 執行：
+//   "social_party"   payload ([ "op": "create"/"invite"/"accept"/
+//                    "leave"/"disband", "char_id":, ... ])
+//   "social_guild"   payload ([ "op": "create"/"invite"/"accept"/
+//                    "leave"/"disband"/"position", ... ])
+//   "social_storage" payload ([ "op": "open"/"deposit"/"withdraw",
+//                    "account_id":, "aegis":, "count": ])
+//   "social_sync"    coordinator -> node 的狀態廣播（party/guild
+//                    成員表快照），node 以此回應 client 查詢。
+// 本批落地 topic handler 形狀（on_node_social 套用 op 並回
+// 結果 mapping 供未來回覆通道）與本機權威實作；sync 快照
+// （sync_snapshot/apply_sync_snapshot 唯讀快取+序號防舊）與
+// 公會/組隊/家庭聊天收件人解析已備，node_d 負責跨 node
+// 廣播/去重/presence 路由。map node 的 client 封包目前仍
+// 在本機 social_d 執行（單 process 完整、多 process 時操作
+// 尚未全數改走 coordinator topic）——同步回覆通道未接，
+// 誠實缺口見 docs/COMPAT-rAthena.md。remote（map node）
+// 角色不寫 social.o，避免 split-brain 存檔。
+
+mapping parties;    // party_id -> party 紀錄
+mapping guilds;     // guild_id -> guild 紀錄
+mapping marriages;  // marriage_id -> marriage record（家庭權威）
+mapping families;   // child char_id -> family record（領養權威）
+int next_party_id;
+int next_guild_id;
+int next_marriage_id;
+nosave mapping marriage_invites; // target char_id -> 求婚邀請
+nosave mapping party_invites;  // char_id -> ([ party_id, from, expires ])
+nosave mapping guild_invites;  // char_id -> ([ guild_id, from, expires ])
+nosave mapping storage_open;   // char_id -> 開倉 epoch
+nosave mapping alliance_invites; // 目標 guild_id -> ([ from_guild, expires ])
+nosave mapping guild_storage_open; // char_id -> guild_id（公會倉庫 session）
+nosave mapping sync_cache;     // coordinator 廣播的 social_sync 快照（map node 唯讀快取）
+nosave int sync_seq;           // 已套用的 sync 快照序號（舊快照不覆寫新快照）
+nosave int remote;
+
+string save_path() { return "/data/social"; }
+
+mapping config() {
+    return ([
+        "party_max_members": 12,
+        "party_exp_share": 1,          // 預設開啟經驗分享
+        "party_exp_share_radius": 15,  // 同圖此格數內分享
+        "party_exp_bonus_pct": 20,     // 每多一位分享者總經驗 +20%
+        "invite_ttl_sec": 60,
+        "guild_max_members": 56,
+        "guild_create_item": "Emperium",  // 建會條件（可設定；
+        "guild_create_item_count": 1,     // 設 "" 則免材料）
+        "storage_capacity": 600,       // 倉庫格數（堆疊種類+實例件數）
+        "storage_fee": 50,             // 開倉費用（zeny，每 session）
+        "guild_storage_capacity": 600, // 公會倉庫格數（同上計法）
+        "guild_ally_max": 3,           // 同盟上限（rAthena 形狀）
+        "guild_enemy_max": 3,          // 敵對上限
+        // 結婚/領養（形狀比照 rAthena/Hercules wedding/
+        // adoption；門檻為本遊戲 LPC 設定，骨架預設寬鬆，
+        // 正式服可調高。性別不設限：雙相容形狀只驗未婚/
+        // 等級，script 層可再加自家規則）
+        "marriage_min_level": 1,       // 結婚最低 BaseLv
+        "adopt_max_child_level": 99,   // 被領養者 BaseLv 上限
+        "adopt_max_child_tier": 2,     // 被領養者職業 tier 上限
+                                       // （三/四轉與進階不可領養）
+        "marriage_invite_ttl_sec": 60, // 求婚邀請有效秒數
+    ]);
+}
+
+void persist() {
+    if (remote) return;
+    catch(mkdir("/data"));
+    save_object(save_path());
+}
+
+void create() {
+    parties = ([]);
+    guilds = ([]);
+    marriages = ([]);
+    families = ([]);
+    next_party_id = 1;
+    next_guild_id = 1;
+    next_marriage_id = 1;
+    marriage_invites = ([]);
+    party_invites = ([]);
+    guild_invites = ([]);
+    storage_open = ([]);
+    alliance_invites = ([]);
+    guild_storage_open = ([]);
+    sync_cache = ([]);
+    sync_seq = 0;
+    remote = mmorpg_env("NEOLITH_NODE_ROLE", "single") == "map";
+    if (!remote && file_size(save_path() + ".o") > 0 &&
+        restore_object(save_path())) {
+        // restore 覆寫全域；nosave 執行期狀態重建
+        party_invites = ([]);
+        guild_invites = ([]);
+        storage_open = ([]);
+        alliance_invites = ([]);
+        guild_storage_open = ([]);
+        marriage_invites = ([]);
+        sync_cache = ([]);
+        sync_seq = 0;
+        if (!mapp(parties)) parties = ([]);
+        if (!mapp(guilds)) guilds = ([]);
+        // 舊 social.o 相容：無 marriages/families 鍵時補空表，
+        // next_marriage_id 缺失/不合法時由既有紀錄推導
+        if (!mapp(marriages)) marriages = ([]);
+        if (!mapp(families)) families = ([]);
+        if (!next_marriage_id || next_marriage_id < 1) {
+            next_marriage_id = 1;
+            foreach (mixed mid in keys(marriages))
+                if (mid >= next_marriage_id)
+                    next_marriage_id = mid + 1;
+        }
+        write("[social] restored parties=" + sizeof(parties) +
+              " guilds=" + sizeof(guilds) +
+              " marriages=" + sizeof(marriages) +
+              " families=" + sizeof(families) + "\n");
+    }
+    // node topic 預留註冊（coordinator 權威套用，見檔頭）
+    object node_d = load_object("/adm/daemons/node_d");
+    node_d->register_handler("social_party", this_object(),
+                             "on_node_social");
+    node_d->register_handler("social_guild", this_object(),
+                             "on_node_social");
+    node_d->register_handler("social_storage", this_object(),
+                             "on_node_social");
+    node_d->register_handler("social_family", this_object(),
+                             "on_node_social");
+    node_d->register_handler("social_sync", this_object(),
+                             "on_node_social");
+    node_d->register_handler("guild_chat", this_object(),
+                             "on_node_social");
+    node_d->register_handler("party_chat", this_object(),
+                             "on_node_social");
+    node_d->register_handler("family_event", this_object(),
+                             "on_node_social");
+}
+
+mixed *node_topics() {
+    return ({ "social_party", "social_guild", "social_storage",
+              "social_family", "social_sync", "guild_chat",
+              "party_chat", "family_event" });
+}
+
+// ---- 組隊 ----------------------------------------------------------
+// party 紀錄：([ "id":, "name":, "leader": char_id,
+//   "members": ({ char_id, ... }),
+//   "info": ([ char_id: ([ "name":, "level":, "map": ]) ]),
+//   "exp_share": 0/1, "created": epoch ])
+// info 為顯示快照（加入/查詢時由 map_d 以線上狀態更新），
+// 持久化隨 party 存檔，離線成員仍列名。
+
+int party_id_of(int char_id) {
+    foreach (mixed id in keys(parties))
+        if (member_array(char_id, parties[id]["members"]) >= 0)
+            return id;
+    return 0;
+}
+mapping party_of(int char_id) {
+    int id = party_id_of(char_id);
+    return id ? parties[id] : 0;
+}
+mapping query_party(int party_id) { return parties[party_id]; }
+int query_party_count() { return sizeof(parties); }
+
+mapping err(int code, string msg) {
+    return ([ "ok": 0, "code": code, "error": msg ]);
+}
+
+// code: 1 已在隊伍 2 名稱不合法 3 不在隊伍 4 非隊長
+//       5 隊伍已滿 6 無邀請/邀請過期 7 對方已在隊伍
+mapping create_party(int char_id, string name, mapping info) {
+    if (party_id_of(char_id)) return err(1, "你已經在隊伍中");
+    if (!name || name == "") return err(2, "隊伍名稱不可空白");
+    int id = next_party_id++;
+    parties[id] = ([ "id": id, "name": name, "leader": char_id,
+                     "members": ({ char_id }),
+                     "info": ([ char_id: info ? info : ([]) ]),
+                     "exp_share": config()["party_exp_share"],
+                     "created": time() ]);
+    persist();
+    return ([ "ok": 1, "party": parties[id] ]);
+}
+
+mapping invite_party(int from_char, int target_char) {
+    mapping party = party_of(from_char);
+    if (!party) return err(3, "你不在隊伍中");
+    if (party["leader"] != from_char)
+        return err(4, "只有隊長可以邀請");
+    if (party_id_of(target_char)) return err(7, "對方已在隊伍中");
+    if (sizeof(party["members"]) >= config()["party_max_members"])
+        return err(5, "隊伍已滿");
+    party_invites[target_char] = ([
+        "party_id": party["id"], "from": from_char,
+        "expires": time() + config()["invite_ttl_sec"] ]);
+    return ([ "ok": 1, "party_id": party["id"] ]);
+}
+
+mapping pending_party_invite(int char_id) {
+    mapping inv = party_invites[char_id];
+    if (!inv || inv["expires"] <= time()) return 0;
+    return inv;
+}
+
+mapping accept_party(int char_id, mapping info) {
+    mapping inv = pending_party_invite(char_id);
+    if (!inv) return err(6, "沒有待接受的組隊邀請");
+    if (party_id_of(char_id)) return err(1, "你已經在隊伍中");
+    mapping party = parties[inv["party_id"]];
+    map_delete(party_invites, char_id);
+    if (!party) return err(6, "隊伍已解散");
+    if (sizeof(party["members"]) >= config()["party_max_members"])
+        return err(5, "隊伍已滿");
+    party["members"] += ({ char_id });
+    party["info"][char_id] = info ? info : ([]);
+    persist();
+    return ([ "ok": 1, "party": party ]);
+}
+
+mapping decline_party(int char_id) {
+    if (!pending_party_invite(char_id))
+        return err(6, "沒有待接受的組隊邀請");
+    map_delete(party_invites, char_id);
+    return ([ "ok": 1 ]);
+}
+
+// 離開：隊長離開則隊長移交下一位成員；最後一人離開隊伍解散。
+mapping leave_party(int char_id) {
+    mapping party = party_of(char_id);
+    if (!party) return err(3, "你不在隊伍中");
+    party["members"] -= ({ char_id });
+    map_delete(party["info"], char_id);
+    int disbanded = 0;
+    if (!sizeof(party["members"])) {
+        map_delete(parties, party["id"]);
+        disbanded = 1;
+    } else if (party["leader"] == char_id) {
+        party["leader"] = party["members"][0];
+    }
+    persist();
+    return ([ "ok": 1, "disbanded": disbanded,
+              "party": disbanded ? 0 : party ]);
+}
+
+mapping disband_party(int char_id) {
+    mapping party = party_of(char_id);
+    if (!party) return err(3, "你不在隊伍中");
+    if (party["leader"] != char_id)
+        return err(4, "只有隊長可以解散隊伍");
+    map_delete(parties, party["id"]);
+    persist();
+    return ([ "ok": 1, "disbanded": 1 ]);
+}
+
+mapping set_party_exp_share(int char_id, int on) {
+    mapping party = party_of(char_id);
+    if (!party) return err(3, "你不在隊伍中");
+    if (party["leader"] != char_id)
+        return err(4, "只有隊長可以變更經驗分享");
+    party["exp_share"] = on ? 1 : 0;
+    persist();
+    return ([ "ok": 1, "party": party ]);
+}
+
+// 更新成員顯示快照（map_d 查詢/移動時呼叫，不持久化每步）。
+void touch_party_member(int char_id, mapping info) {
+    mapping party = party_of(char_id);
+    if (party && info) party["info"][char_id] = info;
+}
+
+// 經驗分享計算：eligible 為同圖範圍內成員 char_id 清單
+// （含擊殺者，map_d 依線上/地圖/距離篩選）。回每人應得
+// ([ char_id: ([ "base":, "job": ]) ])；總量 = 原始 *
+// (100 + bonus_pct*(n-1)) / 100 後均分（rAthena 形狀）。
+mapping party_exp_shares(mapping party, mixed *eligible,
+                         int base_exp, int job_exp) {
+    mapping out = ([]);
+    int n = sizeof(eligible);
+    if (!party || !party["exp_share"] || n <= 1) {
+        if (n == 1)
+            out[eligible[0]] = ([ "base": base_exp, "job": job_exp ]);
+        return out;
+    }
+    int pct = 100 + config()["party_exp_bonus_pct"] * (n - 1);
+    int each_base = base_exp * pct / 100 / n;
+    int each_job = job_exp * pct / 100 / n;
+    foreach (mixed char_id in eligible)
+        out[char_id] = ([ "base": each_base, "job": each_job ]);
+    return out;
+}
+
+// ---- 公會 ----------------------------------------------------------
+// guild 紀錄：([ "id":, "name":, "master": char_id,
+//   "members": ([ char_id: ([ "name":, "position": int,
+//                              "joined": epoch ]) ]),
+//   "positions": ({ ([ "name":, "invite":0/1, "expel":0/1,
+//                      "notice":0/1, "storage":0/1,
+//                      "storage_withdraw":0/1 ]), ... }),
+//   "level": 1, "exp": 0, "notice": "", "created": epoch,
+//   "allies": ({ guild_id, ... }), "enemies": ({ guild_id }),
+//   "storage": ([ "items": ([ aegis: count ]),
+//                 "instances": ({ 實例 mapping, ... }) ]) ])
+// position 0 = 會長；新成員預設最後一個職位。
+
+// 職位權限位：invite 邀請、expel 踢除、notice 公告、
+// storage 公會倉庫開倉/存入、storage_withdraw 公會倉庫領出
+// （領出比存入嚴：一般成員可存不可領，防盜領形狀）。
+mixed *default_positions() {
+    return ({ ([ "name": "會長", "invite": 1, "expel": 1,
+                 "notice": 1, "storage": 1,
+                 "storage_withdraw": 1 ]),
+              ([ "name": "副會長", "invite": 1, "expel": 1,
+                 "notice": 1, "storage": 1,
+                 "storage_withdraw": 1 ]),
+              ([ "name": "幹部", "invite": 1, "expel": 0,
+                 "notice": 0, "storage": 1,
+                 "storage_withdraw": 0 ]),
+              ([ "name": "成員", "invite": 0, "expel": 0,
+                 "notice": 0, "storage": 1,
+                 "storage_withdraw": 0 ]) });
+}
+
+mixed *guild_perms() {
+    return ({ "invite", "expel", "notice", "storage",
+              "storage_withdraw" });
+}
+
+int guild_id_of(int char_id) {
+    foreach (mixed id in keys(guilds))
+        if (guilds[id]["members"][char_id]) return id;
+    return 0;
+}
+mapping guild_of(int char_id) {
+    int id = guild_id_of(char_id);
+    return id ? ensure_guild_fields(guilds[id]) : 0;
+}
+mapping query_guild(int guild_id) {
+    return ensure_guild_fields(guilds[guild_id]);
+}
+mapping guild_by_name(string name) {
+    if (!name) return 0;
+    foreach (mixed id in keys(guilds))
+        if (lower_case(guilds[id]["name"]) == lower_case(name))
+            return ensure_guild_fields(guilds[id]);
+    return 0;
+}
+int query_guild_count() { return sizeof(guilds); }
+
+// 建會：名稱唯一、未入會、持有建會材料（Emperium 形狀，
+// config 可改/免）。player 物件供材料檢查與消耗。
+// code: 1 已在公會 2 名稱不合法/重複 3 材料不足
+//       4 不在公會 5 無權限 6 無邀請 7 公會已滿 8 對方已入會
+mapping create_guild(object player, string name) {
+    int char_id = player->query_char_id();
+    if (guild_id_of(char_id)) return err(1, "你已經在公會中");
+    if (!name || name == "") return err(2, "公會名稱不可空白");
+    foreach (mixed id in keys(guilds))
+        if (lower_case(guilds[id]["name"]) == lower_case(name))
+            return err(2, "公會名稱已被使用");
+    string item = config()["guild_create_item"];
+    int count = config()["guild_create_item_count"];
+    if (item && item != "" && count > 0 &&
+        player->query_item_count(item) < count)
+        return err(3, "建立公會需要 " + item + " x" + count);
+    if (item && item != "" && count > 0)
+        player->add_item(item, -count);
+    int id = next_guild_id++;
+    guilds[id] = ([ "id": id, "name": name, "master": char_id,
+                    "members": ([ char_id: ([
+                        "name": player->query_name(),
+                        "position": 0, "joined": time() ]) ]),
+                    "positions": default_positions(),
+                    "level": 1, "exp": 0, "notice": "",
+                    "skills": ([]), "allies": ({}),
+                    "enemies": ({}), "relation_since": ([]),
+                    "former_allies": ([]),
+                    "storage": ([ "items": ([]),
+                                  "instances": ({}) ]),
+                    "created": time() ]);
+    persist();
+    return ([ "ok": 1, "guild": guilds[id] ]);
+}
+
+int guild_can(int char_id, string perm) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return 0;
+    if (guild["master"] == char_id) return 1;
+    int pos = guild["members"][char_id]["position"];
+    mapping def = guild["positions"][pos];
+    return def && def[perm] ? 1 : 0;
+}
+
+mapping invite_guild(int from_char, int target_char) {
+    mapping guild = guild_of(from_char);
+    if (!guild) return err(4, "你不在公會中");
+    if (!guild_can(from_char, "invite"))
+        return err(5, "你的職位無法邀請成員");
+    if (guild_id_of(target_char)) return err(8, "對方已在公會中");
+    if (sizeof(guild["members"]) >= config()["guild_max_members"])
+        return err(7, "公會已滿");
+    guild_invites[target_char] = ([
+        "guild_id": guild["id"], "from": from_char,
+        "expires": time() + config()["invite_ttl_sec"] ]);
+    return ([ "ok": 1, "guild_id": guild["id"] ]);
+}
+
+mapping pending_guild_invite(int char_id) {
+    mapping inv = guild_invites[char_id];
+    if (!inv || inv["expires"] <= time()) return 0;
+    return inv;
+}
+
+mapping accept_guild(object player) {
+    int char_id = player->query_char_id();
+    mapping inv = pending_guild_invite(char_id);
+    if (!inv) return err(6, "沒有待接受的公會邀請");
+    if (guild_id_of(char_id)) return err(1, "你已經在公會中");
+    mapping guild = guilds[inv["guild_id"]];
+    map_delete(guild_invites, char_id);
+    if (!guild) return err(6, "公會已解散");
+    if (sizeof(guild["members"]) >= config()["guild_max_members"])
+        return err(7, "公會已滿");
+    guild["members"][char_id] = ([
+        "name": player->query_name(),
+        "position": sizeof(guild["positions"]) - 1,
+        "joined": time() ]);
+    persist();
+    return ([ "ok": 1, "guild": guild ]);
+}
+
+mapping decline_guild(int char_id) {
+    if (!pending_guild_invite(char_id))
+        return err(6, "沒有待接受的公會邀請");
+    map_delete(guild_invites, char_id);
+    return ([ "ok": 1 ]);
+}
+
+// 離會：會長不可直接離會（須先解散；會長移交未做，誠實缺口）。
+mapping leave_guild(int char_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] == char_id)
+        return err(5, "會長不可直接離會，請先解散公會");
+    map_delete(guild["members"], char_id);
+    persist();
+    return ([ "ok": 1, "guild": guild ]);
+}
+
+mapping disband_guild(int char_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以解散公會");
+    // 同盟/敵對雙邊清除 + 待接受同盟邀請失效
+    ensure_guild_fields(guild);
+    foreach (mixed other_id in guild["allies"] + guild["enemies"]) {
+        mapping other = ensure_guild_fields(guilds[other_id]);
+        if (other) {
+            other["allies"] -= ({ guild["id"] });
+            other["enemies"] -= ({ guild["id"] });
+            map_delete(other["relation_since"], guild["id"]);
+            map_delete(other["former_allies"], guild["id"]);
+        }
+    }
+    map_delete(alliance_invites, guild["id"]);
+    map_delete(guilds, guild["id"]);
+    persist();
+    return ([ "ok": 1, "disbanded": 1 ]);
+}
+
+// 設定成員職位（會長限定；不可把他人設為會長職位 0）。
+mapping set_guild_position(int from_char, int target_char,
+                           int position) {
+    mapping guild = guild_of(from_char);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != from_char)
+        return err(5, "只有會長可以調整職位");
+    if (!guild["members"][target_char])
+        return err(4, "對方不在公會中");
+    if (position < 1 || position >= sizeof(guild["positions"]))
+        return err(5, "職位不合法");
+    guild["members"][target_char]["position"] = position;
+    persist();
+    return ([ "ok": 1, "guild": guild ]);
+}
+
+// ---- 公會技能/經驗（城戰骨架）-------------------------------------
+// 技能樹形狀比照 rAthena/Hercules guild_skill_tree（GD_ id
+// 10000 起、MaxLv、前置技能；只學形狀，繁中名自寫）：公會
+// 等級給技能點（level-1 點，骨架形狀），會長配點。效果
+// 結算未接（GD_EXTENSION 人數上限等僅記錄形狀，誠實缺口
+// 見 docs/COMPAT-rAthena.md）；公會經驗來源（成員繳納
+// 比例）未接，add_guild_exp 為結算入口供 script/城戰呼叫。
+mapping guild_skill_tree() {
+    return ([
+        10000: ([ "aegis": "GD_APPROVAL", "name_zh": "公會認可",
+                  "max_level": 1, "requires": ([]) ]),
+        10001: ([ "aegis": "GD_KAFRACONTRACT",
+                  "name_zh": "卡普拉契約", "max_level": 1,
+                  "requires": ([ 10000: 1 ]) ]),
+        10002: ([ "aegis": "GD_GUARDRESEARCH",
+                  "name_zh": "守護者研究", "max_level": 1,
+                  "requires": ([ 10000: 1 ]) ]),
+        10003: ([ "aegis": "GD_GUARDUP", "name_zh": "強化守護者",
+                  "max_level": 3, "requires": ([]) ]),
+        10004: ([ "aegis": "GD_EXTENSION", "name_zh": "公會擴充",
+                  "max_level": 10, "requires": ([]) ]),
+        10006: ([ "aegis": "GD_LEADERSHIP", "name_zh": "領導力",
+                  "max_level": 5, "requires": ([]) ]),
+        10007: ([ "aegis": "GD_GLORYWOUNDS", "name_zh": "榮耀傷痕",
+                  "max_level": 5, "requires": ([]) ]),
+        10008: ([ "aegis": "GD_SOULCOLD", "name_zh": "冷冽靈魂",
+                  "max_level": 5, "requires": ([]) ]),
+        10009: ([ "aegis": "GD_HAWKEYES", "name_zh": "鷹眼",
+                  "max_level": 5, "requires": ([]) ]),
+        10010: ([ "aegis": "GD_BATTLEORDER", "name_zh": "戰鬥命令",
+                  "max_level": 5, "requires": ([]) ]),
+        10011: ([ "aegis": "GD_REGENERATION", "name_zh": "再生",
+                  "max_level": 3, "requires": ([]) ]),
+        10012: ([ "aegis": "GD_RESTORE", "name_zh": "回復",
+                  "max_level": 1, "requires": ([]) ]),
+        10013: ([ "aegis": "GD_EMERGENCYCALL",
+                  "name_zh": "緊急召集", "max_level": 1,
+                  "requires": ([ 10000: 1 ]) ]),
+        10014: ([ "aegis": "GD_DEVELOPMENT", "name_zh": "公會發展",
+                  "max_level": 1, "requires": ([]) ]),
+    ]);
+}
+
+// 舊存檔相容：補 skills/level/exp/同盟/敵對/公會倉庫/職位
+// 權限缺鍵（舊職位依序號補 notice/storage 預設：前二職位
+// 有公告與領出權、存入全員可）。
+mapping ensure_guild_fields(mapping guild) {
+    if (!guild) return guild;
+    if (!mapp(guild["skills"])) guild["skills"] = ([]);
+    if (!guild["level"]) guild["level"] = 1;
+    if (!intp(guild["exp"])) guild["exp"] = 0;
+    if (!arrayp(guild["allies"])) guild["allies"] = ({});
+    if (!arrayp(guild["enemies"])) guild["enemies"] = ({});
+    if (!mapp(guild["relation_since"]))
+        guild["relation_since"] = ([]);
+    if (!mapp(guild["former_allies"]))
+        guild["former_allies"] = ([]);
+    if (!stringp(guild["notice"])) guild["notice"] = "";
+    if (!mapp(guild["storage"]))
+        guild["storage"] = ([ "items": ([]), "instances": ({}) ]);
+    if (!mapp(guild["storage"]["items"]))
+        guild["storage"]["items"] = ([]);
+    if (!arrayp(guild["storage"]["instances"]))
+        guild["storage"]["instances"] = ({});
+    if (arrayp(guild["positions"])) {
+        int i;
+        for (i = 0; i < sizeof(guild["positions"]); i++) {
+            mapping pos = guild["positions"][i];
+            if (!mapp(pos)) continue;
+            if (!intp(pos["notice"])) pos["notice"] = i <= 1;
+            if (!intp(pos["storage"])) pos["storage"] = 1;
+            if (!intp(pos["storage_withdraw"]))
+                pos["storage_withdraw"] = i <= 1;
+        }
+    }
+    return guild;
+}
+
+int guild_skill_level(int guild_id, int skill_id) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    return guild ? guild["skills"][skill_id] : 0;
+}
+mapping query_guild_skills(int guild_id) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    return guild ? guild["skills"] : ([]);
+}
+
+// 可用技能點：公會等級-1 減已配點數（骨架形狀）。
+int guild_skill_points(int guild_id) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    if (!guild) return 0;
+    int spent = 0;
+    foreach (mixed id in keys(guild["skills"]))
+        spent += guild["skills"][id];
+    int points = guild["level"] - 1 - spent;
+    return points > 0 ? points : 0;
+}
+
+// 學習公會技能（會長限定）。code: 4 不在公會 5 非會長
+// 9 未知技能 10 已滿級 11 前置不足 12 技能點不足。
+mapping learn_guild_skill(int char_id, int skill_id) {
+    mapping guild = ensure_guild_fields(guild_of(char_id));
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以配公會技能點");
+    mapping def = guild_skill_tree()[skill_id];
+    if (!def) return err(9, "未知公會技能");
+    int cur = guild["skills"][skill_id];
+    if (cur >= def["max_level"]) return err(10, "公會技能已滿級");
+    foreach (mixed req in keys(def["requires"]))
+        if (guild["skills"][req] < def["requires"][req])
+            return err(11, "前置公會技能不足");
+    if (guild_skill_points(guild["id"]) < 1)
+        return err(12, "公會技能點不足（提升公會等級取得）");
+    guild["skills"][skill_id] = cur + 1;
+    persist();
+    return ([ "ok": 1, "skill_id": skill_id, "level": cur + 1,
+              "points": guild_skill_points(guild["id"]) ]);
+}
+
+// 公會升級所需經驗（骨架曲線：level * 1000）；上限 50
+// （rAthena 形狀）。
+int guild_exp_next(int level) {
+    if (level < 1 || level >= 50) return 0;
+    return level * 1000;
+}
+mapping add_guild_exp(int guild_id, int amount) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    if (!guild) return err(4, "公會不存在");
+    if (amount > 0) guild["exp"] += amount;
+    int leveled = 0;
+    while (guild_exp_next(guild["level"]) &&
+           guild["exp"] >= guild_exp_next(guild["level"])) {
+        guild["exp"] -= guild_exp_next(guild["level"]);
+        guild["level"]++;
+        leveled++;
+    }
+    persist();
+    return ([ "ok": 1, "level": guild["level"],
+              "exp": guild["exp"], "leveled": leveled,
+              "points": guild_skill_points(guild_id) ]);
+}
+
+// ---- 倉庫 ----------------------------------------------------------
+// 帳號共享（account_d storage 堆疊 + storage_items 實例）；
+// 開倉收費一次（session 內存取免費），關閉/斷線後再開再收。
+// 容量以格計：堆疊種類 + 實例件數。裝備存入/領出走實例
+// （uid/精煉/卡片/options/bound 全保留），指定 uid 或以
+// aegis+count 選件（存入選未穿著精煉低者、領出選先存者）。
+// 綁定/Trade 檢查走 item_d check_transfer（bound char 拒
+// 存倉、bound account 同帳號可存、NoStorage 拒）。
+
+int storage_is_open(int char_id) {
+    return storage_open[char_id] ? 1 : 0;
+}
+
+// code: 1 zeny 不足 2 未開倉 3 倉庫/背包已滿 4 背包不足
+//       5 倉庫不足 6 數量不合法 7 帳號倉庫不可用（remote）
+//       8 綁定/限制拒絕 9 穿著中不可存倉
+mapping open_storage(object player) {
+    int char_id = player->query_char_id();
+    if (storage_is_open(char_id)) return ([ "ok": 1, "fee": 0 ]);
+    int fee = config()["storage_fee"];
+    if (player->query_zeny() < fee) return err(1, "zeny 不足");
+    player->spend_zeny(fee);
+    storage_open[char_id] = time();
+    migrate_storage(player);
+    return ([ "ok": 1, "fee": fee ]);
+}
+
+void close_storage(int char_id) { map_delete(storage_open, char_id); }
+
+// 舊倉庫裝備計數 -> 實例（每件生成 uid，狀態預設）；
+// item_db 未載入分類未知時原樣保留，載入後再遷。
+int migrate_storage(object player) {
+    object account_d = load_object("/adm/daemons/account_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    if (!storage) return 0;
+    int moved = 0;
+    foreach (mixed aegis in keys(storage)) {
+        mapping item = item_d->query_by_aegis(aegis);
+        if (!item || !item_d->is_instance_item(item)) continue;
+        int count = storage[aegis];
+        for (int i = 0; i < count; i++) {
+            mapping inst = item_d->new_item_instance(aegis, 0);
+            if (inst && account_d->storage_add_instance(
+                    player->query_account_id(), inst))
+                moved++;
+        }
+        account_d->storage_add(player->query_account_id(),
+                               aegis, -count);
+    }
+    return moved;
+}
+
+int storage_slots_used(object player) {
+    object account_d = load_object("/adm/daemons/account_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    mixed *items = account_d->storage_items_of(
+        player->query_account_id());
+    return (storage ? sizeof(storage) : 0) +
+        (items ? sizeof(items) : 0);
+}
+
+int storage_count_of(object player, string aegis) {
+    object account_d = load_object("/adm/daemons/account_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    int n = storage && storage[aegis] ? storage[aegis] : 0;
+    mixed *items = account_d->storage_items_of(
+        player->query_account_id());
+    if (items)
+        foreach (mixed inst in items)
+            if (inst["aegis"] == aegis) n++;
+    return n;
+}
+
+mapping storage_list(object player) {
+    migrate_storage(player);
+    object account_d = load_object("/adm/daemons/account_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    if (!storage) return err(7, "帳號倉庫不可用");
+    mixed *items = account_d->storage_items_of(
+        player->query_account_id());
+    return ([ "ok": 1, "items": storage,
+              "instances": items ? items : ({}),
+              "capacity": config()["storage_capacity"] ]);
+}
+
+mapping storage_deposit(object player, string aegis, int count,
+                        int uid) {
+    if (!storage_is_open(player->query_char_id()))
+        return err(2, "請先開啟倉庫");
+    migrate_storage(player);
+    object account_d = load_object("/adm/daemons/account_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    if (!storage) return err(7, "帳號倉庫不可用");
+    mapping item = item_d->query_by_aegis(aegis);
+    int is_inst = uid || (item && item_d->is_instance_item(item));
+    if (is_inst) {
+        if (count <= 0 && !uid) return err(6, "數量不合法");
+        int want = uid ? 1 : count;
+        mixed *candidates = ({});
+        if (uid) {
+            mapping inst = player->query_instance(uid);
+            if (!inst || inst["aegis"] != aegis)
+                return err(4, "背包物品不足");
+            candidates = ({ inst });
+        } else {
+            // 未穿著、精煉低者優先（保護高精煉件不被誤存）
+            mixed *pool = player->unworn_instances_of(aegis);
+            if (sizeof(pool) < want) {
+                if (sizeof(player->instances_of(aegis)) >= want)
+                    return err(9, "穿著中的裝備不可存倉");
+                return err(4, "背包物品不足");
+            }
+            while (sizeof(candidates) < want) {
+                mapping best = 0;
+                foreach (mixed inst in pool)
+                    if (member_array(inst, candidates) < 0 &&
+                        (!best || inst["refine"] < best["refine"]))
+                        best = inst;
+                candidates += ({ best });
+            }
+        }
+        foreach (mixed inst in candidates) {
+            mapping check = item_d->check_transfer(
+                inst, player, player, "storage");
+            if (!check["ok"])
+                return err(check["code"] == 4 ? 9 : 8,
+                           check["error"]);
+        }
+        if (storage_slots_used(player) + want >
+            config()["storage_capacity"])
+            return err(3, "倉庫已滿");
+        int last_uid = 0;
+        foreach (mixed inst in candidates) {
+            mapping taken = player->take_instance(inst["uid"]);
+            if (!taken ||
+                !account_d->storage_add_instance(
+                    player->query_account_id(), taken)) {
+                // 回滾已取件（不應發生）
+                if (taken) player->add_instance(taken);
+                return err(7, "帳號倉庫不可用");
+            }
+            last_uid = taken["uid"];
+        }
+        return ([ "ok": 1, "aegis": aegis, "uid": last_uid,
+                  "storage_count": storage_count_of(player, aegis),
+                  "bag_count": player->query_item_count(aegis) ]);
+    }
+    if (count <= 0) return err(6, "數量不合法");
+    if (player->query_item_count(aegis) < count)
+        return err(4, "背包物品不足");
+    mapping check = item_d->check_transfer(
+        ([ "aegis": aegis, "bound": "none" ]),
+        player, player, "storage");
+    if (!check["ok"]) return err(8, check["error"]);
+    if (!storage[aegis] &&
+        storage_slots_used(player) >= config()["storage_capacity"])
+        return err(3, "倉庫已滿");
+    int n = account_d->storage_add(player->query_account_id(),
+                                   aegis, count);
+    if (n < 0) return err(7, "帳號倉庫不可用");
+    player->add_item(aegis, -count);
+    return ([ "ok": 1, "aegis": aegis, "uid": 0,
+              "storage_count": n,
+              "bag_count": player->query_item_count(aegis) ]);
+}
+
+mapping storage_withdraw(object player, string aegis, int count,
+                         int uid) {
+    if (!storage_is_open(player->query_char_id()))
+        return err(2, "請先開啟倉庫");
+    migrate_storage(player);
+    object account_d = load_object("/adm/daemons/account_d");
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping storage = account_d->storage_of(
+        player->query_account_id());
+    if (!storage) return err(7, "帳號倉庫不可用");
+    mapping item = item_d->query_by_aegis(aegis);
+    int is_inst = uid || (item && item_d->is_instance_item(item));
+    if (is_inst) {
+        if (count <= 0 && !uid) return err(6, "數量不合法");
+        int want = uid ? 1 : count;
+        mixed *stored = account_d->storage_items_of(
+            player->query_account_id());
+        mixed *candidates = ({});
+        foreach (mixed inst in stored) {
+            if (uid && inst["uid"] != uid) continue;
+            if (inst["aegis"] != aegis) continue;
+            candidates += ({ inst });
+            if (sizeof(candidates) >= want) break;
+        }
+        if (sizeof(candidates) < want)
+            return err(5, "倉庫物品不足");
+        foreach (mixed inst in candidates) {
+            mapping check = item_d->check_transfer(
+                inst, 0, player, "storage");
+            if (!check["ok"]) return err(8, check["error"]);
+        }
+        if (player->query_bag_slots() + want >
+            player->query_bag_capacity())
+            return err(3, "背包已滿");
+        int last_uid = 0;
+        foreach (mixed inst in candidates) {
+            mapping taken = account_d->storage_take_instance(
+                player->query_account_id(), inst["uid"]);
+            if (!taken) return err(7, "帳號倉庫不可用");
+            player->add_instance(taken);
+            last_uid = taken["uid"];
+        }
+        return ([ "ok": 1, "aegis": aegis, "uid": last_uid,
+                  "storage_count": storage_count_of(player, aegis),
+                  "bag_count": player->query_item_count(aegis) ]);
+    }
+    if (count <= 0) return err(6, "數量不合法");
+    if ((storage[aegis] ? storage[aegis] : 0) < count)
+        return err(5, "倉庫物品不足");
+    if (!player->can_add_item(aegis, count))
+        return err(3, "背包已滿");
+    int n = account_d->storage_add(player->query_account_id(),
+                                   aegis, -count);
+    if (n < 0) return err(7, "帳號倉庫不可用");
+    player->add_item(aegis, count);
+    return ([ "ok": 1, "aegis": aegis, "uid": 0,
+              "storage_count": n,
+              "bag_count": player->query_item_count(aegis) ]);
+}
+
+
+// ---- 公告 / 踢除 / 職位權限（城戰深化段）--------------------------
+// code 沿用公會段：4 不在公會 5 無權限；新增 9 對象不存在
+// 10 關係已存在/衝突 11 無同盟邀請 12 關係上限 13 不可對自己。
+
+mapping set_guild_notice(int char_id, string text) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (!guild_can(char_id, "notice"))
+        return err(5, "你的職位無法發布公會公告");
+    guild["notice"] = text ? text : "";
+    persist();
+    return ([ "ok": 1, "guild": guild, "notice": guild["notice"] ]);
+}
+
+// 踢除成員：expel 權限；不可踢會長、不可踢自己（離會走
+// leave_guild）。
+mapping expel_guild(int from_char, int target_char) {
+    mapping guild = guild_of(from_char);
+    if (!guild) return err(4, "你不在公會中");
+    if (!guild_can(from_char, "expel"))
+        return err(5, "你的職位無法踢除成員");
+    if (!guild["members"][target_char])
+        return err(9, "對方不在公會中");
+    if (target_char == guild["master"])
+        return err(5, "不可踢除會長");
+    if (target_char == from_char)
+        return err(13, "不可踢除自己，請用離開公會");
+    map_delete(guild["members"], target_char);
+    map_delete(guild_storage_open, target_char);
+    persist();
+    return ([ "ok": 1, "guild": guild ]);
+}
+
+// 調整職位權限位（會長限定；會長職位 0 權限不可改，
+// guild_can 對會長本來就全開）。
+mapping set_position_perm(int from_char, int position,
+                          string perm, int value) {
+    mapping guild = guild_of(from_char);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != from_char)
+        return err(5, "只有會長可以調整職位權限");
+    if (member_array(perm, guild_perms()) < 0)
+        return err(9, "未知權限：" + perm);
+    if (position < 1 || position >= sizeof(guild["positions"]))
+        return err(9, "職位不合法");
+    guild["positions"][position][perm] = value ? 1 : 0;
+    persist();
+    return ([ "ok": 1, "guild": guild ]);
+}
+
+// ---- 同盟 / 敵對 ---------------------------------------------------
+// 關係雙邊對稱存兩會紀錄（allies/enemies 陣列），任一邊
+// 解除即雙邊清除。同盟邀請由發起會會長送出、目標會會長
+// 接受（rAthena 形狀）；敵對單方宣告、單方解除（雙邊記錄
+// 供城戰友軍判定對稱）。同盟與敵對互斥。
+int relation_of(int guild_a, int guild_b) {
+    if (!guild_a || !guild_b || guild_a == guild_b) return 0;
+    mapping a = ensure_guild_fields(guilds[guild_a]);
+    if (!a) return 0;
+    if (member_array(guild_b, a["allies"]) >= 0) return 1;
+    if (member_array(guild_b, a["enemies"]) >= 0) return 2;
+    return 0;
+}
+int are_allied(int guild_a, int guild_b) {
+    return relation_of(guild_a, guild_b) == 1;
+}
+int are_enemies(int guild_a, int guild_b) {
+    return relation_of(guild_a, guild_b) == 2;
+}
+
+// 關係成立時刻（epoch；舊存檔/無關係回 0，woe_d 以 0 視為
+// 攻城前既有同盟）。解盟時刻另存 former_allies，供城戰
+// 解盟冷卻判定（剛解盟不可立刻反攻原盟友城堡）。
+int relation_since(int guild_a, int guild_b) {
+    mapping a = ensure_guild_fields(guilds[guild_a]);
+    if (!a || !relation_of(guild_a, guild_b)) return 0;
+    return a["relation_since"][guild_b]
+        ? a["relation_since"][guild_b] : 0;
+}
+int allied_since(int guild_a, int guild_b) {
+    return are_allied(guild_a, guild_b)
+        ? relation_since(guild_a, guild_b) : 0;
+}
+int former_ally_broken_at(int guild_a, int guild_b) {
+    mapping a = ensure_guild_fields(guilds[guild_a]);
+    if (!a || are_allied(guild_a, guild_b)) return 0;
+    return a["former_allies"][guild_b]
+        ? a["former_allies"][guild_b] : 0;
+}
+mixed *guild_allies(int guild_id) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    return guild ? guild["allies"] + ({}) : ({});
+}
+mixed *guild_enemies(int guild_id) {
+    mapping guild = ensure_guild_fields(guilds[guild_id]);
+    return guild ? guild["enemies"] + ({}) : ({});
+}
+
+mapping invite_alliance(int char_id, int target_guild_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以邀請同盟");
+    mapping target = ensure_guild_fields(guilds[target_guild_id]);
+    if (!target) return err(9, "目標公會不存在");
+    if (target_guild_id == guild["id"])
+        return err(13, "不可與自己公會同盟");
+    int rel = relation_of(guild["id"], target_guild_id);
+    if (rel == 1) return err(10, "已是同盟公會");
+    if (rel == 2) return err(10, "敵對公會不可邀請同盟");
+    if (sizeof(guild["allies"]) >= config()["guild_ally_max"] ||
+        sizeof(target["allies"]) >= config()["guild_ally_max"])
+        return err(12, "同盟數量已達上限");
+    alliance_invites[target_guild_id] = ([
+        "from_guild": guild["id"], "from_char": char_id,
+        "expires": time() + config()["invite_ttl_sec"] ]);
+    return ([ "ok": 1, "guild_id": guild["id"],
+              "target_guild_id": target_guild_id ]);
+}
+
+mapping pending_alliance_invite(int guild_id) {
+    mapping inv = alliance_invites[guild_id];
+    if (!inv || inv["expires"] <= time()) return 0;
+    return inv;
+}
+
+mapping accept_alliance(int char_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以接受同盟");
+    mapping inv = pending_alliance_invite(guild["id"]);
+    if (!inv) return err(11, "沒有待接受的同盟邀請");
+    mapping other = ensure_guild_fields(guilds[inv["from_guild"]]);
+    map_delete(alliance_invites, guild["id"]);
+    if (!other) return err(9, "邀請公會已解散");
+    if (relation_of(guild["id"], other["id"]))
+        return err(10, "與該公會已有關係");
+    if (sizeof(guild["allies"]) >= config()["guild_ally_max"] ||
+        sizeof(other["allies"]) >= config()["guild_ally_max"])
+        return err(12, "同盟數量已達上限");
+    guild["allies"] += ({ other["id"] });
+    other["allies"] += ({ guild["id"] });
+    guild["relation_since"][other["id"]] = time();
+    other["relation_since"][guild["id"]] = time();
+    map_delete(guild["former_allies"], other["id"]);
+    map_delete(other["former_allies"], guild["id"]);
+    persist();
+    return ([ "ok": 1, "guild": guild, "ally": other ]);
+}
+
+mapping decline_alliance(int char_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以拒絕同盟");
+    if (!pending_alliance_invite(guild["id"]))
+        return err(11, "沒有待接受的同盟邀請");
+    map_delete(alliance_invites, guild["id"]);
+    return ([ "ok": 1 ]);
+}
+
+// 解除同盟（任一邊會長）/ 解除敵對共用雙邊清除。
+mapping break_relation(int char_id, int target_guild_id,
+                       string kind) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以解除公會關係");
+    mapping target = ensure_guild_fields(guilds[target_guild_id]);
+    if (!target) return err(9, "目標公會不存在");
+    int want = kind == "allies" ? 1 : 2;
+    if (relation_of(guild["id"], target_guild_id) != want)
+        return err(10, want == 1 ? "並非同盟公會" : "並非敵對公會");
+    guild[kind] -= ({ target_guild_id });
+    target[kind] -= ({ guild["id"] });
+    map_delete(guild["relation_since"], target_guild_id);
+    map_delete(target["relation_since"], guild["id"]);
+    if (kind == "allies") {
+        guild["former_allies"][target_guild_id] = time();
+        target["former_allies"][guild["id"]] = time();
+    }
+    persist();
+    return ([ "ok": 1, "guild": guild, "target": target ]);
+}
+mapping break_alliance(int char_id, int target_guild_id) {
+    return break_relation(char_id, target_guild_id, "allies");
+}
+mapping break_enemy(int char_id, int target_guild_id) {
+    return break_relation(char_id, target_guild_id, "enemies");
+}
+
+mapping declare_enemy(int char_id, int target_guild_id) {
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (guild["master"] != char_id)
+        return err(5, "只有會長可以宣告敵對");
+    mapping target = ensure_guild_fields(guilds[target_guild_id]);
+    if (!target) return err(9, "目標公會不存在");
+    if (target_guild_id == guild["id"])
+        return err(13, "不可宣告自己公會為敵對");
+    int rel = relation_of(guild["id"], target_guild_id);
+    if (rel == 2) return err(10, "已是敵對公會");
+    if (rel == 1) return err(10, "同盟公會不可宣告敵對，請先解除同盟");
+    if (sizeof(guild["enemies"]) >= config()["guild_enemy_max"])
+        return err(12, "敵對數量已達上限");
+    guild["enemies"] += ({ target_guild_id });
+    target["enemies"] += ({ guild["id"] });
+    guild["relation_since"][target_guild_id] = time();
+    target["relation_since"][guild["id"]] = time();
+    persist();
+    return ([ "ok": 1, "guild": guild, "target": target ]);
+}
+
+// ---- 公會倉庫 ------------------------------------------------------
+// 存公會紀錄 storage（social.o 持久化，堆疊 + 實例同帳號
+// 倉庫形狀）；權限依職位：storage 開倉/存入、
+// storage_withdraw 領出。session nosave（重啟失效）。
+// code 同倉庫段：2 未開倉 3 已滿 4 背包不足 5 倉庫不足
+// 6 數量不合法 8 綁定/限制拒絕 9 穿著中；另 4 不在公會、
+// 5 無權限（與公會段一致，靠 error 文字區分）。
+int guild_storage_is_open(int char_id) {
+    return guild_storage_open[char_id] ? 1 : 0;
+}
+void close_guild_storage(int char_id) {
+    map_delete(guild_storage_open, char_id);
+}
+
+mapping open_guild_storage(object player) {
+    int char_id = player->query_char_id();
+    mapping guild = guild_of(char_id);
+    if (!guild) return err(4, "你不在公會中");
+    if (!guild_can(char_id, "storage"))
+        return err(5, "你的職位無法使用公會倉庫");
+    guild_storage_open[char_id] = guild["id"];
+    return ([ "ok": 1, "guild_id": guild["id"] ]);
+}
+
+int guild_storage_slots_used(mapping guild) {
+    ensure_guild_fields(guild);
+    return sizeof(guild["storage"]["items"]) +
+        sizeof(guild["storage"]["instances"]);
+}
+int guild_storage_count_of(mapping guild, string aegis) {
+    ensure_guild_fields(guild);
+    int n = guild["storage"]["items"][aegis]
+        ? guild["storage"]["items"][aegis] : 0;
+    foreach (mixed inst in guild["storage"]["instances"])
+        if (inst["aegis"] == aegis) n++;
+    return n;
+}
+
+// 開倉 session 驗證 + 回公會紀錄（失敗回 0 並填 err_out）。
+mapping guild_storage_session(object player, mapping err_out) {
+    int char_id = player->query_char_id();
+    mapping guild = guild_of(char_id);
+    if (!guild) {
+        err_out["r"] = err(4, "你不在公會中");
+        return 0;
+    }
+    if (guild_storage_open[char_id] != guild["id"]) {
+        err_out["r"] = err(2, "請先開啟公會倉庫");
+        return 0;
+    }
+    return guild;
+}
+
+mapping guild_storage_list(object player) {
+    mapping holder = ([]);
+    mapping guild = guild_storage_session(player, holder);
+    if (!guild) return holder["r"];
+    return ([ "ok": 1, "items": guild["storage"]["items"],
+              "instances": guild["storage"]["instances"],
+              "capacity": config()["guild_storage_capacity"],
+              "guild_id": guild["id"] ]);
+}
+
+mapping guild_storage_deposit(object player, string aegis,
+                              int count, int uid) {
+    mapping holder = ([]);
+    mapping guild = guild_storage_session(player, holder);
+    if (!guild) return holder["r"];
+    if (!guild_can(player->query_char_id(), "storage"))
+        return err(5, "你的職位無法存入公會倉庫");
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping item = item_d->query_by_aegis(aegis);
+    int is_inst = uid || (item && item_d->is_instance_item(item));
+    if (is_inst) {
+        if (count <= 0 && !uid) return err(6, "數量不合法");
+        int want = uid ? 1 : count;
+        mixed *candidates = ({});
+        if (uid) {
+            mapping inst = player->query_instance(uid);
+            if (!inst || inst["aegis"] != aegis)
+                return err(4, "背包物品不足");
+            candidates = ({ inst });
+        } else {
+            mixed *pool = player->unworn_instances_of(aegis);
+            if (sizeof(pool) < want) {
+                if (sizeof(player->instances_of(aegis)) >= want)
+                    return err(9, "穿著中的裝備不可存倉");
+                return err(4, "背包物品不足");
+            }
+            while (sizeof(candidates) < want) {
+                mapping best = 0;
+                foreach (mixed inst in pool)
+                    if (member_array(inst, candidates) < 0 &&
+                        (!best || inst["refine"] < best["refine"]))
+                        best = inst;
+                candidates += ({ best });
+            }
+        }
+        foreach (mixed inst in candidates) {
+            // 綁定檢查：角色綁定/NoStorage 拒；帳號綁定存入
+            // 公會倉庫等於跨帳號，同以 storage 模式把關後
+            // 再擋 bound != none（公會倉庫不收綁定物）
+            mapping check = item_d->check_transfer(
+                inst, player, player, "storage");
+            if (!check["ok"])
+                return err(check["code"] == 4 ? 9 : 8,
+                           check["error"]);
+            if (inst["bound"] && inst["bound"] != "none")
+                return err(8, "綁定物品不可存入公會倉庫");
+        }
+        if (guild_storage_slots_used(guild) + want >
+            config()["guild_storage_capacity"])
+            return err(3, "公會倉庫已滿");
+        int last_uid = 0;
+        foreach (mixed inst in candidates) {
+            mapping taken = player->take_instance(inst["uid"]);
+            if (!taken) return err(4, "背包物品不足");
+            guild["storage"]["instances"] += ({ taken });
+            last_uid = taken["uid"];
+        }
+        persist();
+        return ([ "ok": 1, "aegis": aegis, "uid": last_uid,
+                  "storage_count":
+                      guild_storage_count_of(guild, aegis),
+                  "bag_count": player->query_item_count(aegis) ]);
+    }
+    if (count <= 0) return err(6, "數量不合法");
+    if (player->query_item_count(aegis) < count)
+        return err(4, "背包物品不足");
+    mapping check = item_d->check_transfer(
+        ([ "aegis": aegis, "bound": "none" ]),
+        player, player, "storage");
+    if (!check["ok"]) return err(8, check["error"]);
+    if (!guild["storage"]["items"][aegis] &&
+        guild_storage_slots_used(guild) >=
+            config()["guild_storage_capacity"])
+        return err(3, "公會倉庫已滿");
+    guild["storage"]["items"][aegis] =
+        (guild["storage"]["items"][aegis]
+            ? guild["storage"]["items"][aegis] : 0) + count;
+    player->add_item(aegis, -count);
+    persist();
+    return ([ "ok": 1, "aegis": aegis, "uid": 0,
+              "storage_count":
+                  guild["storage"]["items"][aegis],
+              "bag_count": player->query_item_count(aegis) ]);
+}
+
+mapping guild_storage_withdraw(object player, string aegis,
+                               int count, int uid) {
+    mapping holder = ([]);
+    mapping guild = guild_storage_session(player, holder);
+    if (!guild) return holder["r"];
+    if (!guild_can(player->query_char_id(), "storage_withdraw"))
+        return err(5, "你的職位無法從公會倉庫領出物品");
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping item = item_d->query_by_aegis(aegis);
+    int is_inst = uid || (item && item_d->is_instance_item(item));
+    if (is_inst) {
+        if (count <= 0 && !uid) return err(6, "數量不合法");
+        int want = uid ? 1 : count;
+        mixed *candidates = ({});
+        foreach (mixed inst in guild["storage"]["instances"]) {
+            if (uid && inst["uid"] != uid) continue;
+            if (inst["aegis"] != aegis) continue;
+            candidates += ({ inst });
+            if (sizeof(candidates) >= want) break;
+        }
+        if (sizeof(candidates) < want)
+            return err(5, "公會倉庫物品不足");
+        foreach (mixed inst in candidates) {
+            mapping check = item_d->check_transfer(
+                inst, 0, player, "storage");
+            if (!check["ok"]) return err(8, check["error"]);
+        }
+        if (player->query_bag_slots() + want >
+            player->query_bag_capacity())
+            return err(3, "背包已滿");
+        int last_uid = 0;
+        foreach (mixed inst in candidates) {
+            guild["storage"]["instances"] -= ({ inst });
+            player->add_instance(inst);
+            last_uid = inst["uid"];
+        }
+        persist();
+        return ([ "ok": 1, "aegis": aegis, "uid": last_uid,
+                  "storage_count":
+                      guild_storage_count_of(guild, aegis),
+                  "bag_count": player->query_item_count(aegis) ]);
+    }
+    if (count <= 0) return err(6, "數量不合法");
+    int have = guild["storage"]["items"][aegis]
+        ? guild["storage"]["items"][aegis] : 0;
+    if (have < count) return err(5, "公會倉庫物品不足");
+    if (!player->can_add_item(aegis, count))
+        return err(3, "背包已滿");
+    have -= count;
+    if (have > 0) guild["storage"]["items"][aegis] = have;
+    else map_delete(guild["storage"]["items"], aegis);
+    player->add_item(aegis, count);
+    persist();
+    return ([ "ok": 1, "aegis": aegis, "uid": 0,
+              "storage_count": have,
+              "bag_count": player->query_item_count(aegis) ]);
+}
+
+// ---- 結婚 / 領養（家庭）-------------------------------------------
+// 權威資料同存 social.o：
+//   婚姻 marriages: marriage_id -> ([ "id":, "a": char_id, "b": char_id,
+//     "a_name":, "b_name":, "created": epoch ])
+//   家庭 families: child char_id -> ([ "child":, "child_name":,
+//     "parents": ({ char_id, char_id }),
+//     "parent_names": ({ name, name }), "created": epoch,
+//     "baby_job": 領養當下套用的養子職業 id ])
+// 求婚邀請為 nosave runtime（重啟失效，同組隊/公會邀請）。
+// remote（map node）不寫 social.o（persist 已擋），多 process
+// 時家庭操作應走 social_family topic 至 coordinator（回覆
+// 通道未接，同 party/guild 誠實缺口）。
+// 養子素質上限（80）與成長縮放由 job_d 養子職業表自然生效：
+// 本段只回傳 baby_job，map_d/script 套用 set_job 後 char 的
+// setup/spend 路徑即以該職業上限把關，不另存上限欄位。
+// 結婚技能授予形狀：marriage_skills() 回 aegis/繁中名/等級，
+// 結婚成功結果帶 "skills"，map_d 以 learn_skill 套用（skill_db
+// 未匯入該技能時 learn 回 0 不擋結婚，誠實形狀）。
+//
+// family code: 1 自己已婚 2 對方已婚 3 無求婚邀請/已過期
+//   4 自己未婚 5 對象不合法（自己/不存在） 6 等級不足
+//   7 對方已有父母 8 職業不可領養（無養子變體/tier 過高/
+//   已是養子） 9 對方等級過高
+
+// 結婚技能（rAthena WE_ 系列形狀，繁中名自寫）：夫妻 SP
+// 轉移（WE_MALE/WE_FEMALE）+ 召喚伴侶/子女/父母。效果
+// 分類在 skill_d（effect "family"，動作分類
+// query_family_effect），結算在 map_d 依本檔家庭關係執行。
+// 性別授予形狀：本 API 無性別參數，WE_MALE 與 WE_FEMALE
+// 兩者都列（各帶 "gender" 欄位標示歸屬），map_d 授予時
+// 依角色 gender 過濾只給對應一招；若 map_d 採全授予，
+// 施放端以 gender 把關亦可，兩形狀擇一保持一致即可，
+// 本檔不預設（誠實形狀）。
+mixed *marriage_skills() {
+    return ({ ([ "aegis": "WE_MALE", "name_zh": "丈夫的愛意",
+                 "level": 1, "gender": "male" ]),
+              ([ "aegis": "WE_FEMALE", "name_zh": "妻子的愛意",
+                 "level": 1, "gender": "female" ]),
+              ([ "aegis": "WE_CALLPARTNER", "name_zh": "召喚伴侶",
+                 "level": 1 ]),
+              ([ "aegis": "WE_CALLBABY", "name_zh": "召喚子女",
+                 "level": 1 ]),
+              ([ "aegis": "WE_CALLPARENT", "name_zh": "召喚父母",
+                 "level": 1 ]) });
+}
+
+mapping marriage_of(int char_id) {
+    foreach (mixed id in keys(marriages)) {
+        mapping m = marriages[id];
+        if (m["a"] == char_id || m["b"] == char_id) return m;
+    }
+    return 0;
+}
+int is_married(int char_id) { return marriage_of(char_id) ? 1 : 0; }
+// 伴侶 char_id（getpartnerid script 指令的權威來源）；未婚回 0。
+int partner_of(int char_id) {
+    mapping m = marriage_of(char_id);
+    if (!m) return 0;
+    return m["a"] == char_id ? m["b"] : m["a"];
+}
+string partner_name_of(int char_id) {
+    mapping m = marriage_of(char_id);
+    if (!m) return "";
+    return m["a"] == char_id ? m["b_name"] : m["a_name"];
+}
+// 父母 char_id 陣列（未被領養回空陣列）。
+mixed *parents_of(int char_id) {
+    mapping f = families[char_id];
+    return f && arrayp(f["parents"]) ? f["parents"] : ({});
+}
+mixed *parent_names_of(int char_id) {
+    mapping f = families[char_id];
+    return f && arrayp(f["parent_names"])
+        ? f["parent_names"] : ({});
+}
+// 子女 char_id 陣列（掃 families；量級小，骨架形狀）。
+mixed *children_of(int char_id) {
+    mixed *out = ({});
+    foreach (mixed child in keys(families))
+        if (member_array(char_id, families[child]["parents"]) >= 0)
+            out += ({ child });
+    return out;
+}
+int query_marriage_count() { return sizeof(marriages); }
+int query_family_count() { return sizeof(families); }
+
+// 家庭摘要（map_d 狀態封包 / script 查詢共用形狀）。
+mapping family_of(int char_id) {
+    return ([ "married": is_married(char_id),
+              "partner": partner_of(char_id),
+              "partner_name": partner_name_of(char_id),
+              "parents": parents_of(char_id),
+              "parent_names": parent_names_of(char_id),
+              "children": children_of(char_id) ]);
+}
+
+// 對應養子職業 id：job_d 表中 class_type Baby 且 base_job
+// 指向原職業者；無變體（擴充/三四轉/進階）回 -1。
+int baby_job_for(int job_id) {
+    object job_d = load_object("/adm/daemons/job_d");
+    mapping all = job_d->query_all();
+    foreach (mixed jid in keys(all))
+        if (all[jid]["class_type"] == "Baby" &&
+            all[jid]["base_job"] == job_id)
+            return jid;
+    return -1;
+}
+
+// 求婚：雙方未婚、非自己、等級達門檻；邀請存 runtime，
+// 對方 accept_marriage 才成立（rAthena 形狀：結婚需雙方同意）。
+mapping propose_marriage(object from, object target) {
+    if (!from || !target) return err(5, "求婚對象不存在");
+    int from_id = from->query_char_id();
+    int target_id = target->query_char_id();
+    if (from_id == target_id) return err(5, "不可向自己求婚");
+    if (is_married(from_id)) return err(1, "你已經結婚了");
+    if (is_married(target_id)) return err(2, "對方已經結婚了");
+    int min_lv = config()["marriage_min_level"];
+    if (from->query_level() < min_lv ||
+        target->query_level() < min_lv)
+        return err(6, "結婚需 BaseLv " + min_lv + " 以上");
+    marriage_invites[target_id] = ([
+        "from": from_id, "from_name": from->query_name(),
+        "expires": time() + config()["marriage_invite_ttl_sec"] ]);
+    return ([ "ok": 1, "target": target_id,
+              "target_name": target->query_name() ]);
+}
+
+mapping pending_marriage_invite(int char_id) {
+    mapping inv = marriage_invites[char_id];
+    if (!inv || inv["expires"] <= time()) return 0;
+    return inv;
+}
+
+mapping decline_marriage(int char_id) {
+    if (!pending_marriage_invite(char_id))
+        return err(3, "沒有待接受的求婚");
+    map_delete(marriage_invites, char_id);
+    return ([ "ok": 1 ]);
+}
+
+// 接受求婚：from_player 為求婚者線上物件（map_d 解析；
+// 求婚者離線時邀請視同失效，誠實形狀）。成立即持久化，
+// 結果帶結婚技能授予形狀供 map_d 套用雙方。
+mapping accept_marriage(object player, object from_player) {
+    int char_id = player->query_char_id();
+    mapping inv = pending_marriage_invite(char_id);
+    if (!inv) return err(3, "沒有待接受的求婚");
+    map_delete(marriage_invites, char_id);
+    if (!from_player ||
+        from_player->query_char_id() != inv["from"])
+        return err(3, "求婚者已離線，邀請失效");
+    if (is_married(char_id)) return err(1, "你已經結婚了");
+    if (is_married(inv["from"])) return err(2, "對方已經結婚了");
+    int id = next_marriage_id++;
+    marriages[id] = ([ "id": id, "a": inv["from"],
+                       "b": char_id,
+                       "a_name": inv["from_name"],
+                       "b_name": player->query_name(),
+                       "created": time() ]);
+    persist();
+    return ([ "ok": 1, "marriage": marriages[id],
+              "partner": inv["from"],
+              "partner_name": inv["from_name"],
+              "skills": marriage_skills() ]);
+}
+
+// 離婚：任一方可提出（rAthena 形狀需道具/費用者由 script
+// 層把關，本段只做關係解除）；子女關係保留（父母欄位不變）。
+mapping divorce(int char_id) {
+    mapping m = marriage_of(char_id);
+    if (!m) return err(4, "你尚未結婚");
+    int ex = partner_of(char_id);
+    string ex_name = partner_name_of(char_id);
+    map_delete(marriages, m["id"]);
+    persist();
+    return ([ "ok": 1, "ex_partner": ex, "ex_name": ex_name ]);
+}
+
+// 領養：提出者須已婚、目標在線（map_d 解析物件傳入）、
+// 目標未婚、無父母、等級/職業形狀符合，且有對應養子
+// 職業變體。成功只寫家庭權威資料並回 baby_job；職業套用
+// （set_job + persist）由 map_d 執行，素質上限隨職業表生效。
+mapping adopt_child(object parent, object target) {
+    if (!parent || !target) return err(5, "領養對象不存在");
+    int parent_id = parent->query_char_id();
+    int target_id = target->query_char_id();
+    mapping m = marriage_of(parent_id);
+    if (!m) return err(4, "領養需先結婚");
+    if (target_id == parent_id || target_id == partner_of(parent_id))
+        return err(5, "不可領養自己或伴侶");
+    if (is_married(target_id)) return err(2, "對方已結婚，不可領養");
+    if (sizeof(parents_of(target_id)))
+        return err(7, "對方已有父母");
+    if (target->query_level() > config()["adopt_max_child_level"])
+        return err(9, "對方等級過高，不可領養");
+    object job_d = load_object("/adm/daemons/job_d");
+    mapping def = job_d->query_job(target->query_job());
+    if (!def || def["class_type"] != "Normal" ||
+        def["tier"] > config()["adopt_max_child_tier"])
+        return err(8, "對方職業不可領養（進階/養子/三四轉）");
+    int baby_job = baby_job_for(target->query_job());
+    if (baby_job < 0)
+        return err(8, "對方職業無養子變體，不可領養");
+    families[target_id] = ([
+        "child": target_id, "child_name": target->query_name(),
+        "parents": ({ m["a"], m["b"] }),
+        "parent_names": ({ m["a_name"], m["b_name"] }),
+        "baby_job": baby_job, "created": time() ]);
+    persist();
+    return ([ "ok": 1, "child": target_id,
+              "child_name": target->query_name(),
+              "parents": ({ m["a"], m["b"] }),
+              "baby_job": baby_job,
+              "skills": marriage_skills() ]);
+}
+
+// 管理/測試清理：解除某角色婚姻與其子女家庭紀錄（不影響
+// 其他家庭）；供 GM 修正與自帶測試重跑隔離。
+mapping admin_clear_family(int char_id) {
+    int removed = 0;
+    mapping m = marriage_of(char_id);
+    if (m) { map_delete(marriages, m["id"]); removed++; }
+    if (families[char_id]) {
+        map_delete(families, char_id);
+        removed++;
+    }
+    map_delete(marriage_invites, char_id);
+    if (removed) persist();
+    return ([ "ok": 1, "removed": removed ]);
+}
+
+// ---- node 同步快照 / topic handler ---------------------------------
+// coordinator 權威、map node 唯讀快取形狀：sync_snapshot 以
+// 陣列 of mapping 表達（JSON 安全、不用 int key mapping），
+// 經 node_d "social_sync" 廣播；map node apply 後只寫
+// sync_cache 供本機查詢，絕不覆寫權威 parties/guilds
+// （避免 split-brain）。序號 sync_seq 單調遞增，舊快照
+// （重送/亂序到達）不覆寫新快照，與 node_d 去重互補。
+mapping sync_snapshot(int seq) {
+    mixed *party_list = ({});
+    foreach (mixed id in keys(parties)) {
+        mapping party = parties[id];
+        party_list += ({ ([ "id": id, "name": party["name"],
+                            "leader": party["leader"],
+                            "members": party["members"] + ({}),
+                            "exp_share": party["exp_share"] ]) });
+    }
+    mixed *guild_list = ({});
+    foreach (mixed id in keys(guilds)) {
+        mapping guild = ensure_guild_fields(guilds[id]);
+        guild_list += ({ ([ "id": id, "name": guild["name"],
+                            "master": guild["master"],
+                            "members": keys(guild["members"]),
+                            "allies": guild["allies"] + ({}),
+                            "enemies": guild["enemies"] + ({}),
+                            "notice": guild["notice"],
+                            "level": guild["level"] ]) });
+    }
+    mixed *family_list = ({});
+    foreach (mixed id in keys(marriages)) {
+        mapping m = marriages[id];
+        family_list += ({ ([ "id": id, "a": m["a"], "b": m["b"],
+                             "a_name": m["a_name"],
+                             "b_name": m["b_name"] ]) });
+    }
+    mixed *child_list = ({});
+    foreach (mixed child in keys(families)) {
+        mapping f = families[child];
+        child_list += ({ ([ "child": child,
+                            "child_name": f["child_name"],
+                            "parents": f["parents"] + ({}) ]) });
+    }
+    return ([ "seq": seq, "at": time(), "parties": party_list,
+              "guilds": guild_list, "marriages": family_list,
+              "families": child_list ]);
+}
+
+mapping apply_sync_snapshot(mapping snapshot) {
+    if (!mapp(snapshot) || undefinedp(snapshot["seq"]) ||
+        !intp(snapshot["seq"]))
+        return err(99, "social_sync 快照形狀不合法");
+    if (snapshot["seq"] <= sync_seq)
+        return ([ "ok": 0, "code": 98, "stale": 1,
+                  "seq": sync_seq,
+                  "error": "舊 social_sync 快照，略過" ]);
+    sync_seq = snapshot["seq"];
+    sync_cache = snapshot;
+    return ([ "ok": 1, "seq": sync_seq,
+              "parties": sizeof(snapshot["parties"]),
+              "guilds": sizeof(snapshot["guilds"]),
+              "marriages": sizeof(snapshot["marriages"]),
+              "families": sizeof(snapshot["families"]) ]);
+}
+mapping query_sync_cache() { return sync_cache; }
+int query_sync_seq() { return sync_seq; }
+
+// 跨 node 聊天/事件收件人解析（coordinator 權威成員表）：
+// map_d/node_d 拿到 recipients 後以 presence 路由逐一轉發，
+// 本檔不直接碰 socket。code: 4 不在公會/隊伍 5 非家庭成員。
+mapping chat_recipients(string kind, int char_id) {
+    if (kind == "guild") {
+        mapping guild = guild_of(char_id);
+        if (!guild) return err(4, "你不在公會中");
+        return ([ "ok": 1, "kind": kind, "guild_id": guild["id"],
+                  "recipients": keys(guild["members"]) ]);
+    }
+    if (kind == "party") {
+        mapping party = party_of(char_id);
+        if (!party) return err(4, "你不在隊伍中");
+        return ([ "ok": 1, "kind": kind, "party_id": party["id"],
+                  "recipients": party["members"] + ({}) ]);
+    }
+    if (kind == "family") {
+        mixed *recipients = ({ char_id });
+        int partner = partner_of(char_id);
+        if (partner) recipients += ({ partner });
+        foreach (mixed parent in parents_of(char_id))
+            if (member_array(parent, recipients) < 0)
+                recipients += ({ parent });
+        foreach (mixed child in children_of(char_id))
+            if (member_array(child, recipients) < 0)
+                recipients += ({ child });
+        if (sizeof(recipients) <= 1)
+            return err(5, "沒有家庭成員可通知");
+        return ([ "ok": 1, "kind": kind,
+                  "recipients": recipients ]);
+    }
+    return err(99, "未知聊天種類：" + kind);
+}
+
+// payload 以 op 分派到本機實作；回結果 mapping（node 通道
+// 無同步回覆路由，呼叫端不等待——結果供 coordinator 本機
+// 呼叫與未來回覆通道，誠實缺口）。聊天 op 只驗成員資格
+// 並回 recipients，實際跨 node 轉發由 node_d broadcast /
+// presence 路由負責。
+mapping on_node_social(mapping payload) {
+    string op = payload["op"];
+    int char_id = payload["char_id"];
+    write("[social] node op " + op + " char=" + char_id + "\n");
+    if (op == "party_leave") return leave_party(char_id);
+    if (op == "party_disband") return disband_party(char_id);
+    if (op == "guild_leave") return leave_guild(char_id);
+    if (op == "guild_disband") return disband_guild(char_id);
+    if (op == "family_divorce") return divorce(char_id);
+    if (op == "family_query")
+        return ([ "ok": 1, "family": family_of(char_id) ]);
+    if (op == "relation_query") {
+        int guild_id = payload["guild_id"]
+            ? payload["guild_id"] : guild_id_of(char_id);
+        int target = payload["target_guild_id"];
+        return ([ "ok": 1, "guild_id": guild_id,
+                  "target_guild_id": target,
+                  "relation": relation_of(guild_id, target),
+                  "since": relation_since(guild_id, target),
+                  "allies": guild_allies(guild_id),
+                  "enemies": guild_enemies(guild_id) ]);
+    }
+    if (op == "guild_query") {
+        mapping guild = query_guild(payload["guild_id"]);
+        if (!guild) return err(9, "目標公會不存在");
+        return ([ "ok": 1, "guild_id": guild["id"],
+                  "name": guild["name"],
+                  "master": guild["master"],
+                  "members": keys(guild["members"]),
+                  "allies": guild["allies"] + ({}),
+                  "enemies": guild["enemies"] + ({}) ]);
+    }
+    if (op == "party_query") {
+        mapping party = query_party(payload["party_id"]);
+        if (!party) return err(9, "目標隊伍不存在");
+        return ([ "ok": 1, "party_id": party["id"],
+                  "name": party["name"],
+                  "leader": party["leader"],
+                  "members": party["members"] + ({}) ]);
+    }
+    if (op == "sync_apply")
+        return apply_sync_snapshot(payload["snapshot"]);
+    if (op == "sync_snapshot")
+        return ([ "ok": 1,
+                  "snapshot": sync_snapshot(payload["seq"]) ]);
+    if (op == "guild_chat" || op == "party_chat" ||
+        op == "family_event") {
+        string kind = op == "guild_chat" ? "guild"
+            : (op == "party_chat" ? "party" : "family");
+        mapping r = chat_recipients(kind, char_id);
+        if (r["ok"]) {
+            r["text"] = payload["text"];
+            r["from"] = char_id;
+        }
+        return r;
+    }
+    return err(99, "social node op 未接回覆通道：" + op);
+}

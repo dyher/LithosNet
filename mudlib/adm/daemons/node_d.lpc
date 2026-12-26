@@ -1,0 +1,832 @@
+// 跨伺服器 node 通道（多 process 地圖分片，actor-shard
+// 路線的第一步）：driver process 之間由 LPC 設定的
+// 通用訊息匯流排。driver 只提供傳輸
+// （mmorpg_listen/mmorpg_connect）與協定引擎；此處一切
+// -- 角色、註冊表、心跳、路由、handoff token -- 都是
+// LPC 中的遊戲設定，讓另一個遊戲重用此形狀。
+//
+// 拓撲（boot.lpc 讀 NEOLITH_NODE_* 環境變數）：
+//   single      一個 process：login+char+全部地圖，通道停用。
+//   coordinator login+char+自身地圖 + node listener。它是
+//               帳號 journal store 與
+//               script_d 存檔的唯一寫入者。
+//   map         只為自身地圖開地圖 listener；以 node client
+//               連到 coordinator。account_d 以遠端
+//               模式運行（不開 store、不寫檔）：char
+//               更新以 "char_update" 轉送到此，
+//               coordinator 把它們套到 journal，故恰有
+//               一個寫入者、無 split-brain 存檔。
+//
+// 線路：adm/protocols.lpc 中的 "node" 協定。hello 註冊
+// （node 名、擁有的地圖、地圖 port、共享 secret），heartbeat 保持
+// 註冊表新鮮，message 攜帶（topic、JSON payload）。Topic
+// 路由到以 register_handler() 註冊的 LPC handler；
+// 內建 topic：handoff_prepare/handoff_ack（玩家傳送）、
+// char_update（遠端持久化）、route（通用再分派）。
+//
+// 玩家 handoff：socket 不能在 process 間遷移，故
+// client 重連。來源請目的地準備
+// （char 快照 + 帳號變數 + 目的地 map/x/y）；目的地
+// 鑄造一次性 token（短到期）並 ack 它；來源
+// 持久化目的地位置，然後在 warp/select 結果中告訴
+// client 新的地圖 port + token；client 在那邊重連
+// 並在進入地圖時出示 token，將其消耗。
+// 路由表 / 信封 / 降級（social+woe+family+pet
+// 跨 node 同步）：topic_routes() 宣告每個 topic 的範圍
+// -- "coordinator"（權威操作：social_party/guild/storage/
+// family、woe_castle、char_update）、"broadcast"（由 coordinator
+// 中繼的 sync/chat/event 扇出：social_sync、
+// guild_chat、party_chat、family_event、pet_sync、woe_sync、
+// presence_sync）、"map_owner"（handoff/pet_event 給擁有
+// payload["map"] 的 node）、"char"（經 presence 註冊表給
+// payload["target_char"]）。每次 send_message/send_topic 都包
+// 一個信封（_msg_id/_origin/_seq/_ts/_topic）：接收端
+// 以 _msg_id 去重（重試/中繼回音丟棄）並在 stats 追蹤
+// 逐 origin 的 _seq 缺口/亂序（照樣交付；
+// sync 快照帶自己的 seq 把關）。連結
+// 斷線時，可排隊 topic 進有界 outbox（TTL，
+// 重新 hello 時沖刷），呼叫端得到降級結果而非
+// 靜默丟棄；不可排隊者（chat/handoff）丟棄並記 stats。
+// 斷線 node 留在註冊表標記 down（不
+// 刪除），讓 route_status 能分辨 down 與 unknown，其
+// presence 條目標記離線。
+//
+// 順序：prepare -> ack -> persist -> 告訴 client -> consume。
+// 若 client 永遠不到，token 到期且 char 紀錄
+// 已指向目的地，故下次登入路由到那邊
+// 並準備新的 handoff -- 無論如何不遺失狀態。
+
+string role;          // "single" | "coordinator" | "map"
+string node_name;
+string secret;
+mixed *own_maps;      // 本 process 服務的地圖
+int own_map_port;
+int node_port;        // coordinator：node listener port
+string peer_host;     // map：coordinator 位址
+int peer_port;
+int peer_conn;        // map：到 coordinator 的外連 conn（0 = down）
+int listener;         // coordinator：node listener id
+mapping nodes;        // coordinator：name -> ([conn,maps,map_port,seen])
+mapping conn_node;    // coordinator：conn -> node 名
+mapping handlers;     // topic -> ({ object, "function" })（handler 對照）
+mapping pending;      // handoff id -> ([ob,func,data,expires])（形狀對照）
+mapping tokens;       // token -> ([snapshot..., expires])（形狀對照）
+int seq;
+int msg_seq;          // 信封序號（逐 origin）
+mapping seen_msgs;    // _msg_id -> 到期 epoch（去重）
+mapping origin_seq;   // origin node -> 最後看到的 _seq
+mixed *outbox;        // 為斷線連結排隊的信封
+mapping presence;     // char_id -> ([node,map,online,seen])（形狀對照）
+mapping stats;        // sent/delivered/duplicate/gap/queued/...（統計計數）
+int heartbeat_sec;
+int stale_sec;
+int token_ttl_sec;
+
+void create() {
+    role = "single";
+    node_name = "single";
+    secret = "";
+    own_maps = ({});
+    nodes = ([]);
+    conn_node = ([]);
+    handlers = ([]);
+    pending = ([]);
+    tokens = ([]);
+    seq = 0;
+    msg_seq = 0;
+    seen_msgs = ([]);
+    origin_seq = ([]);
+    outbox = ({});
+    presence = ([]);
+    stats = ([ "sent": 0, "delivered": 0, "duplicate": 0,
+               "gap": 0, "out_of_order": 0, "queued": 0,
+               "dropped": 0, "expired": 0, "relayed": 0 ]);
+    heartbeat_sec = 5;
+    stale_sec = 15;
+    token_ttl_sec = 60;
+}
+
+string query_role() { return role; }
+string query_name() { return node_name; }
+int is_map_node() { return role == "map"; }
+int is_coordinator() { return role == "coordinator"; }
+int channel_enabled() { return role != "single"; }
+mixed *query_own_maps() { return own_maps; }
+int owns_map(string map) { return member_array(map, own_maps) >= 0; }
+mapping query_nodes() { return nodes; }
+
+// cfg 鍵：role,name,secret,maps,map_port,node_port,peer_host,peer_port
+void configure(mapping cfg) {
+    role = cfg["role"] ? cfg["role"] : "single";
+    node_name = cfg["name"] ? cfg["name"] : role;
+    secret = cfg["secret"] ? cfg["secret"] : "";
+    own_maps = cfg["maps"] ? cfg["maps"] : ({});
+    own_map_port = cfg["map_port"] ? cfg["map_port"] : 0;
+    node_port = cfg["node_port"] ? cfg["node_port"] : 0;
+    peer_host = cfg["peer_host"] ? cfg["peer_host"] : "127.0.0.1";
+    peer_port = cfg["peer_port"] ? cfg["peer_port"] : 0;
+    write("[node] role=" + role + " name=" + node_name +
+          " maps=" + implode(own_maps, ",") +
+          " map_port=" + own_map_port + "\n");
+}
+
+void set_map_port(int port) { own_map_port = port; }
+
+// 啟動此角色的通道半邊（boot 在 listener 起來後呼叫，
+// 讓 hello 能宣告真實地圖 port）。
+void start_channel() {
+    if (role == "coordinator") {
+        listener = mmorpg_listen(node_port, "node", this_object(),
+            ([ "idle_timeout_ms": 30000, "flush": "coalesce" ]));
+        node_port = mmorpg_listener_info(listener)["port"];
+        write("[node] coordinator listening :" + node_port + "\n");
+    } else if (role == "map") {
+        connect_peer();
+        call_out("heartbeat_tick", heartbeat_sec);
+    }
+}
+
+int query_node_port() { return node_port; }
+
+void connect_peer() {
+    if (peer_conn) return;
+    mixed err = catch(peer_conn = mmorpg_connect(peer_host, peer_port,
+        "node", this_object(),
+        ([ "idle_timeout_ms": 30000, "flush": "coalesce" ])));
+    if (err) {
+        peer_conn = 0;
+        write("[node] peer connect failed, retrying\n");
+        call_out("connect_peer", 2);
+        return;
+    }
+    mmorpg_conn_send(peer_conn, 0x0001, ([
+        "name": node_name, "maps": implode(own_maps, ","),
+        "map_port": own_map_port, "secret": secret,
+    ]));
+    write("[node] hello sent to coordinator " + peer_host + ":" +
+          peer_port + "\n");
+}
+
+void heartbeat_tick() {
+    if (role != "map") return;
+    call_out("heartbeat_tick", heartbeat_sec);
+    if (!peer_conn) { connect_peer(); return; }
+    mmorpg_conn_send(peer_conn, 0x0002,
+        ([ "name": node_name, "tick": time() ]));
+}
+
+// ---- 傳輸 callback -------------------------------------------
+
+void on_connect(int conn, mapping info) {
+    write("[node] connect " + conn + " " + info["remote"] +
+          (info["outbound"] ? " (outbound)" : "") + "\n");
+}
+
+void on_disconnect(int conn, string reason) {
+    if (conn == peer_conn) {
+        peer_conn = 0;
+        write("[node] coordinator link down (" + reason +
+              "), reconnecting\n");
+        call_out("connect_peer", 2);
+    }
+    string name = conn_node[conn];
+    if (name) {
+        // 把註冊表條目保持標記 down（降級
+        // 形狀）：路由回報 down 與 unknown 之別，排隊
+        // 訊息在 node 重新 hello 時沖刷。
+        map_delete(conn_node, conn);
+        if (nodes[name]) {
+            nodes[name]["conn"] = 0;
+            nodes[name]["down"] = 1;
+            nodes[name]["down_since"] = time();
+        }
+        foreach (mixed char_id in keys(presence))
+            if (presence[char_id]["node"] == name)
+                presence[char_id]["online"] = 0;
+        write("[node] node " + name + " down (" + reason +
+              "), registry kept for degradation\n");
+    }
+}
+
+void on_error(int conn, string message) {
+    write("[node] error conn=" + conn + " " + message + "\n");
+}
+
+void on_node_hello(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    if (role != "coordinator" || f["secret"] != secret) {
+        write("[node] hello refused from " + f["name"] + "\n");
+        mmorpg_conn_send(conn, 0x0004, ([ "ok": 0, "name": node_name ]));
+        mmorpg_conn_close(conn, "bad_secret");
+        return;
+    }
+    nodes[f["name"]] = ([
+        "conn": conn,
+        "maps": explode(f["maps"], ","),
+        "map_port": f["map_port"],
+        "seen": time(),
+        "down": 0,
+        "down_since": 0,
+    ]);
+    conn_node[conn] = f["name"];
+    write("[node] registered " + f["name"] + " maps=" + f["maps"] +
+          " map_port=" + f["map_port"] + "\n");
+    mmorpg_conn_send(conn, 0x0004, ([ "ok": 1, "name": node_name ]));
+    flush_outbox(f["name"]);
+}
+
+void on_node_hello_ack(int conn, mapping packet) {
+    mapping f = packet["fields"];
+    write("[node] hello ack ok=" + f["ok"] + " from " + f["name"] + "\n");
+    if (!f["ok"]) {
+        peer_conn = 0;
+        mmorpg_conn_close(conn, "hello_refused");
+        return;
+    }
+    flush_outbox("coordinator");
+}
+
+void on_node_heartbeat(int conn, mapping packet) {
+    string name = conn_node[conn];
+    if (name && nodes[name]) {
+        nodes[name]["seen"] = time();
+        nodes[name]["down"] = 0;
+    }
+}
+
+void on_node_message(int conn, mapping packet) {
+    // 只有 coordinator 連結（map 角色）或已註冊 node
+    // （coordinator 角色）可注入訊息。
+    if (role == "map" && conn != peer_conn) return;
+    if (role == "coordinator" && !conn_node[conn]) return;
+    mapping f = packet["fields"];
+    mixed payload;
+    string err = catch(payload = from_json(f["payload"]));
+    if (err || !mapp(payload)) {
+        write("[node] bad json payload topic=" + f["topic"] + "\n");
+        return;
+    }
+    dispatch(f["topic"], payload);
+}
+
+// ---- 路由 ---------------------------------------------------------
+
+// 地圖住在哪：本 process 服務它時 ([ "local":1 ])，
+// 已註冊遠端 node 時 ([ "node":name, "map_port":n ])，
+// 無人服務（或 node 已 stale）時 0。
+mapping route_for_map(string map) {
+    if (role == "single" || owns_map(map))
+        return ([ "local": 1, "node": node_name,
+                  "map_port": own_map_port ]);
+    if (role == "coordinator") {
+        foreach (mixed name in keys(nodes)) {
+            mapping n = nodes[name];
+            if (member_array(map, n["maps"]) < 0) continue;
+            if (n["down"] || !n["conn"]) return 0;
+            if (time() - n["seen"] > stale_sec) return 0;
+            return ([ "local": 0, "node": name,
+                      "map_port": n["map_port"] ]);
+        }
+        return 0;
+    }
+    // map 角色：不屬於我們的都是 coordinator 那邊；
+    // coordinator 把 handoff_prepare 再路由給擁有 node。
+    return ([ "local": 0, "node": "coordinator", "map_port": 0 ]);
+}
+
+void register_handler(string topic, object ob, string func) {
+    handlers[topic] = ({ ob, func });
+}
+
+// ---- topic 路由表 -------------------------------------------
+// scope: coordinator 權威 op / broadcast 廣播轉發 /
+// map_owner 依 payload map / char 依 presence。
+// queueable: link down 時進 outbox（同步/權威 op 可延遲，
+// 聊天/handoff 過期即無意義故不排隊）。
+mapping topic_routes() {
+    return ([
+        "social_party":   ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "組隊操作（權威）" ]),
+        "social_guild":   ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "公會操作（權威）" ]),
+        "social_storage": ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "倉庫操作（權威）" ]),
+        "social_family":  ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "結婚領養操作（權威）" ]),
+        "social_sync":    ([ "scope": "broadcast",
+                             "queueable": 1,
+                             "desc_zh": "社交狀態快照廣播" ]),
+        "guild_chat":     ([ "scope": "broadcast",
+                             "queueable": 0,
+                             "desc_zh": "公會聊天轉發" ]),
+        "party_chat":     ([ "scope": "broadcast",
+                             "queueable": 0,
+                             "desc_zh": "組隊聊天轉發" ]),
+        "family_event":   ([ "scope": "broadcast",
+                             "queueable": 0,
+                             "desc_zh": "家庭事件通知" ]),
+        "pet_sync":       ([ "scope": "broadcast",
+                             "queueable": 1,
+                             "desc_zh": "寵物狀態同步" ]),
+        "pet_event":      ([ "scope": "map_owner",
+                             "queueable": 1,
+                             "desc_zh": "寵物事件（依地圖）" ]),
+        "woe_castle":     ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "城戰操作/查詢（權威）" ]),
+        "woe_sync":       ([ "scope": "broadcast",
+                             "queueable": 1,
+                             "desc_zh": "城堡狀態快照廣播" ]),
+        "presence_sync":  ([ "scope": "broadcast",
+                             "queueable": 1,
+                             "desc_zh": "角色所在 node 同步" ]),
+        "char_update":    ([ "scope": "coordinator",
+                             "queueable": 1,
+                             "desc_zh": "角色存檔轉發" ]),
+        "handoff_prepare": ([ "scope": "map_owner",
+                              "queueable": 0,
+                              "desc_zh": "玩家跨 node 交接" ]),
+        "handoff_ack":    ([ "scope": "char",
+                             "queueable": 0,
+                             "desc_zh": "交接確認" ]),
+    ]);
+}
+mapping topic_route(string topic) {
+    mapping route = topic_routes()[topic];
+    return route ? route
+        : ([ "scope": "coordinator", "queueable": 0,
+             "desc_zh": "未登記 topic（預設送權威）" ]);
+}
+
+// ---- 信封：去重 + 逐 origin 序號 -------------------------
+mapping envelope(string topic, mapping payload) {
+    msg_seq++;
+    return payload + ([
+        "_msg_id": node_name + "-" + msg_seq + "-" + time(),
+        "_origin": node_name, "_seq": msg_seq,
+        "_ts": time(), "_topic": topic ]);
+}
+
+void prune_seen() {
+    if (sizeof(seen_msgs) < 512) return;
+    foreach (mixed id in keys(seen_msgs))
+        if (seen_msgs[id] <= time()) map_delete(seen_msgs, id);
+}
+
+// 信封是新的時回傳 1（並記錄它），重複
+// 交付（重試 / 中繼回音）回傳 0。
+int accept_envelope(mapping payload) {
+    string id = payload["_msg_id"];
+    if (!id) return 1;   // 無信封的 legacy/local payload
+    prune_seen();
+    if (seen_msgs[id]) {
+        stats["duplicate"]++;
+        return 0;
+    }
+    seen_msgs[id] = time() + 600;
+    string origin = payload["_origin"];
+    int seq_no = payload["_seq"];
+    if (origin && seq_no) {
+        int last = origin_seq[origin] ? origin_seq[origin] : 0;
+        if (last && seq_no > last + 1)
+            stats["gap"] += seq_no - last - 1;
+        else if (last && seq_no <= last)
+            stats["out_of_order"]++;
+        if (seq_no > last) origin_seq[origin] = seq_no;
+    }
+    return 1;
+}
+
+mapping query_stats() { return stats + ([]); }
+int query_outbox_size() { return sizeof(outbox); }
+
+// 測試/admin 重置路由執行期狀態（註冊表與
+// handler 保留）。
+void reset_routing_state() {
+    seen_msgs = ([]);
+    origin_seq = ([]);
+    outbox = ({});
+    presence = ([]);
+    msg_seq = 0;
+    stats = ([ "sent": 0, "delivered": 0, "duplicate": 0,
+               "gap": 0, "out_of_order": 0, "queued": 0,
+               "dropped": 0, "expired": 0, "relayed": 0 ]);
+}
+
+// ---- outbox（斷線降級）-------------------------------------
+int outbox_capacity() { return 128; }
+int outbox_ttl_sec() { return 300; }
+
+int queue_message(string to, string topic, mapping payload) {
+    if (sizeof(outbox) >= outbox_capacity()) {
+        outbox = outbox[1..];   // 丟最舊的，有界記憶體
+        stats["dropped"]++;
+    }
+    outbox += ({ ([ "to": to, "topic": topic,
+                    "payload": payload,
+                    "expires": time() + outbox_ttl_sec() ]) });
+    stats["queued"]++;
+    return 2;
+}
+
+// 把已包信封的 payload 送給指名 node。
+// 1 已送/本地，2 已排隊（斷線、可排隊），0 已丟棄。
+int send_envelope(string to, string topic, mapping payload) {
+    if (to == node_name || role == "single" ||
+        (to == "coordinator" && role == "coordinator")) {
+        dispatch(topic, payload);
+        return 1;
+    }
+    int conn = 0;
+    if (role == "map") conn = peer_conn;
+    else if (nodes[to] && !nodes[to]["down"])
+        conn = nodes[to]["conn"];
+    if (!conn) {
+        if (topic_route(topic)["queueable"])
+            return queue_message(to, topic, payload);
+        stats["dropped"]++;
+        write("[node] send " + topic + " to " + to +
+              " dropped: no link (not queueable)\n");
+        return 0;
+    }
+    mmorpg_conn_send(conn, 0x0003, ([
+        "topic": topic, "payload": to_json(payload),
+    ]));
+    stats["sent"]++;
+    return 1;
+}
+
+// 依名把 topic 訊息送給 node（map node 用 "coordinator"、
+// coordinator 用已註冊名、自身名 =
+// 本地）。1 已送，2 排隊待沖刷，0 已丟棄。
+int send_message(string to, string topic, mapping payload) {
+    return send_envelope(to, topic, envelope(topic, payload));
+}
+
+int flush_outbox(string to) {
+    mixed *keep = ({});
+    int sent = 0;
+    foreach (mixed entry in outbox) {
+        if (entry["expires"] <= time()) {
+            stats["expired"]++;
+            continue;
+        }
+        if (entry["to"] != to) { keep += ({ entry }); continue; }
+        int conn = 0;
+        if (role == "map") conn = peer_conn;
+        else if (nodes[to] && !nodes[to]["down"])
+            conn = nodes[to]["conn"];
+        if (!conn) { keep += ({ entry }); continue; }
+        mmorpg_conn_send(conn, 0x0003, ([
+            "topic": entry["topic"],
+            "payload": to_json(entry["payload"]),
+        ]));
+        stats["sent"]++;
+        sent++;
+    }
+    outbox = keep;
+    if (sent)
+        write("[node] outbox flushed " + sent + " -> " + to +
+              "\n");
+    return sent;
+}
+
+// ---- presence 註冊表 ----------------------------------------------
+// char_id -> node/map，由本地 register_presence 呼叫
+// 與 presence_sync 廣播餵入；供 "char" 範圍路由
+// 與聊天收件人轉送使用。
+void register_presence(int char_id, string map) {
+    presence[char_id] = ([ "node": node_name, "map": map,
+                           "online": 1, "seen": time() ]);
+}
+void unregister_presence(int char_id) {
+    map_delete(presence, char_id);
+}
+mapping presence_of(int char_id) { return presence[char_id]; }
+
+mapping presence_event(int char_id, string map, int online) {
+    return ([ "op": online ? "online" : "offline",
+              "char_id": char_id, "map": map,
+              "node": node_name ]);
+}
+
+void apply_presence(mapping payload) {
+    int char_id = payload["char_id"];
+    if (!char_id) return;
+    if (payload["op"] == "offline") {
+        if (presence[char_id])
+            presence[char_id]["online"] = 0;
+        return;
+    }
+    presence[char_id] = ([ "node": payload["node"],
+                           "map": payload["map"],
+                           "online": 1, "seen": time() ]);
+}
+
+// char 在哪可達：local / 遠端 node / down /
+// unknown（降級狀態刻意區分）。
+mapping route_for_char(int char_id) {
+    mapping p = presence[char_id];
+    if (!p) return ([ "state": "unknown", "local": 0 ]);
+    if (!p["online"])
+        return ([ "state": "down", "local": 0,
+                  "node": p["node"], "map": p["map"] ]);
+    if (p["node"] == node_name || role == "single")
+        return ([ "state": "local", "local": 1,
+                  "node": p["node"], "map": p["map"] ]);
+    if (role == "coordinator" && nodes[p["node"]] &&
+        (nodes[p["node"]]["down"] || !nodes[p["node"]]["conn"]))
+        return ([ "state": "down", "local": 0,
+                  "node": p["node"], "map": p["map"] ]);
+    return ([ "state": "remote", "local": 0,
+              "node": p["node"], "map": p["map"] ]);
+}
+
+// 地圖路由狀態：local / remote / down / stale / unknown。
+mapping route_status(string map) {
+    if (role == "single" || owns_map(map))
+        return ([ "state": "local", "local": 1,
+                  "node": node_name,
+                  "map_port": own_map_port ]);
+    if (role == "coordinator") {
+        foreach (mixed name in keys(nodes)) {
+            mapping n = nodes[name];
+            if (member_array(map, n["maps"]) < 0) continue;
+            if (n["down"] || !n["conn"])
+                return ([ "state": "down", "local": 0,
+                          "node": name,
+                          "down_since": n["down_since"] ]);
+            if (time() - n["seen"] > stale_sec)
+                return ([ "state": "stale", "local": 0,
+                          "node": name, "seen": n["seen"] ]);
+            return ([ "state": "remote", "local": 0,
+                      "node": name,
+                      "map_port": n["map_port"] ]);
+        }
+        return ([ "state": "unknown", "local": 0 ]);
+    }
+    return ([ "state": peer_conn ? "remote" : "down",
+              "local": 0, "node": "coordinator" ]);
+}
+
+mixed *query_fresh_nodes() {
+    mixed *out = ({});
+    foreach (mixed name in keys(nodes))
+        if (!nodes[name]["down"] && nodes[name]["conn"] &&
+            time() - nodes[name]["seen"] <= stale_sec)
+            out += ({ name });
+    return out;
+}
+
+// 把心跳 stale 的 node 標記 down；回傳翻了幾個。
+int prune_stale_nodes() {
+    int flipped = 0;
+    foreach (mixed name in keys(nodes)) {
+        mapping n = nodes[name];
+        if (!n["down"] && time() - n["seen"] > stale_sec) {
+            n["down"] = 1;
+            n["down_since"] = time();
+            flipped++;
+        }
+    }
+    return flipped;
+}
+
+// ---- 分派 --------------------------------------------------------
+// 回傳 1 已交付，0 重複丟棄。
+int dispatch(string topic, mapping payload) {
+    if (!accept_envelope(payload)) return 0;
+    // coordinator 為源自 map node 的 broadcast topic 中繼：
+    // 以同一信封扇出給每個其他新鮮 node
+    // （去重擋回音），然後本地交付。
+    if (role == "coordinator" && payload["_relay"] &&
+        topic_route(topic)["scope"] == "broadcast") {
+        foreach (mixed name in query_fresh_nodes()) {
+            if (name == payload["_origin"]) continue;
+            send_envelope(name, topic, payload);
+            stats["relayed"]++;
+        }
+    }
+    stats["delivered"]++;
+    if (topic == "handoff_prepare") {
+        handoff_prepare(payload); return 1;
+    }
+    if (topic == "handoff_ack") { handoff_ack(payload); return 1; }
+    if (topic == "char_update") { char_update(payload); return 1; }
+    if (topic == "presence_sync") {
+        apply_presence(payload);
+        mixed *ph = handlers[topic];
+        if (ph) call_other(ph[0], ph[1], payload);
+        return 1;
+    }
+    if (topic == "route") {
+        // 通用再分派：payload 攜帶真 topic
+        dispatch(payload["topic"], payload["payload"]);
+        return 1;
+    }
+    mixed *h = handlers[topic];
+    if (h) call_other(h[0], h[1], payload);
+    else write("[node] no handler for topic " + topic + "\n");
+    return 1;
+}
+
+// ---- 路由傳送 -----------------------------------------------------
+// 依 topic_routes() 範圍路由。結果 mapping：
+// ([ "ok":, "code": 1 已送/本地 2 已排隊/降級
+//    0 dropped, "scope":, "state": 繁中/狀態字串,
+//    "sent_to": ({ node, ... }) ])（形狀對照）
+mapping send_topic(string topic, mapping payload) {
+    mapping route = topic_route(topic);
+    string scope = route["scope"];
+    mapping msg = envelope(topic, payload);
+    if (scope == "broadcast") return broadcast_envelope(topic,
+                                                        msg);
+    if (scope == "map_owner") {
+        mapping target = route_for_map(payload["map"]);
+        if (!target) {
+            mapping status = route_status(payload["map"]);
+            int code = route["queueable"]
+                ? queue_message(status["node"]
+                      ? status["node"] : "coordinator",
+                      topic, msg)
+                : 0;
+            if (!code) stats["dropped"]++;
+            return ([ "ok": code ? 1 : 0, "code": code,
+                      "scope": scope, "state": status["state"],
+                      "sent_to": ({}) ]);
+        }
+        int code = send_envelope(target["node"], topic, msg);
+        return ([ "ok": code ? 1 : 0, "code": code,
+                  "scope": scope,
+                  "state": target["local"] ? "local" : "remote",
+                  "sent_to": ({ target["node"] }) ]);
+    }
+    if (scope == "char") {
+        mapping target = route_for_char(payload["target_char"]);
+        if (target["state"] == "unknown" ||
+            target["state"] == "down") {
+            int code = route["queueable"] && target["node"]
+                ? queue_message(target["node"], topic, msg) : 0;
+            if (!code) stats["dropped"]++;
+            return ([ "ok": code ? 1 : 0, "code": code,
+                      "scope": scope, "state": target["state"],
+                      "sent_to": ({}) ]);
+        }
+        int code = send_envelope(target["node"], topic, msg);
+        return ([ "ok": code ? 1 : 0, "code": code,
+                  "scope": scope, "state": target["state"],
+                  "sent_to": ({ target["node"] }) ]);
+    }
+    // coordinator 範圍（預設）
+    if (role == "single" || role == "coordinator") {
+        dispatch(topic, msg);
+        return ([ "ok": 1, "code": 1, "scope": scope,
+                  "state": "local", "sent_to": ({ node_name }) ]);
+    }
+    int code = send_envelope("coordinator", topic, msg);
+    return ([ "ok": code ? 1 : 0, "code": code, "scope": scope,
+              "state": code == 1 ? "remote" : "down",
+              "sent_to": ({ "coordinator" }) ]);
+}
+
+mapping broadcast_envelope(string topic, mapping msg) {
+    mixed *sent_to = ({});
+    int degraded = 0;
+    if (role == "single") {
+        dispatch(topic, msg);
+        return ([ "ok": 1, "code": 1, "scope": "broadcast",
+                  "state": "local", "sent_to": ({ node_name }) ]);
+    }
+    if (role == "coordinator") {
+        dispatch(topic, msg);
+        sent_to += ({ node_name });
+        foreach (mixed name in keys(nodes)) {
+            if (name == msg["_origin"]) continue;
+            int code = send_envelope(name, topic, msg);
+            if (code == 1) sent_to += ({ name });
+            else degraded = 1;
+        }
+        return ([ "ok": 1, "code": degraded ? 2 : 1,
+                  "scope": "broadcast",
+                  "state": degraded ? "degraded" : "remote",
+                  "sent_to": sent_to ]);
+    }
+    // map node：本地交付，經 coordinator 中繼
+    dispatch(topic, msg);
+    sent_to += ({ node_name });
+    mapping relay = msg + ([ "_relay": 1 ]);
+    int code = send_envelope("coordinator", topic, relay);
+    if (code == 1) sent_to += ({ "coordinator" });
+    return ([ "ok": 1, "code": code == 1 ? 1 : 2,
+              "scope": "broadcast",
+              "state": code == 1 ? "remote" : "degraded",
+              "sent_to": sent_to ]);
+}
+
+mapping broadcast(string topic, mapping payload) {
+    return broadcast_envelope(topic, envelope(topic, payload));
+}
+
+// ---- 玩家 handoff --------------------------------------------------
+
+// 請 dest_map 的擁有者為此 char 準備 token。
+// snapshot：([ account_id, char（紀錄）, account_vars, map, x, y ])
+// ack 時 ob->func(data + ([token,map_port,ok])) 執行。回傳
+// handoff id，或目的地不可達時 0。
+string request_handoff(mapping snapshot, object ob, string func,
+                       mapping data) {
+    mapping route = route_for_map(snapshot["map"]);
+    if (!route) return 0;
+    string id = node_name + "-" + (++seq) + "-" + time();
+    pending[id] = ([ "ob": ob, "func": func, "data": data,
+                     "expires": time() + token_ttl_sec ]);
+    mapping msg = snapshot + ([ "id": id, "from": node_name ]);
+    if (!send_message(route["node"], "handoff_prepare", msg)) {
+        map_delete(pending, id);
+        return 0;
+    }
+    return id;
+}
+
+void handoff_prepare(mapping msg) {
+    // coordinator 中繼：map node 請求另一 node 擁有的地圖。
+    if (!owns_map(msg["map"]) && role == "coordinator") {
+        mapping route = route_for_map(msg["map"]);
+        if (route && !route["local"]) {
+            send_message(route["node"], "handoff_prepare", msg);
+            return;
+        }
+    }
+    if (!owns_map(msg["map"]) && role != "single") {
+        send_message(msg["from"], "handoff_ack",
+            ([ "id": msg["id"], "ok": 0 ]));
+        return;
+    }
+    string token = make_token(msg);
+    tokens[token] = msg + ([ "expires": time() + token_ttl_sec ]);
+    write("[node] handoff prepared char=" + msg["char"]["char_id"] +
+          " -> " + msg["map"] + " " + msg["x"] + "," + msg["y"] +
+          " token=" + token[0..7] + "...\n");
+    send_message(msg["from"], "handoff_ack", ([
+        "id": msg["id"], "ok": 1, "token": token,
+        "map_port": own_map_port,
+    ]));
+}
+
+void handoff_ack(mapping msg) {
+    mapping p = pending[msg["id"]];
+    if (!p) return;   // 到期後的晚 ack：token 也會到期
+    map_delete(pending, msg["id"]);
+    mapping data = p["data"] + ([
+        "ok": msg["ok"], "token": msg["token"],
+        "map_port": msg["map_port"],
+    ]);
+    call_other(p["ob"], p["func"], data);
+}
+
+string make_token(mapping msg) {
+    string raw = mmorpg_password_hash(
+        secret + ":" + node_name + ":" + (++seq) + ":" + time() +
+        ":" + random(1000000000) + ":" + msg["char"]["char_id"],
+        ([ "iterations": 1 ]));
+    // hash 欄位最後 32 字元；為線路剝除分隔符
+    string tail = raw[sizeof(raw) - 32..];
+    return replace_string(replace_string(tail, "$", "x"), "+", "y");
+}
+
+// 進入地圖時一次性消耗；回傳快照或 0。
+mapping consume_token(string token, int account_id, int char_id) {
+    if (!token || token == "") return 0;
+    mapping snap = tokens[token];
+    if (!snap) return 0;
+    map_delete(tokens, token);
+    if (time() > snap["expires"]) return 0;
+    if (snap["account_id"] != account_id) return 0;
+    if (snap["char"]["char_id"] != char_id) return 0;
+    write("[node] handoff consumed char=" + char_id + " -> " +
+          snap["map"] + "\n");
+    return snap;
+}
+
+// ---- 遠端持久化 ----------------------------------------------
+
+// Map node -> coordinator：把 char 欄位（+ 帳號變數）套到
+// journal。coordinator 是唯一 store 寫入者。
+void forward_char_update(int account_id, int char_id, mapping fields,
+                         mapping account_vars) {
+    send_message("coordinator", "char_update", ([
+        "account_id": account_id, "char_id": char_id,
+        "fields": fields, "account_vars": account_vars,
+    ]));
+}
+
+void char_update(mapping msg) {
+    if (role == "map") return;   // 永不在 map node 上套用
+    load_object("/adm/daemons/account_d")
+        ->apply_remote_update(msg["account_id"], msg["char_id"],
+                              msg["fields"], msg["account_vars"]);
+}

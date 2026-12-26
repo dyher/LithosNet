@@ -1,0 +1,419 @@
+// NPC script daemon：解析 rAthena npc script 的
+// header 行子集（tab 分隔：location、type、name、rest）：
+//
+//   map,x,y,dir        warp     Name  spanx,spany,destmap,x,y
+//   map,x,y,dir        shop     Name  sprite,itemid:price,...  （-1 = db buy）
+//   map,x,y,spanx,spany monster Name  mobid,amount,delay1,delay2
+//   map,x,y,dir        script   Name  sprite,{ ...body... }
+//
+// Warp/shop/monster 資料成為可查詢表（warp 點、經
+// item_d 解析價格的 shop 庫存、spawn 表）。Script NPC
+// 身分／座標／sprite 被記錄、本體原樣儲存；
+// script_d 編譯並執行本體（能解析時 supported=1）。
+// Function script——rAthena header 形狀
+//   function<TAB>script<TAB>Name<TAB>{ ...body... }
+// 與 "-<TAB>function<TAB>Name<TAB>sprite,{ ... }" 變體——
+// 以 is_function=1 記錄：script_d 在 compile_all 時把它們註冊進
+// 引擎的 global function 表，其他 script
+// 可跨檔直接呼叫（Name(...);）或經 callfunc 呼叫。
+// 未知 npc 類型（duplicate、mapflag、...）計數後
+// 跳過，永不致命：真實 npc/ 樹必須盡力載入。
+//
+// Instance NPC 複製（instance_d，段B）：副本建立時把模板地圖的
+// script NPC 與 shop 複製進實例地圖，clone 名為
+// "<instance_id>@<原名>"（script instance_npcname 同形狀，
+// donpcevent/getvariableofnpc 以此名對映）。clone 存在獨立
+// instance_scripts/instance_shops 表（不進主表計數、
+// compile_all/OnPCLogin 不掃 clone；script_d 以同一 compiled
+// script id 註冊 clone、. 變數作用域獨立、OnInit 在實例內
+// 重跑）。warp 不複製（出口走 leave_instance，誠實缺口）；
+// 同模板同名 NPC 第二隻起 clone 名衝突、後者覆蓋前者
+// （主表 script_index 本就只認第一隻，同形狀限制）。
+
+// 項目累積在 index mapping（append 到 LPC array
+// 會複製它：那樣載入整棵 npc 樹是平方級）。
+// query_* 需要時才 materialise array。
+mapping warps;    // index -> ([ "name","map","x","y","span_x",... ])
+mapping shops;    // index -> ([ "name","map","x","y","sprite","items" ])
+mapping spawns;   // index -> ([ "name","map","x","y","mob_id",... ])
+mapping scripts;  // index -> ([ "name","map","x","y","dir","sprite",
+                  //              "body","supported" ])
+int n_warps, n_shops, n_spawns, n_scripts, n_functions;
+mapping script_index;   // name -> 第一個 index（flag/id 查詢）
+int skipped;
+nosave mapping instance_scripts; // clone 名 -> script 紀錄
+                                 // （+instance_id/base_name）
+nosave mapping instance_shops;   // clone 名 -> shop 紀錄
+                                 // （+instance_id/base_name）
+
+void create() { reset(); }
+
+mixed *materialise(mapping table, int count) {
+    mixed *out = allocate(count);
+    int i;
+    for (i = 0; i < count; i++) out[i] = table[i];
+    return out;
+}
+
+int to_int(string s) {
+    int n;
+    if (!s || sscanf(trim(s), "%d", n) != 1) return 0;
+    return n;
+}
+
+// "prontera,50,8,0" -> ({ "prontera", 50, 8, 0 })；"-" -> ({ "-",0,0,0 })
+mixed *parse_loc(string loc) {
+    string *parts = explode(loc, ",");
+    mixed *out = ({ parts[0], 0, 0, 0 });
+    int i;
+    for (i = 1; i < sizeof(parts) && i < 4; i++)
+        out[i] = to_int(parts[i]);
+    return out;
+}
+
+void parse_warp(mixed *loc, string name, string rest) {
+    string *p = explode(rest, ",");
+    if (sizeof(p) < 5) { skipped++; return; }
+    warps[n_warps++] = ([
+        "name": name, "map": loc[0], "x": loc[1], "y": loc[2],
+        "span_x": to_int(p[0]), "span_y": to_int(p[1]),
+        "dest_map": trim(p[2]),
+        "dest_x": to_int(p[3]), "dest_y": to_int(p[4]),
+    ]);
+}
+
+void parse_shop(mixed *loc, string name, string rest) {
+    string *p = explode(rest, ",");
+    mixed *items = ({});
+    int i;
+    for (i = 1; i < sizeof(p); i++) {
+        string *kv = explode(p[i], ":");
+        if (sizeof(kv) < 2) continue;
+        items += ({ ([ "item_id": to_int(kv[0]),
+                       "price": to_int(kv[1]) ]) });
+    }
+    shops[n_shops++] = ([
+        "name": name, "map": loc[0], "x": loc[1], "y": loc[2],
+        "sprite": sizeof(p) ? to_int(p[0]) : 0,
+        "items": items,
+    ]);
+}
+
+void parse_monster(mixed *loc, string name, string rest) {
+    string *p = explode(rest, ",");
+    if (sizeof(p) < 2) { skipped++; return; }
+    spawns[n_spawns++] = ([
+        "name": name, "map": loc[0], "x": loc[1], "y": loc[2],
+        "span_x": loc[3], "span_y": 0,
+        "mob_id": to_int(p[0]),
+        "amount": to_int(p[1]),
+        "delay1": sizeof(p) > 2 ? to_int(p[2]) : 0,
+        "delay2": sizeof(p) > 3 ? to_int(p[3]) : 0,
+    ]);
+}
+
+// Monster location 有 5 個欄位（map,x,y,spanx,spany）；之後修正 span_y。
+void fix_monster_span(string loc) {
+    string *parts = explode(loc, ",");
+    if (sizeof(parts) >= 5 && n_spawns)
+        spawns[n_spawns - 1]["span_y"] = to_int(parts[4]);
+}
+
+// 清空已載入表（resource_d load_all 重載冪等用；直接
+// 連續 load_npc 多檔仍是 append，rAthena npc 樹形狀）。
+void reset() {
+    warps = ([]); shops = ([]); spawns = ([]); scripts = ([]);
+    script_index = ([]);
+    instance_scripts = ([]); instance_shops = ([]);
+    n_warps = n_shops = n_spawns = n_scripts = n_functions = 0;
+    skipped = 0;
+}
+
+// 載入一個 npc script 檔；回傳 counts mapping。
+mapping load_npc(string path) {
+    string data = load_object("/adm/daemons/resource_d")
+        ->read_resource(path);
+    if (!data) {
+        write("[npc_d] missing " + path + "\n");
+        return ([ "warps": 0, "shops": 0, "spawns": 0, "scripts": 0 ]);
+    }
+    string *lines = explode(data, "\n");
+    int i;
+    for (i = 0; i < sizeof(lines); i++) {
+        string line = lines[i];
+        string t = trim(line);
+        if (t == "" || t[0..1] == "//") continue;
+        string *f = explode(line, "\t");
+        if (sizeof(f) < 4) { skipped++; continue; }
+        mixed *loc = parse_loc(trim(f[0]));
+        string type = trim(f[1]);
+        string name = trim(f[2]);
+        string rest = trim(f[3]);
+        if (type == "warp") parse_warp(loc, name, rest);
+        else if (type == "shop" || type == "cashshop")
+            parse_shop(loc, name, rest);
+        else if (type == "monster") {
+            parse_monster(loc, name, rest);
+            fix_monster_span(trim(f[0]));
+        } else if (type == "function" || strsrch(type, "script") == 0) {
+            // script / script(DISABLED) / script(CLOAKED)：本體必須
+            // 被消耗，否則其各行會被解析成假 header（且
+            // 帶 tab 的本體行能讓 loader 打轉）。
+            // Function script（location 欄位 "function" 且 type 為
+            // script，或 type 為 "function"）是跨檔呼叫
+            // 目標，不是放置型 NPC：script_d 在 compile_all 時
+            // 把它們註冊為 global user-defined function，
+            // talk 只服務放置型 script NPC。
+            // rest 是 "sprite,{"；以大括號計數收集本體
+            // （內層區塊也以單獨 "}" 行關閉），忽略
+            // 字串與 // 註解內的大括號
+            string *p = explode(rest, ",");
+            string body = "";
+            int open = strsrch(rest, "{");
+            if (open >= 0) {
+                // 單行本體：sprite,{ ... } 在 header 行上。
+                int close = strsrch(rest, "}", open);
+                if (close > open) {
+                    body = rest[open + 1..close - 1];
+                } else {
+                    // 原生大括號掃描（逐字元 LPC 是
+                    // 整樹載入瓶頸）。
+                    mixed *got = mmorpg_brace_extract(lines, i + 1);
+                    body = got[0];
+                    i = got[1] - 1;   // 外層迴圈跳過它
+                }
+            }
+            int is_function = type == "function" ||
+                trim(f[0]) == "function" ? 1 : 0;
+            if (is_function) n_functions++;
+            if (!script_index[name]) script_index[name] = n_scripts + 1;
+            scripts[n_scripts++] = ([
+                "name": name, "map": loc[0], "x": loc[1], "y": loc[2],
+                "dir": loc[3],
+                "sprite": sizeof(p) ? to_int(p[0]) : 0,
+                "body": body, "supported": 0,
+                "is_function": is_function,
+                "disabled": strsrch(type, "DISABLED") >= 0 ? 1 : 0,
+                "cloaked": strsrch(type, "CLOAKED") >= 0 ? 1 : 0,
+            ]);
+        } else skipped++;
+    }
+    if (skipped)
+        write("[npc_d] " + path + ": skipped " + skipped +
+              " unsupported lines\n");
+    return query_counts();
+}
+
+mixed *query_warps(string map) {
+    mixed *out = ({});
+    foreach (mixed w in materialise(warps, n_warps)) if (w["map"] == map) out += ({ w });
+    return out;
+}
+
+mixed *query_spawns(string map) {
+    mixed *out = ({});
+    foreach (mixed s in materialise(spawns, n_spawns)) if (s["map"] == map) out += ({ s });
+    return out;
+}
+
+mapping query_counts() {
+    return ([ "warps": n_warps, "shops": n_shops,
+              "spawns": n_spawns, "scripts": n_scripts,
+              "functions": n_functions,
+              "skipped": skipped ]);
+}
+mixed *query_scripts() { return materialise(scripts, n_scripts); }
+// 供整樹消費者用的 index 存取：query_scripts() 深複製
+// 每個本體（LPC 值語意），在 10k script 規模
+// 感覺是平方級；一次一筆只複製該筆。
+mapping query_script_at(int i) { return scripts[i]; }
+mapping query_script_by_name(string name) {
+    if (instance_scripts && instance_scripts[name])
+        return instance_scripts[name];
+    int i = query_script_index(name);
+    return i >= 0 ? scripts[i] : 0;
+}
+int query_script_count() { return n_scripts; }
+mixed *query_shops() { return materialise(shops, n_shops); }
+
+// ---- instance NPC 複製（instance_d）----------------------------
+// clone 名形狀與 script instance_npcname 一致：
+// "<instance_id>@<原名>"。回傳 clone script 名陣列（shop
+// clone 不回傳，query_shop 以 clone 名查）；script_d 註冊
+// compiled/labels/. 變數並跑 OnInit 由 instance_d 編排。
+string instance_clone_name(int instance_id, string base) {
+    return instance_id + "@" + base;
+}
+mixed *clone_instance_npcs(string template, string instance_map,
+                           int instance_id) {
+    if (!instance_scripts) instance_scripts = ([]);
+    if (!instance_shops) instance_shops = ([]);
+    mixed *names = ({});
+    int i;
+    for (i = 0; i < n_scripts; i++) {
+        mapping rec = scripts[i];
+        if (rec["map"] != template || rec["is_function"]) continue;
+        string clone = instance_clone_name(instance_id, rec["name"]);
+        if (instance_scripts[clone])
+            write("[npc_d] instance clone name clash " + clone +
+                  " (later npc wins)\n");
+        else
+            names += ({ clone });
+        instance_scripts[clone] = ([
+            "name": clone, "base_name": rec["name"],
+            "map": instance_map, "x": rec["x"], "y": rec["y"],
+            "dir": rec["dir"], "sprite": rec["sprite"],
+            "body": rec["body"], "supported": rec["supported"],
+            "is_function": 0,
+            "disabled": rec["disabled"] ? 1 : 0,
+            "cloaked": rec["cloaked"] ? 1 : 0,
+            "hidden": rec["hidden"] ? 1 : 0,
+            "instance_id": instance_id,
+        ]);
+    }
+    for (i = 0; i < n_shops; i++) {
+        mapping shop = shops[i];
+        if (shop["map"] != template) continue;
+        string clone = instance_clone_name(instance_id, shop["name"]);
+        instance_shops[clone] = ([
+            "name": clone, "base_name": shop["name"],
+            "map": instance_map, "x": shop["x"], "y": shop["y"],
+            "sprite": shop["sprite"], "items": shop["items"],
+            "instance_id": instance_id,
+        ]);
+    }
+    write("[npc_d] instance " + instance_id + " cloned " +
+          sizeof(names) + " script npc(s) from " + template +
+          " to " + instance_map + "\n");
+    return names;
+}
+
+// 移除某實例全部 clone（script+shop）；回移除的 script
+// clone 名陣列（script_d 清 compiled/. 變數用）。
+mixed *remove_instance_npcs(int instance_id) {
+    mixed *names = ({});
+    if (instance_scripts)
+        foreach (mixed name in keys(instance_scripts))
+            if (instance_scripts[name]["instance_id"] == instance_id) {
+                names += ({ name });
+                map_delete(instance_scripts, name);
+            }
+    if (instance_shops)
+        foreach (mixed name in keys(instance_shops))
+            if (instance_shops[name]["instance_id"] == instance_id)
+                map_delete(instance_shops, name);
+    return names;
+}
+
+// 某地圖上的 instance script NPC（OnTouch 掃描用）。
+mixed *query_instance_scripts(string map) {
+    mixed *out = ({});
+    if (instance_scripts)
+        foreach (mixed name in keys(instance_scripts))
+            if (instance_scripts[name]["map"] == map)
+                out += ({ instance_scripts[name] });
+    return out;
+}
+int query_instance_npc_count(int instance_id) {
+    int n = 0;
+    if (instance_scripts)
+        foreach (mixed name in keys(instance_scripts))
+            if (instance_scripts[name]["instance_id"] == instance_id)
+                n++;
+    if (instance_shops)
+        foreach (mixed name in keys(instance_shops))
+            if (instance_shops[name]["instance_id"] == instance_id)
+                n++;
+    return n;
+}
+
+// 已解析名稱與價格的 shop 庫存（price -1 -> item_db Buy）。
+// instance shop clone 以 clone 名查詢（同結算路徑）。
+mapping query_shop(string name) {
+    object item_d = load_object("/adm/daemons/item_d");
+    mapping found = instance_shops ? instance_shops[name] : 0;
+    if (!found)
+        foreach (mixed shop in materialise(shops, n_shops))
+            if (shop["name"] == name) { found = shop; break; }
+    if (!found) return 0;
+    mixed *items = ({});
+    foreach (mixed entry in found["items"]) {
+        mapping item = item_d->query_item(entry["item_id"]);
+        int price = entry["price"];
+        if (price < 0) price = item ? item["buy"] : 0;
+        items += ({ ([
+            "item_id": entry["item_id"],
+            "name": item ? item["name"] : "item" + entry["item_id"],
+            "price": price,
+        ]) });
+    }
+    return ([ "name": found["name"], "map": found["map"],
+              "x": found["x"], "y": found["y"], "items": items ]);
+}
+
+// 依名稱找 warp（任意地圖），或 0。
+mapping query_warp(string name) {
+    foreach (mixed w in materialise(warps, n_warps)) if (w["name"] == name) return w;
+    return 0;
+}
+
+// 觸發區涵蓋地圖上 (x,y) 的 warp：npc 行的
+// span_x/span_y 是其位置周圍的半徑（rAthena warp
+// 語意），所以 |dx| <= span_x 且 |dy| <= span_y 觸發。
+mapping warp_at(string map, int x, int y) {
+    foreach (mixed w in materialise(warps, n_warps)) {
+        if (w["map"] != map) continue;
+        int dx = x - w["x"], dy = y - w["y"];
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx <= w["span_x"] && dy <= w["span_y"]) return w;
+    }
+    return 0;
+}
+
+// 一筆已解析價格的 shop 庫存項目（-1 -> item_db Buy），或
+// shop 不賣該物品時回 0。
+mapping query_shop_entry(string name, int item_id) {
+    mapping shop = query_shop(name);
+    if (!shop) return 0;
+    foreach (mixed entry in shop["items"])
+        if (entry["item_id"] == item_id) return entry;
+    return 0;
+}
+
+// enablenpc/disablenpc/hidenpc 狀態旗標（script_d 指令結算）：
+// disabled = 不可對話、不觸發事件；hidden = 不可對話但事件照跑。
+// 回 1 設定成功、0 查無此 NPC。
+int query_script_index(string name) {
+    return script_index[name] ? script_index[name] - 1 : -1;
+}
+int set_script_flag(string name, string flag, int value) {
+    if (instance_scripts && instance_scripts[name]) {
+        instance_scripts[name][flag] = value;
+        return 1;
+    }
+    int i = query_script_index(name);
+    if (i < 0) return 0;
+    scripts[i][flag] = value;
+    return 1;
+}
+int query_script_flag(string name, string flag) {
+    if (instance_scripts && instance_scripts[name])
+        return instance_scripts[name][flag] ? 1 : 0;
+    int i = query_script_index(name);
+    return i >= 0 && scripts[i][flag] ? 1 : 0;
+}
+
+// movenpc/npcwalkto：更新 script NPC 座標紀錄（entity 形狀）。
+int move_script(string name, int x, int y) {
+    if (instance_scripts && instance_scripts[name]) {
+        instance_scripts[name]["x"] = x;
+        instance_scripts[name]["y"] = y;
+        return 1;
+    }
+    int i = query_script_index(name);
+    if (i < 0) return 0;
+    scripts[i]["x"] = x;
+    scripts[i]["y"] = y;
+    return 1;
+}

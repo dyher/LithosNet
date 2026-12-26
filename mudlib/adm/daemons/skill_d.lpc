@@ -1,0 +1,1705 @@
+// 技能資料庫 daemon：經由 driver 的 generic YAML parser
+// 匯入 rAthena skill_db YAML；欄位對映是 LPC 設定。
+//
+// 使用的 rAthena 欄位：Id、Name（aegis，如 NV_BASIC）、Description、
+// MaxLevel、Type、TargetType（Attack/Support/Ground/Self/Trap，缺席
+// = Passive）、Range（-1 = 武器距離，對映至下方 melee_range）、
+// CastTime + FixedCastTime （另存 variable_cast_times/
+// fixed_cast_times 拆分逐級清單，map_d cast_split_ms 直接消費）、
+// Cooldown, AfterCastActDelay, AfterCastWalkDelay, SplashArea,
+// Duration1/Duration2, Element, HitCount, Knockback, CastCancel,
+// DamageFlags （傷害旗標集合，結算形狀見 apply_damage_flags）、
+// Unit （地面單位 Id/Interval/Target/Layout/Range/Flag，記錄+
+// 查詢）、CopyFlags (Skill: Plagiarism/Reproduce 抄襲旗標）、
+// GiveAp （逐級 AP 給予，AP 池在本 daemon 結算）、ActiveInstance
+// （逐級同時存在上限，登記表在本 daemon）、CastTimeFlags/
+// CastDelayFlags (IgnoreDex/IgnoreStatus/IgnoreItemBonus，
+// adjust_cast_time_ms/adjust_cast_delay_ms 結算）、NoNearNPC
+// (Type 集合 + AdditionalRange，can_cast_near_npc 閘門）、
+// CastDefenseReduction （詠唱中防禦折減%，apply_cast_defense),
+// 以及 Requires（SpCost/HpCost/ApCost 逐級、ItemCost、
+// Ammo/AmmoTypes、Equipment、State）。逐級欄位（逐級數值）
+// 正規化為
+// 以 level-1 索引的密集清單（sp_costs/cast_times/...）；
+// scalar 欄位（sp_cost/cast_time_ms/...）保留第 1 級值
+// 供既有讀取者，query_*_at(def, level) 是 map_d 施放
+// 用的逐級讀取。僅正規化列：完整解析列
+// 不保留（full-db 記憶體）。
+//
+// 技能「做什麼」在此也是 LPC 設定：skill_effects
+// 把 aegis 名對映到本骨架結算的效果種類（"damage"
+// 經 mmorpg_combat_batch、"heal" 回復 hp、"status" 套用
+// 計時 SC buff——見 query_status_effect——"ground" 放置
+// 持續 duration_ms 的地面效果格、"family" 供結婚技能，
+// 其召喚 / SP 轉移結算在 map_d 依 social_d 家庭
+// 記錄進行——見 query_family_effect）；未對映的
+// Attack 技能
+// 預設為 "damage"，未對映的 Ground 技能為 "ground"，其餘
+// 皆為 "none"（施放時拒絕），直到其效果落地。
+// Support/Self buff 絕不默默以 heal 結算：下方無 status
+// 對映的 support 技能會被拒絕，不造假。
+// 效果公式（damage power %、heal 量、ground tick 規則）
+// 是 map_d 的遊戲設定；本 daemon 只為其結算分類
+// 目標（query_target_kind / query_splash_range）。
+//
+// 技能樹匯入 rAthena skill_tree.yml（Job / Inherit{Job:true}
+// / Tree[{Name,MaxLevel,Exclude,BaseLevel,JobLevel,Requires[{Name,
+// Level}]}]）經 load_tree_yaml。query_job_skills 解析 Inherit
+// （Exclude 條目不繼承；職業自己的條目覆寫繼承者；
+// MaxLevel 0 移除）。validate_learn 是 map_d 在
+// feature/skill 記錄一級前呼叫的點數花費閘門。
+
+mapping by_id;
+mapping by_name;
+mapping trees;  // job -> ([ "inherit": ({job,...}), "skills": ([name: entry]) ])
+mapping skill_effects;   // aegis -> "damage"/"heal"/"status"/
+                         // "ground"/"family"
+mapping skill_id_overrides; // aegis -> 真 skill_db id（骨架 id 校準）
+mapping skeleton_skill_ids; // 骨架技能 aegis -> sample 骨架序號
+mapping calibration_sources; // aegis -> "import"/"manual"/"table"
+mixed *calibration_conflicts; // 校準衝突紀錄清單（見校準段）
+mapping default_skills;  // aegis -> 無存檔角色的等級
+int melee_range;         // Range: -1 的格數（武器距離）
+mapping ap_pools;        // char_id -> AP 目前值（GiveAp/ApCost 結算池）
+int ap_max;              // AP 上限（LPC 設定，rAthena 四轉形狀 200）
+mapping active_instances; // "char_id:aegis" -> 地面實例登記數
+                          // (ActiveInstance 上限結算）
+
+void create() {
+    by_id = ([]);
+    by_name = ([]);
+    // 增益技能走 "status" 真結算（query_status_effect 對映 SC 與
+    // 素質加成/持續時間，map_d 施加到目標、到期由 feature/inventory
+    // prune 移除），不再以 heal 代替。
+    skill_effects = ([
+        "SM_BASH": "damage",
+        "SM_MAGNUM": "damage",
+        "SM_PROVOKE": "damage",
+        "SM_ENDURE": "status",
+        "MG_FIREBOLT": "damage",
+        "MG_COLDBOLT": "damage",
+        "MG_LIGHTNINGBOLT": "damage",
+        "MG_FIREBALL": "damage",
+        "AL_HEAL": "heal",
+        "AL_PNEUMA": "ground",
+        "AL_BLESSING": "status",
+        "AL_INCAGI": "status",
+        "AL_CURE": "status",
+        "AC_DOUBLE": "damage",
+        "AC_SHOWER": "damage",
+        "MC_MAMMONITE": "damage",
+        "TF_POISON": "damage",
+        "TF_STEAL": "damage",
+        "KN_PIERCE": "damage",
+        "KN_BRANDISHSPEAR": "damage",
+        "PR_SANCTUARY": "ground",
+        "PR_MAGNUS": "damage",
+        "WZ_METEOR": "damage",
+        "WZ_STORMGUST": "damage",
+        "BS_HAMMERFALL": "damage",
+        "HT_BLITZBEAT": "damage",
+        "AS_SONICBLOW": "damage",
+        // 第 3 段核心技能補齊：急救/念力/安全牆/心神凝聚/
+        // 定位陷阱/手推車/天使之護/隱匿/解毒。被動技能
+        // （低買/高賣/連續攻擊/梟鷹/禿鷹/快速回復/露天
+        // 商店）不在此表：TargetType 缺席 = Passive，施放
+        // 拒絕，效果由 map_d 公式路徑讀等級結算。
+        "NV_FIRSTAID": "heal",
+        "MG_NAPALMBEAT": "damage",
+        "MG_SAFETYWALL": "ground",
+        "AC_CONCENTRATION": "status",
+        "HT_ANKLESNARE": "ground",
+        "MC_PUSHCART": "status",
+        "AL_ANGELUS": "status",
+        "TF_HIDING": "status",
+        "TF_DETOXIFY": "status",
+        // 三轉代表技能（每職一招，結算走既有 damage/heal/
+        // ground 路徑；專屬機制如盧恩/魔導機甲未建模，誠實
+        // 缺口見 COMPAT）。未對映 Attack 技能本就預設
+        // damage，此表明示意圖並涵蓋 Self/Ground/Support。
+        "RK_IGNITIONBREAK": "damage",
+        "WL_CRIMSONROCK": "damage",
+        "RA_ARROWSTORM": "damage",
+        "AB_ADORAMUS": "damage",
+        "AB_HIGHNESSHEAL": "heal",
+        "NC_AXEBOOMERANG": "damage",
+        "GC_CROSSIMPACT": "damage",
+        "LG_SHIELDPRESS": "damage",
+        "SO_PSYCHIC_WAVE": "damage",
+        "WM_SEVERE_RAINSTORM": "ground",
+        "WA_SWING_DANCE": "status",
+        "SR_TIGERCANNON": "damage",
+        "GN_CARTCANNON": "damage",
+        "SC_FATALMENACE": "damage",
+        // 四轉代表技能（每職一招，結算走既有 damage/ground
+        // 路徑；特性素質加成未建模，誠實缺口見 COMPAT）。
+        "DK_HACKANDSLASHER": "damage",
+        "MT_AXE_STOMP": "damage",
+        "SHC_ETERNAL_SLASH": "damage",
+        "AG_DEADLY_PROJECTION": "damage",
+        "CD_PETITIO": "damage",
+        "WH_CALAMITY_GALE": "damage",
+        "IG_SHIELD_SHOOTING": "damage",
+        "BO_ACIDIFIED_ZONE": "ground",
+        "ABC_ABYSS_DAGGER": "damage",
+        "EM_DIAMOND_STORM": "damage",
+        "IQ_BLAZING_FLAME_BLAST": "damage",
+        "TR_ROSEBLOSSOM": "ground",
+        "TR_RHYTHMSHOOTING": "damage",
+        // 擴充職業代表技能（每職一招，結算走既有 damage/
+        // status/ground 路徑；拳聖日月星、靈媒連結、忍術符咒、
+        // 槍械彈藥等專屬機制未建模，誠實缺口見 COMPAT）。
+        "TK_STORMKICK": "damage",
+        "SG_SUN_WARM": "status",
+        "SL_KAIZEL": "status",
+        "NJ_HUUMA": "damage",
+        "KO_HUUMARANKA": "damage",
+        "GS_TRIPLEACTION": "damage",
+        "RL_FIRE_RAIN": "ground",
+        // 超級初心者/召喚師/靈魂使者代表技能（物理/魔法/
+        // 輔助各有形狀，結算走既有路徑；專屬機制未建模）。
+        "SN_FALLENEMPIRE": "damage",
+        "SN_GUARDIAN_ANGEL": "status",
+        "SU_PICKYPECK": "damage",
+        "SU_CN_METEOR": "ground",
+        "SU_TUNAPARTY": "heal",
+        "SU_GROOMING": "status",
+        // 喵族三系代表技能（海/陸/空各 2，id 已真表校準；三系歸屬與同系加成表在
+        // job_d query_doram_branch / doram_branch_bonus，
+        // 結算走既有 damage/heal/status 路徑）。
+        "SU_TUNABELLY": "heal",              // 海
+        "SU_BUNCHOFSHRIMP": "status",        // 海
+        "SU_SCAROFTAROU": "damage",          // 陸
+        "SU_LUNATICCARROTBEAT": "damage",    // 陸
+        "SU_SV_STEMSPEAR": "damage", // 空
+        "SU_SV_ROOTTWIST": "status", // 空
+        "SH_HYUN_ROKS_BREEZE": "damage",
+        "SH_BLESSING_OF_MYSTICAL_CREATURES": "status",
+        // 靈魂使者代表技能增補（真 id，見校準表）。
+        "SH_HOGOGONG_STRIKE": "damage",
+        "SH_MARINE_FESTIVAL_OF_KI_SUL": "ground",
+        // 結婚技能：effect "family"，由 map_d 依 social_d
+        // 家庭關係結算召喚（伴侶/子女/父母）與 SP 轉移
+        // （WE_MALE/WE_FEMALE），動作分類見
+        // query_family_effect；無關係/對象離線時 map_d
+        // 拒絕施放，不在此冒充結算。
+        "WE_MALE": "family",
+        "WE_FEMALE": "family",
+        "WE_CALLPARTNER": "family",
+        "WE_CALLBABY": "family",
+        "WE_CALLPARENT": "family",
+        // 特性技能：被動修練形狀，數值結算在 formula_d
+        // trait_effects 以特性配點值計算，技能等級未另加成。
+        "TRAIT_POW": "none",
+        "TRAIT_STA": "none",
+        "TRAIT_WIS": "none",
+        "TRAIT_SPL": "none",
+        "TRAIT_CON": "none",
+        "TRAIT_CRT": "none",
+    ]);
+    skill_id_overrides = ([]);
+    // 校準登錄表（LPC 設定）：SU_/SH_ 代表技能真 id，
+    // 預載 override（來源 rathena）；匯入真表時 add_rows
+    // 以 aegis 名自動對映（見 calibration_report）。
+    // 2026-12-26 真表校準：SU_ 依 rAthena skill_db
+    // 5018..5056 區段、SH_ 依 5433..5448 區段；原自編
+    // 名 SU_SILVERVINE_* 對映真 aegis SU_SV_*，原自創
+    // SH_ 名對映功能相近真技能（微風/祝福/打擊/祭典）。
+    skeleton_skill_ids = ([
+        "SU_PICKYPECK": 5033, "SU_CN_METEOR": 5028,
+        "SU_TUNAPARTY": 5039, "SU_GROOMING": 5049,
+        "SU_TUNABELLY": 5038, "SU_BUNCHOFSHRIMP": 5040,
+        "SU_SCAROFTAROU": 5032, "SU_LUNATICCARROTBEAT": 5036,
+        "SU_SV_STEMSPEAR": 5026,
+        "SU_SV_ROOTTWIST": 5029,
+        "SH_HYUN_ROKS_BREEZE": 5445,
+        "SH_BLESSING_OF_MYSTICAL_CREATURES": 5448,
+        "SH_HOGOGONG_STRIKE": 5437,
+        "SH_MARINE_FESTIVAL_OF_KI_SUL": 5440,
+    ]);
+    calibration_sources = ([]);
+    foreach (mixed aegis in keys(skeleton_skill_ids)) {
+        skill_id_overrides[aegis] = skeleton_skill_ids[aegis];
+        calibration_sources[aegis] = "rathena";
+    }
+    calibration_conflicts = ({});
+    trees = ([]);
+    // 角色以此 demo 組開始，直到 job/point 分配
+    // 經 map_d 接線；之後已學等級如其他技能狀態般
+    // 持久化在角色記錄中。
+    default_skills = ([
+        "NV_BASIC": 1,
+        "SM_BASH": 1,
+        "AL_HEAL": 1,
+        // 骨架 demo 組：一個 Ground 技能，讓 ground-zone 施放
+        // 在 job 技能樹驅動學習前即可到達
+        "AL_PNEUMA": 1,
+    ]);
+    melee_range = 5;
+    ap_pools = ([]);
+    ap_max = 200;
+    active_instances = ([]);
+}
+
+object resource_d() { return load_object("/adm/daemons/resource_d"); }
+
+// 第 1 級的逐級欄位值：scalar、int 清單，或
+// ({ "Level":, "Amount": }) / ({ "Level":, "Time": }) 列的清單。
+int level_value(mixed v) {
+    if (intp(v)) return v;
+    if (arrayp(v) && sizeof(v)) {
+        if (intp(v[0])) return v[0];
+        if (mapp(v[0])) {
+            int n = resource_d()->int_or(v[0], "Amount", 0);
+            if (!n) n = resource_d()->int_or(v[0], "Time", 0);
+            if (!n) n = resource_d()->int_or(v[0], "Area", 0);
+            if (!n) n = resource_d()->int_or(v[0], "Max", 0);
+            if (!n) n = resource_d()->int_or(v[0], "Size", 0);
+            if (!n) n = resource_d()->int_or(v[0], "Count", 0);
+            return n;
+        }
+    }
+    return 0;
+}
+
+// 逐級數值正規化：scalar（全等級同值）/ int 清單（index = 等級-1）/
+// ({ "Level":, "Amount"|"Time"|"Area": }) 清單，一律收成
+// max_level 長的 dense 清單。未定義的等級沿用前一級（rAthena
+// 逐級表只列變化點的寫法），首級未定義時沿用第一個定義值；
+// 完全無定義回全 0 清單。
+mixed *level_list(mixed v, int max_level) {
+    if (max_level < 1) max_level = 1;
+    mapping defined = ([]);
+    if (intp(v)) defined[1] = v;
+    else if (arrayp(v)) {
+        int i;
+        for (i = 0; i < sizeof(v); i++) {
+            if (intp(v[i])) defined[i + 1] = v[i];
+            else if (mapp(v[i])) {
+                int lv = resource_d()->int_or(v[i], "Level", i + 1);
+                int n = resource_d()->int_or(v[i], "Amount", 0);
+                if (!n) n = resource_d()->int_or(v[i], "Time", 0);
+                if (!n) n = resource_d()->int_or(v[i], "Area", 0);
+                // ActiveInstance 的 Max、Unit Range/Layout 的
+                // Size、HitCount 的 Count 同為逐級數值子鍵
+                if (!n) n = resource_d()->int_or(v[i], "Max", 0);
+                if (!n) n = resource_d()->int_or(v[i], "Size", 0);
+                if (!n) n = resource_d()->int_or(v[i], "Count", 0);
+                if (lv >= 1) defined[lv] = n;
+            }
+        }
+    }
+    mixed *out = ({});
+    int cur = 0, have = 0;
+    // 首級未定義：先找第一個定義值當起點
+    if (member_array(1, keys(defined)) < 0 && sizeof(defined)) {
+        int first = 0;
+        foreach (mixed lv in keys(defined))
+            if (!first || lv < first) first = lv;
+        cur = defined[first];
+        have = 1;
+    }
+    int lv;
+    for (lv = 1; lv <= max_level; lv++) {
+        if (member_array(lv, keys(defined)) >= 0) {
+            cur = defined[lv];
+            have = 1;
+        }
+        out += ({ have ? cur : 0 });
+    }
+    return out;
+}
+
+// 逐級清單在指定等級的值（等級 clamp 至清單範圍；舊列無清單
+// 時回備援 scalar）。
+int level_at(mixed *list, int level, int fallback) {
+    if (!arrayp(list) || !sizeof(list)) return fallback;
+    if (level < 1) level = 1;
+    if (level > sizeof(list)) level = sizeof(list);
+    return list[level - 1];
+}
+
+int row_sp_cost(mapping row) {
+    int n = level_value(row["SpCost"]);
+    if (!n && mapp(row["Requires"]))
+        n = level_value(row["Requires"]["SpCost"]);
+    return n;
+}
+
+// Requires 子欄位正規化（消耗條件，map_d 施放前檢查/扣除）：
+//   HpCost 逐級清單；ItemCost [{Item, Amount, Level?}]；
+//   Ammo/AmmoAmount 數量 + AmmoTypes 集合；Equipment 武器類型
+//   集合；State 狀態名。形狀比照 item_d normalize_set 的集合寫法。
+mapping normalize_set(mixed raw) {
+    mapping out = ([]);
+    if (mapp(raw)) {
+        foreach (mixed key in keys(raw))
+            if (raw[key]) out["" + key] = 1;
+    } else if (arrayp(raw)) {
+        foreach (mixed v in raw)
+            if (stringp(v) && v != "") out[v] = 1;
+    } else if (stringp(raw) && raw != "") out[raw] = 1;
+    return out;
+}
+
+mapping normalize_requires(mapping row, int max_level) {
+    object rd = resource_d();
+    mapping req = mapp(row["Requires"]) ? row["Requires"] : ([]);
+    mixed *item_cost = ({});
+    if (arrayp(req["ItemCost"]))
+        foreach (mixed e in req["ItemCost"])
+            if (mapp(e) && e["Item"])
+                item_cost += ({ ([
+                    "item": "" + e["Item"],
+                    "amount": rd->int_or(e, "Amount", 1),
+                    "level": rd->int_or(e, "Level", 0) + 0,
+                ]) });
+    int ammo = rd->int_or(req, "AmmoAmount", 0);
+    if (!ammo && intp(req["Ammo"])) ammo = req["Ammo"];
+    if (!ammo && req["Ammo"]) ammo = 1;   // Ammo: true 形狀
+    return ([
+        "hp_costs": level_list(req["HpCost"], max_level),
+        // ApCost 逐級 AP 消耗（AP 池結算見 spend_ap_for_skill）
+        "ap_costs": level_list(req["ApCost"], max_level),
+        "item_cost": item_cost,
+        "ammo_amount": ammo + 0,
+        "ammo_types": normalize_set(req["AmmoTypes"]),
+        "equipment": normalize_set(req["Equipment"]),
+        "state": rd->str_or(req, "State", ""),
+    ]);
+}
+
+// Unit 地面單位正規化（記錄形狀+查詢，地面格結算在 map_d
+// ground_zones): Id/AlternateId 單位名、Interval tick 毫秒
+// (-1 = 不 tick，rAthena 形狀）、Target 目標類、Layout/Range
+// 逐級 Size 清單、Flag 旗標集合（PathCheck/NoOverlap/
+// NoReiteration 等原名保留）。無 Unit 回 0。
+mapping normalize_unit(mixed raw, int max_level) {
+    if (!mapp(raw)) return 0;
+    object rd = resource_d();
+    return ([
+        "id": rd->str_or(raw, "Id", ""),
+        "alternate_id": rd->str_or(raw, "AlternateId", ""),
+        "interval_ms": rd->int_or(raw, "Interval", 0) + 0,
+        "target": rd->str_or(raw, "Target", "All"),
+        "layouts": level_list(raw["Layout"], max_level),
+        "ranges": level_list(raw["Range"], max_level),
+        "flags": normalize_set(raw["Flag"]),
+    ]);
+}
+
+// NoNearNPC 正規化：Type 集合（WarpPortal 等）+
+// AdditionalRange 格數。無此欄回 0（不限制）。
+mapping normalize_no_near_npc(mixed raw) {
+    if (!mapp(raw)) return 0;
+    return ([
+        "types": normalize_set(raw["Type"]),
+        "additional_range":
+            resource_d()->int_or(raw, "AdditionalRange", 0) + 0,
+    ]);
+}
+
+mapping normalize(mapping row) {
+    object rd = resource_d();
+    int range = intp(row["Range"]) ? row["Range"]
+        : level_value(row["Range"]);   // 逐級 Range 取第 1 級
+    int max_level = rd->int_or(row, "MaxLevel", 1);
+    if (max_level < 1) max_level = 1;
+    mapping req = mapp(row["Requires"]) ? row["Requires"] : ([]);
+    mixed sp_raw = member_array("SpCost", keys(row)) >= 0
+        ? row["SpCost"] : req["SpCost"];
+    mixed *cast_list = level_list(row["CastTime"], max_level);
+    mixed *fixed_list = level_list(row["FixedCastTime"], max_level);
+    mixed *cast_total = ({});
+    int i;
+    for (i = 0; i < max_level; i++)
+        cast_total += ({ cast_list[i] + fixed_list[i] });
+    // HitCount 負值為 rAthena「多段但合併顯示」寫法，段數取絕對值
+    mixed *hit_list = level_list(row["HitCount"], max_level);
+    for (i = 0; i < sizeof(hit_list); i++)
+        if (hit_list[i] < 0) hit_list[i] = -hit_list[i];
+    return ([
+        "id": rd->int_or(row, "Id", 0),
+        "name": rd->str_or(row, "Name", ""),
+        "description": rd->str_or(row, "Description", ""),
+        "max_level": max_level,
+        "type": rd->str_or(row, "Type", "None"),
+        "target_type": rd->str_or(row, "TargetType", "Passive"),
+        // +0：儲存的 LPC 0 讀回為 undefined，封包
+        // 編碼會回報為缺失欄位
+        "sp_cost": row_sp_cost(row) + 0,
+        "range": range > 0 ? range : melee_range,
+        "cast_time_ms": level_value(row["CastTime"]) +
+                        level_value(row["FixedCastTime"]) + 0,
+        "cooldown_ms": level_value(row["Cooldown"]) + 0,
+        "after_cast_delay_ms": level_value(row["AfterCastActDelay"]) + 0,
+        "splash_area": level_value(row["SplashArea"]) + 0,
+        // 目標/自身格周圍以格計的半範圍（rAthena
+        // SplashArea Area）；同值，結算端名稱
+        "splash_range": level_value(row["SplashArea"]) + 0,
+        "duration_ms": level_value(row["Duration1"]) + 0,
+        "duration2_ms": level_value(row["Duration2"]) + 0,
+        // 逐級數值（index = 等級-1）；scalar 欄位為第 1 級值
+        "sp_costs": level_list(sp_raw, max_level),
+        "cast_times": cast_total,
+        "cooldowns": level_list(row["Cooldown"], max_level),
+        "after_cast_delays":
+            level_list(row["AfterCastActDelay"], max_level),
+        "splash_areas": level_list(row["SplashArea"], max_level),
+        "durations": level_list(row["Duration1"], max_level),
+        "duration2s": level_list(row["Duration2"], max_level),
+        "ranges": level_list(row["Range"], max_level),
+        // Element 傷害屬性 / HitCount 命中段數 / Knockback 擊退格 /
+        // CastCancel 是否可被打斷（保留查詢；結算見 map_d damage_area）
+        "element": rd->str_or(row, "Element", "Neutral"),
+        "hit_counts": hit_list,
+        "knockback": rd->int_or(row, "Knockback", 0) + 0,
+        "cast_cancel": member_array("CastCancel", keys(row)) >= 0
+            ? (row["CastCancel"] ? 1 : 0) : 1,
+        // 詠唱拆段逐級清單（map_d cast_split_ms 直接消費：
+        // 變動段套 DEX/裝備縮短、固定段只套固定池）
+        "variable_cast_times": cast_list,
+        "fixed_cast_times": fixed_list,
+        "variable_cast_ms": level_value(row["CastTime"]) + 0,
+        "fixed_cast_ms": level_value(row["FixedCastTime"]) + 0,
+        // DamageFlags 傷害旗標集合（NoDamage/Splash/
+        // IgnoreFlee/Critical/IgnoreDefense/IgnoreElement/
+        // IgnoreAtkCard/IgnoreDefCard/IgnoreLongCard/
+        // SimpleDefense/SplashSplit；他表 NoCrit/NoEmpAtk
+        // 亦原樣保留）——結算形狀見 apply_damage_flags
+        "damage_flags": normalize_set(row["DamageFlags"]),
+        // Unit 地面單位（記錄+查詢，見 normalize_unit）
+        "unit": normalize_unit(row["Unit"], max_level),
+        // CopyFlags 抄襲旗標：Skill 子集（Plagiarism/
+        // Reproduce）+ RemoveRequirement 子集
+        "copy_flags": normalize_set(mapp(row["CopyFlags"])
+            ? row["CopyFlags"]["Skill"] : 0),
+        "copy_remove_requirements":
+            normalize_set(mapp(row["CopyFlags"])
+                ? row["CopyFlags"]["RemoveRequirement"] : 0),
+        // GiveAp 逐級 AP 給予（scalar 為第 1 級值）
+        "give_ap": level_value(row["GiveAp"]) + 0,
+        "give_aps": level_list(row["GiveAp"], max_level),
+        // ActiveInstance 逐級同時存在上限（0 = 不限制）
+        "active_instance": level_value(row["ActiveInstance"]) + 0,
+        "active_instances":
+            level_list(row["ActiveInstance"], max_level),
+        // CastTimeFlags/CastDelayFlags 詠唱/延遲旗標集合
+        // (IgnoreDex/IgnoreStatus/IgnoreItemBonus)
+        "cast_time_flags": normalize_set(row["CastTimeFlags"]),
+        "cast_delay_flags": normalize_set(row["CastDelayFlags"]),
+        // AfterCastWalkDelay 施放後不可移動毫秒（逐級）
+        "after_cast_walk_delay_ms":
+            level_value(row["AfterCastWalkDelay"]) + 0,
+        "after_cast_walk_delays":
+            level_list(row["AfterCastWalkDelay"], max_level),
+        // NoNearNPC（0 = 不限制）/ CastDefenseReduction %
+        "no_near_npc": normalize_no_near_npc(row["NoNearNPC"]),
+        "cast_defense_reduction":
+            resource_d()->int_or(row, "CastDefenseReduction", 0) + 0,
+        "requires": normalize_requires(row, max_level),
+    ]);
+}
+
+// ---- 逐級查詢（map_d 施放結算用）------------------------------------
+// 等級 clamp 至 1..MaxLevel；舊存列（無逐級清單）退回 scalar。
+
+int query_sp_cost_at(mapping def, int level) {
+    return def ? level_at(def["sp_costs"], level, def["sp_cost"]) : 0;
+}
+int query_cast_time_at(mapping def, int level) {
+    return def ? level_at(def["cast_times"], level,
+                          def["cast_time_ms"]) : 0;
+}
+int query_cooldown_at(mapping def, int level) {
+    if (!def) return 0;
+    int cd = level_at(def["cooldowns"], level, def["cooldown_ms"]);
+    int delay = level_at(def["after_cast_delays"], level,
+                         def["after_cast_delay_ms"]);
+    return cd > delay ? cd : delay;
+}
+int query_splash_at(mapping def, int level) {
+    return def ? level_at(def["splash_areas"], level,
+                          def["splash_range"]) : 0;
+}
+int query_duration_at(mapping def, int level) {
+    return def ? level_at(def["durations"], level,
+                          def["duration_ms"]) : 0;
+}
+int query_range_at(mapping def, int level) {
+    if (!def) return 0;
+    int r = level_at(def["ranges"], level, 0);
+    return r > 0 ? r : def["range"];
+}
+int query_hit_count_at(mapping def, int level) {
+    int n = def ? level_at(def["hit_counts"], level, 1) : 1;
+    return n > 0 ? n : 1;
+}
+int query_hp_cost_at(mapping def, int level) {
+    if (!def || !mapp(def["requires"])) return 0;
+    return level_at(def["requires"]["hp_costs"], level, 0);
+}
+int query_ap_cost_at(mapping def, int level) {
+    if (!def || !mapp(def["requires"])) return 0;
+    return level_at(def["requires"]["ap_costs"], level, 0);
+}
+int query_after_cast_delay_at(mapping def, int level) {
+    return def ? level_at(def["after_cast_delays"], level,
+                          def["after_cast_delay_ms"]) : 0;
+}
+int query_after_cast_walk_delay_at(mapping def, int level) {
+    return def ? level_at(def["after_cast_walk_delays"], level,
+                          def["after_cast_walk_delay_ms"]) : 0;
+}
+// 施放後經過 elapsed_ms 是否可移動（AfterCastWalkDelay 閘門）
+int can_walk_after_cast(mapping def, int level, int elapsed_ms) {
+    return elapsed_ms >= query_after_cast_walk_delay_at(def, level)
+        ? 1 : 0;
+}
+int query_give_ap_at(mapping def, int level) {
+    return def ? level_at(def["give_aps"], level,
+                          def["give_ap"]) : 0;
+}
+int query_active_instance_at(mapping def, int level) {
+    return def ? level_at(def["active_instances"], level,
+                          def["active_instance"]) : 0;
+}
+
+// ---- DamageFlags 傷害旗標結算形狀 -----------------------------------
+// query_damage_flag 查單一旗標（原名，如 "NoDamage"）；
+// damage_flag_shape 收成結算用布林形狀；apply_damage_flags
+// 把旗標套到一筆傷害結算輸入並回調整後形狀（真結算，
+// map_d damage_area 呼叫端接線前亦可獨立驗證）：
+//   輸入 ctx: damage / crit_chance / hit_rate / defense /
+//     element_factor_pct（屬性倍率%，100 = 等倍）/
+//     atk_card_pct（卡片增傷%）/ def_card_pct（卡片減傷%）/
+//     emp_atk_pct（賦予攻擊%）/ target_count
+//   NoDamage -> damage 0；NoCrit -> crit_chance 0（Critical
+//     旗標只標 crit_allowed，不在此改既有暴擊平衡）；
+//     NoEmpAtk -> emp_atk_pct 0；IgnoreFlee -> hit_rate 100;
+//     IgnoreDefense -> defense 0；IgnoreElement ->
+//     element_factor_pct 100；IgnoreAtkCard -> atk_card_pct 0;
+//     IgnoreDefCard -> def_card_pct 0；SplashSplit ->
+//     damage 除以 target_count（至少 1，NoDamage 除外）；
+//     Splash/SimpleDefense/IgnoreLongCard 以布林帶出供
+//     呼叫端分流（範圍/簡易防禦/遠程卡片結算在呼叫端）。
+int query_damage_flag(mapping def, string flag) {
+    return def && mapp(def["damage_flags"]) &&
+        def["damage_flags"][flag] ? 1 : 0;
+}
+mapping damage_flag_shape(mapping def) {
+    return ([
+        "no_damage": query_damage_flag(def, "NoDamage"),
+        "splash": query_damage_flag(def, "Splash"),
+        "splash_split": query_damage_flag(def, "SplashSplit"),
+        "ignore_flee": query_damage_flag(def, "IgnoreFlee"),
+        "crit_allowed": query_damage_flag(def, "Critical"),
+        "no_crit": query_damage_flag(def, "NoCrit"),
+        "no_emp_atk": query_damage_flag(def, "NoEmpAtk"),
+        "ignore_defense": query_damage_flag(def, "IgnoreDefense"),
+        "ignore_element": query_damage_flag(def, "IgnoreElement"),
+        "ignore_atk_card": query_damage_flag(def, "IgnoreAtkCard"),
+        "ignore_def_card": query_damage_flag(def, "IgnoreDefCard"),
+        "ignore_long_card":
+            query_damage_flag(def, "IgnoreLongCard"),
+        "simple_defense": query_damage_flag(def, "SimpleDefense"),
+    ]);
+}
+mapping apply_damage_flags(mapping def, mapping ctx) {
+    mapping shape = damage_flag_shape(def);
+    mapping out = ([
+        "damage": ctx && intp(ctx["damage"]) ? ctx["damage"] : 0,
+        "crit_chance": ctx && intp(ctx["crit_chance"])
+            ? ctx["crit_chance"] : 0,
+        "hit_rate": ctx && intp(ctx["hit_rate"])
+            ? ctx["hit_rate"] : 100,
+        "defense": ctx && intp(ctx["defense"]) ? ctx["defense"] : 0,
+        "element_factor_pct": ctx &&
+            intp(ctx["element_factor_pct"])
+            ? ctx["element_factor_pct"] : 100,
+        "atk_card_pct": ctx && intp(ctx["atk_card_pct"])
+            ? ctx["atk_card_pct"] : 0,
+        "def_card_pct": ctx && intp(ctx["def_card_pct"])
+            ? ctx["def_card_pct"] : 0,
+        "emp_atk_pct": ctx && intp(ctx["emp_atk_pct"])
+            ? ctx["emp_atk_pct"] : 0,
+        "target_count": ctx && intp(ctx["target_count"]) &&
+            ctx["target_count"] > 0 ? ctx["target_count"] : 1,
+    ]);
+    foreach (mixed k in keys(shape)) out[k] = shape[k];
+    if (shape["no_crit"]) out["crit_chance"] = 0;
+    if (shape["no_emp_atk"]) out["emp_atk_pct"] = 0;
+    if (shape["ignore_flee"]) out["hit_rate"] = 100;
+    if (shape["ignore_defense"]) out["defense"] = 0;
+    if (shape["ignore_element"]) out["element_factor_pct"] = 100;
+    if (shape["ignore_atk_card"]) out["atk_card_pct"] = 0;
+    if (shape["ignore_def_card"]) out["def_card_pct"] = 0;
+    if (shape["splash_split"] && out["target_count"] > 1 &&
+        out["damage"] > 0) {
+        out["damage"] = out["damage"] / out["target_count"];
+        if (out["damage"] < 1) out["damage"] = 1;
+    }
+    if (shape["no_damage"]) out["damage"] = 0;
+    return out;
+}
+
+// ---- Unit 地面單位查詢（記錄形狀）-----------------------------------
+// 地面格的放置/tick 結算在 map_d ground_zones；此處提供
+// 單位 id/間隔/目標/逐級範圍/旗標查詢供其接線。interval
+// -1 = 不 tick（rAthena 形狀，query_unit_tick_ms 原樣回）。
+mapping query_unit(mapping def) {
+    return def && mapp(def["unit"]) ? def["unit"] : 0;
+}
+string query_unit_id(mapping def) {
+    mapping unit = query_unit(def);
+    return unit ? unit["id"] : "";
+}
+int query_unit_tick_ms(mapping def) {
+    mapping unit = query_unit(def);
+    return unit ? unit["interval_ms"] : 0;
+}
+int query_unit_flag(mapping def, string flag) {
+    mapping unit = query_unit(def);
+    return unit && mapp(unit["flags"]) && unit["flags"][flag]
+        ? 1 : 0;
+}
+int query_unit_range_at(mapping def, int level) {
+    mapping unit = query_unit(def);
+    return unit ? level_at(unit["ranges"], level, 0) : 0;
+}
+int query_unit_layout_at(mapping def, int level) {
+    mapping unit = query_unit(def);
+    return unit ? level_at(unit["layouts"], level, 0) : 0;
+}
+
+// ---- CopyFlags 抄襲旗標 ----------------------------------------------
+// kind 為 "Plagiarism"（抄襲）/"Reproduce"（複製）；
+// can_copy_skill 為抄襲結算閘門（未登錄旗標 = 不可抄）。
+int query_copy_flag(mapping def, string kind) {
+    return def && mapp(def["copy_flags"]) &&
+        def["copy_flags"][kind] ? 1 : 0;
+}
+int can_copy_skill(mapping def, string kind) {
+    return query_copy_flag(def, kind);
+}
+mapping query_copy_flags(mapping def) {
+    mapping out = ([]);
+    if (def && mapp(def["copy_flags"]))
+        foreach (mixed k in keys(def["copy_flags"]))
+            out[k] = def["copy_flags"][k];
+    return out;
+}
+
+// ---- AP 池（GiveAp 給予 / ApCost 消耗，真結算）-----------------------
+// 池以 char_id 為鍵存本 daemon（持久化形狀 query_ap_pool /
+// load_ap_pool 純資料 mapping，供 char 存檔接線）。上限
+// ap_max 為 LPC 設定（預設 200）。
+void ensure_ap_pool() { if (!mapp(ap_pools)) ap_pools = ([]); }
+int query_ap_max() { return ap_max > 0 ? ap_max : 200; }
+void set_ap_max(int n) { if (n > 0) ap_max = n; }
+int query_ap(int char_id) {
+    ensure_ap_pool();
+    return ap_pools[char_id] ? ap_pools[char_id] : 0;
+}
+int set_ap(int char_id, int amount) {
+    ensure_ap_pool();
+    if (amount < 0) amount = 0;
+    if (amount > query_ap_max()) amount = query_ap_max();
+    ap_pools[char_id] = amount + 0;
+    return amount;
+}
+// 給予 AP（clamp 上限），回實際入池量
+int add_ap(int char_id, int amount) {
+    if (amount <= 0) return 0;
+    int before = query_ap(char_id);
+    return set_ap(char_id, before + amount) - before;
+}
+// 施放成功給予該技能 GiveAp，回實際入池量
+int give_ap_to(int char_id, mapping def, int level) {
+    return add_ap(char_id, query_give_ap_at(def, level));
+}
+// 消耗 AP：足額才扣並回 1，不足回 0 且不扣
+int spend_ap(int char_id, int amount) {
+    if (amount <= 0) return 1;
+    int cur = query_ap(char_id);
+    if (cur < amount) return 0;
+    set_ap(char_id, cur - amount);
+    return 1;
+}
+int spend_ap_for_skill(int char_id, mapping def, int level) {
+    return spend_ap(char_id, query_ap_cost_at(def, level));
+}
+void clear_ap(int char_id) {
+    ensure_ap_pool();
+    map_delete(ap_pools, char_id);
+}
+mapping query_ap_pool() {
+    ensure_ap_pool();
+    mapping out = ([]);
+    foreach (mixed k in keys(ap_pools)) out[k] = ap_pools[k];
+    return out;
+}
+void load_ap_pool(mapping pool) {
+    ap_pools = ([]);
+    if (mapp(pool))
+        foreach (mixed k in keys(pool))
+            if (intp(k) && intp(pool[k])) set_ap(k, pool[k]);
+}
+
+// ---- ActiveInstance 同時存在上限登記表（真結算）----------------------
+// 以 "char_id:aegis" 登記地面實例數；上限 0 = 不限制。
+// register 回 1 登記成功、0 已達上限（呼叫端應拒絕放置
+// 或移除最舊實例後再登記，策略在呼叫端）。
+void ensure_active_instances() {
+    if (!mapp(active_instances)) active_instances = ([]);
+}
+string active_instance_key(int char_id, mapping def) {
+    return char_id + ":" + (def ? def["name"] : "");
+}
+int query_active_instance_count(int char_id, mapping def) {
+    ensure_active_instances();
+    string key = active_instance_key(char_id, def);
+    return active_instances[key] ? active_instances[key] : 0;
+}
+int can_place_active_instance(int char_id, mapping def, int level) {
+    int cap = query_active_instance_at(def, level);
+    if (cap <= 0) return 1;
+    return query_active_instance_count(char_id, def) < cap ? 1 : 0;
+}
+int register_active_instance(int char_id, mapping def, int level) {
+    if (!can_place_active_instance(char_id, def, level)) return 0;
+    ensure_active_instances();
+    string key = active_instance_key(char_id, def);
+    active_instances[key] =
+        query_active_instance_count(char_id, def) + 1;
+    return 1;
+}
+int unregister_active_instance(int char_id, mapping def) {
+    ensure_active_instances();
+    string key = active_instance_key(char_id, def);
+    int cur = query_active_instance_count(char_id, def);
+    if (cur <= 0) return 0;
+    if (cur == 1) map_delete(active_instances, key);
+    else active_instances[key] = cur - 1;
+    return 1;
+}
+void clear_active_instances(int char_id) {
+    ensure_active_instances();
+    string prefix = char_id + ":";
+    foreach (mixed k in keys(active_instances))
+        if (stringp(k) && strlen(k) >= strlen(prefix) &&
+            k[0..strlen(prefix) - 1] == prefix)
+            map_delete(active_instances, k);
+}
+
+// ---- CastTimeFlags/CastDelayFlags 詠唱/延遲旗標結算 ------------------
+// 呼叫端傳入三路縮短百分比（DEX 折算/狀態/裝備道具）；
+// IgnoreDex/IgnoreStatus/IgnoreItemBonus 旗標使該路不生效，
+// 總縮短 clamp 0..100 後套到逐級詠唱/施放後延遲毫秒。
+int query_cast_time_flag(mapping def, string flag) {
+    return def && mapp(def["cast_time_flags"]) &&
+        def["cast_time_flags"][flag] ? 1 : 0;
+}
+int query_cast_delay_flag(mapping def, string flag) {
+    return def && mapp(def["cast_delay_flags"]) &&
+        def["cast_delay_flags"][flag] ? 1 : 0;
+}
+int flag_adjusted_ms(int base_ms, mapping flags, int dex_pct,
+                     int status_pct, int item_pct) {
+    if (base_ms <= 0) return 0;
+    int pct = 0;
+    if (!mapp(flags) || !flags["IgnoreDex"]) pct += dex_pct;
+    if (!mapp(flags) || !flags["IgnoreStatus"]) pct += status_pct;
+    if (!mapp(flags) || !flags["IgnoreItemBonus"]) pct += item_pct;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return base_ms * (100 - pct) / 100;
+}
+int adjust_cast_time_ms(mapping def, int level, int dex_pct,
+                        int status_pct, int item_pct) {
+    return flag_adjusted_ms(query_cast_time_at(def, level),
+        def ? def["cast_time_flags"] : 0,
+        dex_pct, status_pct, item_pct);
+}
+int adjust_cast_delay_ms(mapping def, int level, int dex_pct,
+                         int status_pct, int item_pct) {
+    return flag_adjusted_ms(query_after_cast_delay_at(def, level),
+        def ? def["cast_delay_flags"] : 0,
+        dex_pct, status_pct, item_pct);
+}
+
+// ---- NoNearNPC / CastDefenseReduction --------------------------------
+// can_cast_near_npc: npc_type 為附近 NPC 類型（如
+// "WarpPortal")、distance_cells 為距離格數。無 NoNearNPC
+// 或類型不符回 1；類型相符且距離 <= AdditionalRange
+// （缺值時 LPC 設定預設相鄰 1 格）回 0 拒絕。
+mapping query_no_near_npc(mapping def) {
+    return def && mapp(def["no_near_npc"]) ? def["no_near_npc"] : 0;
+}
+int can_cast_near_npc(mapping def, string npc_type,
+                      int distance_cells) {
+    mapping rule = query_no_near_npc(def);
+    if (!rule || !mapp(rule["types"]) || !rule["types"][npc_type])
+        return 1;
+    int range = rule["additional_range"] > 0
+        ? rule["additional_range"] : 1;
+    return distance_cells > range ? 1 : 0;
+}
+// 詠唱中防禦折減：defense 依 CastDefenseReduction% 折減
+int query_cast_defense_reduction(mapping def) {
+    return def && intp(def["cast_defense_reduction"])
+        ? def["cast_defense_reduction"] : 0;
+}
+int apply_cast_defense(mapping def, int defense) {
+    int pct = query_cast_defense_reduction(def);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (defense <= 0) return 0;
+    return defense * (100 - pct) / 100;
+}
+
+// 屬性相剋倍率（百分比）：10 屬性 x 4 級完整表在
+// formula_d（本遊戲 LPC 資料，rAthena 形狀近似，見
+// docs/FORMULAS.md）；此處保留查詢入口供 map_d/測試，
+// 普攻武器屬性與技能屬性共用同一張表。
+int element_factor(string atk_ele, string def_ele, int def_level) {
+    return load_object("/adm/daemons/formula_d")
+        ->element_factor(atk_ele, def_ele, def_level);
+}
+
+// 校準衝突紀錄（同 aegis/id/對象/原因不重複記）：匯入或
+// override 撞到已被其他 aegis 佔用的 id 時記錄而非靜默
+// 覆寫，calibration_report 彙總供人工核對真表。
+void record_calibration_conflict(string aegis, int id,
+                                 string other, string reason) {
+    foreach (mixed c in calibration_conflicts)
+        if (c["aegis"] == aegis && c["id"] == id &&
+            c["other_aegis"] == other && c["reason"] == reason)
+            return;
+    calibration_conflicts += ({ ([
+        "aegis": aegis ? aegis : "", "id": id,
+        "other_aegis": other ? other : "", "reason": reason ]) });
+}
+
+int add_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows) {
+        if (!mapp(row)) continue;
+        mapping skill = normalize(row);
+        if (!skill["id"]) continue;
+        string name = skill["name"];
+        int row_id = skill["id"];
+        // 生效 id：已登記 override（真表 id）優先；骨架
+        // 技能匯入列帶非骨架 id 時視為真表列，自動以
+        // aegis 名對映登記 override（來源 "import"），
+        // 之後重載 sample 骨架列也不會把 id 打回骨架序號。
+        int effective = name != "" && skill_id_overrides[name]
+            ? skill_id_overrides[name] : row_id;
+        // 骨架技能匯入列帶非登錄 id：視為真表列更新
+        // 校準（預載 rathena override 亦可被匯入列覆寫）
+        if (name != "" && skeleton_skill_ids[name] &&
+            row_id != skeleton_skill_ids[name])
+            effective = row_id;
+        // 衝突偵測：生效 id 已被其他 aegis 佔用時整列
+        // 跳過並記錄，不靜默覆寫既有定義（真表 id 重複
+        // 或 override 填錯時保留舊定義待人工核對）。
+        mapping occupant = by_id[effective];
+        if (occupant && occupant["name"] != name) {
+            record_calibration_conflict(name, effective,
+                occupant["name"], "id_occupied");
+            continue;
+        }
+        if (name != "" && skeleton_skill_ids[name] &&
+            row_id != skeleton_skill_ids[name]) {
+            skill_id_overrides[name] = row_id;
+            calibration_sources[name] = "import";
+        }
+        skill["id"] = effective;
+        // 同 aegis 先前掛在其他 id（骨架序號或舊 override）：
+        // 移除舊索引，避免 query_skill(舊 id) 查到過期定義。
+        mapping prev = name != "" ? by_name[name] : 0;
+        if (prev && prev["id"] != effective &&
+            by_id[prev["id"]] == prev)
+            map_delete(by_id, prev["id"]);
+        by_id[effective] = skill;
+        if (name != "") by_name[name] = skill;
+        n++;
+    }
+    return n;
+}
+
+int load_yaml(string path) {
+    mapping doc = resource_d()->parse_db_yaml_file(path);
+    if (!doc) { write("[skill_d] missing " + path + "\n"); return 0; }
+    return add_rows(doc["body"]);
+}
+
+// ---- Hercules .conf 形狀（雙相容第二輸入）--------------------------
+// translate_conf 把 Hercules skill_db.conf 一列翻成 rAthena
+// YAML 形狀餵同一 normalize()：SkillType 集合 -> TargetType、
+// AttackType -> Type、Requirements/SPCost（Lv group）->
+// Requires/SpCost 逐級、CoolDown/SplashRange/NumberOfHits/
+// KnockBackTiles/InterruptCast 改名、SkillData1/2 ->
+// Duration1/2（多數技能的持續時間欄，近似見文件）。
+// 未對映：SkillInfo/DamageType/StatusChange/SpiritSphereCost/
+// ZenyCost 等消耗子集；conf 列若已帶 rAthena 形狀的
+// DamageFlags/Unit/CopyFlags/GiveAp/ActiveInstance/
+// CastTimeFlags/CastDelayFlags/AfterCastWalkDelay/NoNearNPC/
+// CastDefenseReduction 則原樣透傳同一 normalize()。
+mixed conf_level(mixed v) {
+    // scalar 或 { Lv1: .. } group -> level_list 吃的形狀
+    return resource_d()->level_group(v);
+}
+
+mixed conf_cast(mixed v) {
+    // FixedCastTime -1 = 無固定詠唱，clamp 至 0
+    if (intp(v)) return v < 0 ? 0 : v;
+    if (mapp(v)) {
+        mapping out = ([]);
+        foreach (mixed k in keys(v))
+            out[k] = intp(v[k]) && v[k] < 0 ? 0 : v[k];
+        return resource_d()->level_group(out);
+    }
+    return v;
+}
+
+mapping translate_conf(mapping row) {
+    mapping out = ([]);
+    foreach (mixed k in ({ "Id", "Name", "Description",
+            "MaxLevel" }))
+        if (member_array(k, keys(row)) >= 0) out[k] = row[k];
+    if (stringp(row["AttackType"])) out["Type"] = row["AttackType"];
+    if (mapp(row["SkillType"])) {
+        mapping st = row["SkillType"];
+        // 優先序：Place/Trap 地面類 > Enemy > Friend > Self；
+        // 無 SkillType 或全 false = Passive（normalize 預設）
+        if (st["Place"]) out["TargetType"] = "Ground";
+        else if (st["Trap"]) out["TargetType"] = "Trap";
+        else if (st["Enemy"]) out["TargetType"] = "Attack";
+        else if (st["Friend"]) out["TargetType"] = "Support";
+        else if (st["Self"]) out["TargetType"] = "Self";
+    }
+    if (stringp(row["Element"])) {
+        string e = row["Element"];
+        if (strlen(e) > 4 && e[0..3] == "Ele_") e = e[4..];
+        out["Element"] = e;
+    }
+    if (member_array("Range", keys(row)) >= 0)
+        out["Range"] = conf_level(row["Range"]);
+    if (member_array("CastTime", keys(row)) >= 0)
+        out["CastTime"] = conf_cast(row["CastTime"]);
+    if (member_array("FixedCastTime", keys(row)) >= 0)
+        out["FixedCastTime"] = conf_cast(row["FixedCastTime"]);
+    if (member_array("AfterCastActDelay", keys(row)) >= 0)
+        out["AfterCastActDelay"] = conf_level(row["AfterCastActDelay"]);
+    if (member_array("CoolDown", keys(row)) >= 0)
+        out["Cooldown"] = conf_level(row["CoolDown"]);
+    if (member_array("SplashRange", keys(row)) >= 0)
+        out["SplashArea"] = conf_level(row["SplashRange"]);
+    if (member_array("NumberOfHits", keys(row)) >= 0)
+        out["HitCount"] = conf_level(row["NumberOfHits"]);
+    if (intp(row["KnockBackTiles"]))
+        out["Knockback"] = row["KnockBackTiles"];
+    if (member_array("InterruptCast", keys(row)) >= 0)
+        out["CastCancel"] = row["InterruptCast"] ? 1 : 0;
+    if (member_array("SkillData1", keys(row)) >= 0)
+        out["Duration1"] = conf_level(row["SkillData1"]);
+    if (member_array("SkillData2", keys(row)) >= 0)
+        out["Duration2"] = conf_level(row["SkillData2"]);
+    foreach (mixed k in ({ "DamageFlags", "Unit", "CopyFlags",
+            "CastTimeFlags", "CastDelayFlags", "NoNearNPC",
+            "CastDefenseReduction" }))
+        if (member_array(k, keys(row)) >= 0) out[k] = row[k];
+    foreach (mixed k in ({ "GiveAp", "ActiveInstance",
+            "AfterCastWalkDelay" }))
+        if (member_array(k, keys(row)) >= 0)
+            out[k] = conf_level(row[k]);
+    if (mapp(row["Requirements"])) {
+        mapping req = row["Requirements"];
+        mapping rout = ([]);
+        if (member_array("SPCost", keys(req)) >= 0)
+            rout["SpCost"] = conf_level(req["SPCost"]);
+        if (member_array("HPCost", keys(req)) >= 0)
+            rout["HpCost"] = conf_level(req["HPCost"]);
+        if (mapp(req["Items"])) {
+            mixed *cost = ({});
+            foreach (mixed item in keys(req["Items"])) {
+                if (item == "Any") continue;   // 任一即可，近似丟棄
+                cost += ({ ([ "Item": item,
+                    "Amount": intp(req["Items"][item])
+                        ? req["Items"][item] : 1 ]) });
+            }
+            if (sizeof(cost)) rout["ItemCost"] = cost;
+        }
+        if (intp(req["AmmoAmount"]))
+            rout["AmmoAmount"] = req["AmmoAmount"];
+        if (mapp(req["AmmoTypes"])) {
+            mapping ammo = ([]);
+            foreach (mixed k in keys(req["AmmoTypes"]))
+                if (req["AmmoTypes"][k]) {
+                    string a = k;
+                    if (strlen(a) > 2 && a[0..1] == "A_") a = a[2..];
+                    ammo[upper_case(a[0..0]) +
+                         lower_case(a[1..])] = 1;
+                }
+            if (sizeof(ammo)) rout["AmmoTypes"] = ammo;
+        }
+        if (mapp(req["WeaponTypes"])) {
+            // Hercules 複數名 -> item_d sub_type 名（Equipment
+            // 結算以 sub_type 比對）；NoWeapon 不限制，丟棄
+            mapping wmap = ([ "Daggers": "Dagger",
+                "1HSwords": "1hSword", "2HSwords": "2hSword",
+                "1HSpears": "1hSpear", "2HSpears": "2hSpear",
+                "1HAxes": "1hAxe", "2HAxes": "2hAxe",
+                "Maces": "Mace", "2HMaces": "2hMace",
+                "Staves": "Staff", "2HStaves": "2hStaff",
+                "Bows": "Bow", "Knuckles": "Knuckle",
+                "Instruments": "Musical", "Whips": "Whip",
+                "Books": "Book", "Katars": "Katar",
+                "Revolvers": "Revolver", "Rifles": "Rifle",
+                "GatlingGuns": "Gatling", "Shotguns": "Shotgun",
+                "GrenadeLaunchers": "Grenade",
+                "FuumaShurikens": "Huuma" ]);
+            mapping equip = ([]);
+            foreach (mixed k in keys(req["WeaponTypes"]))
+                if (req["WeaponTypes"][k] && wmap[k])
+                    equip[wmap[k]] = 1;
+            if (sizeof(equip)) rout["Equipment"] = equip;
+        }
+        if (stringp(req["State"])) rout["State"] = req["State"];
+        if (sizeof(rout)) out["Requires"] = rout;
+    }
+    return out;
+}
+
+// 載入 Hercules skill_db.conf（root skill_db），與 load_yaml
+// 並存：同 id 後載覆寫。
+int load_conf_rows(mixed *rows) {
+    int n = 0;
+    foreach (mixed row in rows)
+        if (mapp(row)) n += add_rows(({ translate_conf(row) }));
+    return n;
+}
+
+int load_conf(string path) {
+    mixed *rows = resource_d()->parse_conf_db_file(path, "skill_db");
+    if (!rows) { write("[skill_d] missing " + path + "\n"); return 0; }
+    return load_conf_rows(rows);
+}
+
+mapping query_skill(int id) { return by_id[id]; }
+mapping query_by_name(string name) { return by_name[name]; }
+
+// ---- 技能 id 校準（骨架序號 -> 真 skill_db id）--------------------
+// SU_/SH_ 代表技能已校準真 id（見登錄表）；override
+// 機制保留供匯入真 skill_db 時對映：
+// 真表列本身帶真 id，add_rows 以列 id 建索引、query_skill
+// 依 id 查表本就以真 id 為準（後載同 aegis 覆寫 by_name）；
+// 本 override 供「先載 sample、後知真 id」或匯入前預登記
+// 的形狀：set 後既有定義即改掛真 id（舊骨架 id 索引移除），
+// 之後 add_rows 載入同 aegis 列亦以 override id 建索引；
+// 匯入真表列時 add_rows 亦自動登記（來源 "import"）。
+// 衝突偵測：目標 id 已被其他 aegis 的定義或 override
+// 佔用時回 0 且不更動現況，衝突記入 calibration_conflicts
+// 待人工核對（不靜默覆寫）。回 1 成功、0 不合法/衝突。
+// id <= 0 清除 override 登記（不回滾已改掛的索引，誠實
+// 形狀；要還原骨架序號先 set 回骨架 id 再清除）。
+int set_skill_id_override(string aegis, int id) {
+    if (!aegis || aegis == "") return 0;
+    if (id <= 0) {
+        map_delete(skill_id_overrides, aegis);
+        map_delete(calibration_sources, aegis);
+        return 1;
+    }
+    mapping occupant = by_id[id];
+    if (occupant && occupant["name"] != aegis) {
+        record_calibration_conflict(aegis, id,
+            occupant["name"], "id_occupied");
+        return 0;
+    }
+    foreach (mixed other in keys(skill_id_overrides))
+        if (other != aegis && skill_id_overrides[other] == id) {
+            record_calibration_conflict(aegis, id, other,
+                "override_duplicate");
+            return 0;
+        }
+    skill_id_overrides[aegis] = id;
+    if (!calibration_sources[aegis])
+        calibration_sources[aegis] = "manual";
+    mapping def = by_name[aegis];
+    if (def && def["id"] != id) {
+        if (by_id[def["id"]] == def) map_delete(by_id, def["id"]);
+        def["id"] = id;
+        by_id[id] = def;
+    }
+    return 1;
+}
+int query_skill_id_override(string aegis) {
+    return aegis && skill_id_overrides[aegis]
+        ? skill_id_overrides[aegis] : 0;
+}
+// aegis 目前生效 id（override 優先，否則已載入定義 id）；
+// 未載入且無 override 回 0。
+int query_skill_id(string aegis) {
+    int override = query_skill_id_override(aegis);
+    if (override) return override;
+    mapping def = aegis ? by_name[aegis] : 0;
+    return def ? def["id"] : 0;
+}
+// 骨架登錄表複本（aegis -> 骨架序號）與是否骨架技能。
+mapping query_skeleton_skill_ids() {
+    mapping out = ([]);
+    foreach (mixed aegis in keys(skeleton_skill_ids))
+        out[aegis] = skeleton_skill_ids[aegis];
+    return out;
+}
+int is_skeleton_skill(string aegis) {
+    return aegis && skeleton_skill_ids[aegis] ? 1 : 0;
+}
+// override 表複本（aegis -> 真 id）。
+mapping query_skill_id_overrides() {
+    mapping out = ([]);
+    foreach (mixed aegis in keys(skill_id_overrides))
+        out[aegis] = skill_id_overrides[aegis];
+    return out;
+}
+// override 持久形狀：純資料 mapping（可 save_object /
+// 寫回 LPC 設定檔），version 供日後形狀演進判讀；
+// skeleton 一併帶出供對照，不參與載入還原。
+mapping skill_id_override_table() {
+    return ([ "version": 1, "kind": "skill_id_overrides",
+              "overrides": query_skill_id_overrides(),
+              "skeleton": query_skeleton_skill_ids() ]);
+}
+// 載入持久形狀（skill_id_override_table 的回傳，或裸
+// aegis -> id mapping）：逐筆走 set_skill_id_override
+// 衝突偵測，來源記 "table"。回 ([ "ok": 全數套用 1,
+// "applied":, "rejected":, "conflicts": 衝突總數 ])。
+mapping load_skill_id_override_table(mapping table) {
+    mapping out = ([ "ok": 0, "applied": 0, "rejected": 0,
+                     "conflicts": sizeof(calibration_conflicts) ]);
+    if (!mapp(table)) return out;
+    mapping overrides = mapp(table["overrides"])
+        ? table["overrides"] : table;
+    foreach (mixed aegis in sort_array(keys(overrides), 0)) {
+        int id = intp(overrides[aegis]) ? overrides[aegis] : 0;
+        if (id > 0 && set_skill_id_override(aegis, id)) {
+            calibration_sources[aegis] = "table";
+            out["applied"]++;
+        } else
+            out["rejected"]++;
+    }
+    out["ok"] = out["rejected"] ? 0 : 1;
+    out["conflicts"] = sizeof(calibration_conflicts);
+    return out;
+}
+// 校準報告：骨架技能逐筆狀態（aegis 排序）+ 彙總。
+// status："calibrated" 已對映真 id（override 或定義已
+// 改掛非骨架 id）、"pending" 仍掛骨架序號、
+// "not_loaded" 定義未載入且無 override。conflicts 為
+// 歷史衝突清單複本（校準成功後不自動清除，供核對）。
+mapping calibration_report() {
+    mixed *entries = ({});
+    int calibrated = 0, pending = 0, not_loaded = 0;
+    foreach (mixed aegis in
+             sort_array(keys(skeleton_skill_ids), 0)) {
+        int skeleton_id = skeleton_skill_ids[aegis];
+        int current = query_skill_id(aegis);
+        string status;
+        if (current && (current != skeleton_id ||
+            calibration_sources[aegis] == "rathena")) {
+            status = "calibrated";
+            calibrated++;
+        } else if (current == skeleton_id) {
+            status = "pending";
+            pending++;
+        } else {
+            status = "not_loaded";
+            not_loaded++;
+        }
+        entries += ({ ([
+            "aegis": aegis, "skeleton_id": skeleton_id,
+            "current_id": current,
+            "override_id": query_skill_id_override(aegis),
+            "source": calibration_sources[aegis]
+                ? calibration_sources[aegis] : "",
+            "status": status ]) });
+    }
+    mixed *conflicts = ({});
+    foreach (mixed c in calibration_conflicts) {
+        mapping copy = ([]);
+        foreach (mixed key in keys(c)) copy[key] = c[key];
+        conflicts += ({ copy });
+    }
+    return ([ "total": sizeof(skeleton_skill_ids),
+              "calibrated": calibrated, "pending": pending,
+              "not_loaded": not_loaded,
+              "conflict_count": sizeof(conflicts),
+              "entries": entries, "conflicts": conflicts,
+              "overrides": query_skill_id_overrides() ]);
+}
+// 以匯入列（skill_db 原始列 Id/Name，或正規化 id/name）
+// 批量校準：骨架 aegis 帶非骨架 id 者登記 override
+// （不匯入定義本身，供先掃真表 id 再決定載入順序）。
+// 回 ([ "scanned":, "calibrated": 本次新登記,
+// "already": 已校準同 id, "rejected": 衝突/不合法,
+// "report": calibration_report() ])。
+mapping calibrate_skill_ids(mixed *rows) {
+    mapping out = ([ "scanned": 0, "calibrated": 0,
+                     "already": 0, "rejected": 0 ]);
+    if (arrayp(rows))
+        foreach (mixed row in rows) {
+            if (!mapp(row)) continue;
+            string aegis = stringp(row["Name"]) ? row["Name"]
+                : stringp(row["name"]) ? row["name"] : "";
+            int id = intp(row["Id"]) ? row["Id"]
+                : intp(row["id"]) ? row["id"] : 0;
+            if (!is_skeleton_skill(aegis) || id <= 0) continue;
+            out["scanned"]++;
+            if (id == skeleton_skill_ids[aegis]) continue;
+            if (query_skill_id_override(aegis) == id) {
+                out["already"]++;
+            } else if (set_skill_id_override(aegis, id)) {
+                calibration_sources[aegis] = "import";
+                out["calibrated"]++;
+            } else
+                out["rejected"]++;
+        }
+    out["report"] = calibration_report();
+    return out;
+}
+int query_count() { return sizeof(by_id); }
+mapping query_default_skills() { return default_skills; }
+
+// 本遊戲為技能定義結算的 effect kind。
+string query_effect(mapping def) {
+    if (!def) return "none";
+    if (skill_effects[def["name"]]) return skill_effects[def["name"]];
+    if (def["target_type"] == "Attack") return "damage";
+    if (def["target_type"] == "Ground") return "ground";
+    return "none";
+}
+
+// 結婚技能（effect "family"）的動作分類，map_d 結算輸入：
+//   "sp_transfer"     WE_MALE/WE_FEMALE：自身 SP 轉移給伴侶
+//                     （比例/上限為 map_d LPC 設定）
+//   "summon_partner"  WE_CALLPARTNER：召喚伴侶至身邊
+//   "summon_children" WE_CALLBABY：召喚子女至身邊
+//   "summon_parents"  WE_CALLPARENT：召喚父母至身邊
+// 關係查詢走 social_d（partner_of/children_of/parents_of），
+// 對象離線/無關係時 map_d 拒絕；非 family 技能回 0。
+mixed query_family_effect(mapping def) {
+    if (!def) return 0;
+    switch (def["name"]) {
+        case "WE_MALE":
+        case "WE_FEMALE": return "sp_transfer";
+        case "WE_CALLPARTNER": return "summon_partner";
+        case "WE_CALLBABY": return "summon_children";
+        case "WE_CALLPARENT": return "summon_parents";
+        default: return 0;
+    }
+}
+
+// 某施放等級下 "status" 技能的狀態效果結算：
+// ([ "sc": SC 名, "duration_ms": 持續毫秒, "bonus": flat 加成
+// mapping（feature/inventory status_bonus_keys 形狀，另含
+// "value": 技能等級）, "remove": ({ 要解除的 SC 名 }) ])。
+// 持續時間以 skill_db Duration1 為準（level 1 值），缺值時用
+// 各技能預設；加成公式是本遊戲 LPC 設定，形狀對齊 rAthena：
+//   AL_BLESSING 天使之賜福：STR/DEX/INT +等級（SC_BLESSING）
+//   AL_INCAGI   加速術：AGI +(2+等級)、aspd/移速加成
+//               （SC_INCREASEAGI）
+//   SM_ENDURE   霸體：DEF +等級（SC_ENDURE；防擊退未實作）
+//   AL_CURE     治癒術：解除中毒等負面 SC，不回復 HP
+// 未對映的 status 技能回 0，map_d 拒絕施放（不以 heal 代替）。
+mapping query_status_effect(mapping def, int level) {
+    if (!def || level < 1) return 0;
+    int dur = query_duration_at(def, level) > 0
+        ? query_duration_at(def, level) : 60000;
+    switch (def["name"]) {
+        case "AL_BLESSING":
+            return ([ "sc": "SC_BLESSING", "duration_ms": dur,
+                      "bonus": ([ "str": level, "dex": level,
+                                  "int": level, "value": level ]),
+                      "remove": ({}) ]);
+        case "AL_INCAGI":
+            return ([ "sc": "SC_INCREASEAGI", "duration_ms": dur,
+                      "bonus": ([ "agi": 2 + level, "aspd": level,
+                                  "speed_rate": 5 + level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SM_ENDURE":
+            return ([ "sc": "SC_ENDURE",
+                      "duration_ms": query_duration_at(def, level) > 0
+                          ? query_duration_at(def, level) : 10000,
+                      "bonus": ([ "defense": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "AL_ANGELUS":
+            // 天使之護：DEF +等級（SC_ANGELUS，rAthena 為
+            // +%DEF，骨架 flat 近似）
+            return ([ "sc": "SC_ANGELUS", "duration_ms": dur,
+                      "bonus": ([ "defense": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "AC_CONCENTRATION":
+            // 心神凝聚：DEX/AGI +等級、hit +2*等級
+            // （SC_CONCENTRATE）
+            return ([ "sc": "SC_CONCENTRATE",
+                      "duration_ms": query_duration_at(def, level) > 0
+                          ? query_duration_at(def, level) : 60000,
+                      "bonus": ([ "dex": level, "agi": level,
+                                  "hit": 2 * level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "TF_HIDING":
+            // 隱匿：flee +2*等級（SC_HIDING；option 位元與
+            // 不可被選取的完整隱身未建模，見 FORMULAS.md）
+            return ([ "sc": "SC_HIDING",
+                      "duration_ms": query_duration_at(def, level) > 0
+                          ? query_duration_at(def, level) : 30000,
+                      "bonus": ([ "flee": 2 * level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "MC_PUSHCART":
+            // 手推車使用：SC_PUSHCART 狀態 + OPTION_CART
+            // 位元（option 欄位由 map_d 套用；推車倉庫
+            // 本身未實作）。移速懲罰依官方公式
+            // +(50-5*等級)% 移動延遲（status.cpp
+            // status_calc_speed），以 speed_rate 負值
+            // 表達（等級 1=-45、10=-0）。
+            return ([ "sc": "SC_PUSHCART", "duration_ms": 0,
+                      "bonus": ([ "value": level,
+                                  "speed_rate":
+                                      -(50 - 5 * level) ]),
+                      "remove": ({}),
+                      "option": "OPTION_CART" ]);
+        case "WA_SWING_DANCE":
+            // 搖擺舞：AGI/DEX +等級（SC_SWING_DANCE 形狀近似）
+            return ([ "sc": "SC_SWING_DANCE", "duration_ms": dur,
+                      "bonus": ([ "agi": level, "dex": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "TF_DETOXIFY":
+            // 解毒：解除中毒（同 AL_CURE 的子集）
+            return ([ "sc": 0, "duration_ms": 0,
+                      "bonus": ([]),
+                      "remove": ({ "SC_POISON" }) ]);
+        case "AL_CURE":
+            return ([ "sc": 0, "duration_ms": 0,
+                      "bonus": ([]),
+                      "remove": ({ "SC_POISON", "SC_SILENCE",
+                                   "SC_BLIND", "SC_CURSE" }) ]);
+        case "SN_GUARDIAN_ANGEL":
+            // 守護天使的庇佑：DEF/FLEE +等級（骨架近似）
+            return ([ "sc": "SC_GUARDIAN_ANGEL",
+                      "duration_ms": dur,
+                      "bonus": ([ "defense": level,
+                                  "flee": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SU_GROOMING":
+            // 理毛整理：AGI/DEX +等級（喵族輔助形狀近似）
+            return ([ "sc": "SC_GROOMING", "duration_ms": dur,
+                      "bonus": ([ "agi": level, "dex": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SU_BUNCHOFSHRIMP":
+            // 一把蝦子：海系輔助，VIT/INT +等級（骨架近似）
+            return ([ "sc": "SC_BUNCHOFSHRIMP",
+                      "duration_ms": dur,
+                      "bonus": ([ "vit": level, "int": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SU_SV_ROOTTWIST":
+            // 銀藤根纏：空系束縛形狀，flee 懲罰以負加成
+            // 表達（定身/不可移動未建模，誠實近似）
+            return ([ "sc": "SC_SV_ROOTTWIST",
+                      "duration_ms": query_duration_at(def, level) > 0
+                          ? query_duration_at(def, level) : 10000,
+                      "bonus": ([ "flee": -2 * level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SH_BLESSING_OF_MYSTICAL_CREATURES":
+            // 護身符結界：DEF/MDEF +等級（靈魂使者骨架形狀）
+            return ([ "sc": "SC_TALISMAN_GUARD",
+                      "duration_ms": dur,
+                      "bonus": ([ "defense": level,
+                                  "magic_defense": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SG_SUN_WARM":
+            // 溫暖的太陽：VIT/DEF +等級（拳聖日月星專屬機制
+            // 未建模，形狀結算；原對映 status 但缺此 case
+            // 會被拒放，本批補齊）
+            return ([ "sc": "SC_SUN_WARM", "duration_ms": dur,
+                      "bonus": ([ "vit": level,
+                                  "defense": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        case "SL_KAIZEL":
+            // 凱易哲：DEF/FLEE +等級（復活/靈魂連結專屬機制
+            // 未建模，形狀結算；同上補齊缺漏 case）
+            return ([ "sc": "SC_KAIZEL", "duration_ms": dur,
+                      "bonus": ([ "defense": level,
+                                  "flee": level,
+                                  "value": level ]),
+                      "remove": ({}) ]);
+        default:
+            return 0;
+    }
+}
+
+// 技能清單封包中 TargetType 的 wire code（protocols.lpc）。
+int target_type_code(string target_type) {
+    switch (target_type) {
+        case "Attack": return 1;
+        case "Support": return 2;
+        case "Ground": return 3;
+        case "Self": return 4;
+        case "Trap": return 5;
+        default: return 0;   // Passive（被動）
+    }
+}
+
+// ---- 目標分類（map_d 結算輸入）------------------------------
+
+// 以格計的 splash 半範圍；0 = 單體目標。SM_MAGNUM（Self +
+// SplashArea）在施放者周圍 splash，帶 SplashArea 的
+// Ground 技能在目標格周圍。
+int query_splash_range(mapping def) {
+    return def ? def["splash_range"] : 0;
+}
+
+// 某施放等級的 splash 半範圍（逐級 SplashArea）。
+int query_splash_range_at(mapping def, int level) {
+    return query_splash_at(def, level);
+}
+
+// "passive" / "single" / "splash" / "ground" / "trap" / "self".
+// Ground/Trap 勝過 splash（先放置格子，splash 是
+// 其半徑）；splash 勝過 Self/Attack（範圍結算）。
+string query_target_kind(mapping def) {
+    return query_target_kind_at(def, 1);
+}
+
+// 某施放等級的目標種類：SplashArea 只在較高等級
+// 出現的技能在第 1 級是單體目標。
+string query_target_kind_at(mapping def, int level) {
+    if (!def) return "passive";
+    switch (def["target_type"]) {
+        case "Ground": return "ground";
+        case "Trap": return "trap";
+    }
+    if (query_splash_at(def, level) > 0) return "splash";
+    switch (def["target_type"]) {
+        case "Attack":
+        case "Support": return "single";
+        case "Self": return "self";
+        default: return "passive";
+    }
+}
+
+// ---- 技能樹（rAthena skill_tree.yml）--------------------------
+
+mapping normalize_tree_entry(mapping row) {
+    object rd = resource_d();
+    mixed *requires = ({});
+    if (arrayp(row["Requires"]))
+        foreach (mixed r in row["Requires"])
+            if (mapp(r) && r["Name"])
+                requires += ({ ([ "name": r["Name"],
+                    "level": rd->int_or(r, "Level", 1) ]) });
+    return ([
+        "name": rd->str_or(row, "Name", ""),
+        "max_level": rd->int_or(row, "MaxLevel", 1),
+        "exclude": row["Exclude"] ? 1 : 0,
+        "base_level": rd->int_or(row, "BaseLevel", 0) + 0,
+        "job_level": rd->int_or(row, "JobLevel", 0) + 0,
+        "requires": requires,
+    ]);
+}
+
+// 載入（合併進已載入的任何樹，讓 Footer Imports
+// 鏈與 import/ 覆寫可組合）：同 Job 的較後列
+// 逐技能覆寫條目，MaxLevel 0 移除條目
+// （rAthena），Inherit 存在時取代。回傳自本檔載入的
+// tree 條目數（移除不計）。
+int load_tree_yaml(string path) {
+    mapping doc = resource_d()->parse_db_yaml_file(path);
+    if (!doc) { write("[skill_d] missing " + path + "\n"); return 0; }
+    int n = 0;
+    foreach (mixed row in doc["body"]) {
+        if (!mapp(row) || !row["Job"]) continue;
+        mapping tree = trees[row["Job"]];
+        if (!tree) {
+            tree = ([ "inherit": ({}), "skills": ([]) ]);
+            trees[row["Job"]] = tree;
+        }
+        if (mapp(row["Inherit"])) {
+            mixed *parents = ({});
+            foreach (mixed job in keys(row["Inherit"]))
+                if (row["Inherit"][job]) parents += ({ job });
+            tree["inherit"] = parents;
+        }
+        if (arrayp(row["Tree"]))
+            foreach (mixed e in row["Tree"]) {
+                if (!mapp(e) || !e["Name"]) continue;
+                mapping entry = normalize_tree_entry(e);
+                if (entry["max_level"] <= 0) {
+                    map_delete(tree["skills"], entry["name"]);
+                    continue;
+                }
+                tree["skills"][entry["name"]] = entry;
+                n++;
+            }
+    }
+    return n;
+}
+
+// Hercules skill_tree.conf：頂層每鍵一職業
+// { inherit: ("Novice"); skills: { SM_BASH: 10
+//   SM_MAGNUM: { MaxLevel: 10 SM_BASH: 5 } } }。
+// 職業名對映本遊戲名（Swordsman->Swordman、Magician->Mage，
+// 含 Baby_/High 變體）；NV_TRICKDEAD 不被非初心者繼承是
+// Hercules 原始碼規則，此處以 LPC 設定表表達為 Exclude。
+string conf_job_name(string job) {
+    job = replace_string(job, "Swordsman", "Swordman");
+    job = replace_string(job, "Magician", "Mage");
+    return job;
+}
+
+int load_tree_conf(string path) {
+    mapping doc = resource_d()->parse_libconfig_file(path);
+    if (!doc) { write("[skill_d] missing " + path + "\n"); return 0; }
+    int n = 0;
+    foreach (mixed raw_job in keys(doc)) {
+        mapping row = doc[raw_job];
+        if (!mapp(row)) continue;   // 僅 inherit 的職業亦建樹
+        string job = conf_job_name(raw_job);
+        mapping tree = trees[job];
+        if (!tree) {
+            tree = ([ "inherit": ({}), "skills": ([]) ]);
+            trees[job] = tree;
+        }
+        mixed parents_raw = row["inherit"];
+        if (stringp(parents_raw)) parents_raw = ({ parents_raw });
+        if (arrayp(parents_raw)) {
+            mixed *parents = ({});
+            foreach (mixed p in parents_raw)
+                if (stringp(p)) parents += ({ conf_job_name(p) });
+            tree["inherit"] = parents;
+        }
+        if (!mapp(row["skills"])) continue;
+        foreach (mixed name in keys(row["skills"])) {
+            mixed v = row["skills"][name];
+            mapping entry;
+            if (intp(v))
+                entry = ([ "name": name, "max_level": v,
+                    "exclude": name == "NV_TRICKDEAD" ? 1 : 0,
+                    "base_level": 0, "job_level": 0,
+                    "requires": ({}) ]);
+            else if (mapp(v)) {
+                mixed *requires = ({});
+                foreach (mixed req in keys(v))
+                    if (req != "MaxLevel" && intp(v[req]))
+                        requires += ({ ([ "name": req,
+                            "level": v[req] ]) });
+                entry = ([ "name": name,
+                    "max_level": resource_d()->int_or(v,
+                        "MaxLevel", 1),
+                    "exclude": name == "NV_TRICKDEAD" ? 1 : 0,
+                    "base_level": 0, "job_level": 0,
+                    "requires": requires ]);
+            } else continue;
+            if (entry["max_level"] <= 0) {
+                map_delete(tree["skills"], name);
+                continue;
+            }
+            tree["skills"][name] = entry;
+            n++;
+        }
+    }
+    return n;
+}
+
+int query_tree_count() { return sizeof(trees); }
+
+int query_tree_entry_count() {
+    int n = 0;
+    foreach (mixed job in keys(trees))
+        n += sizeof(trees[job]["skills"]);
+    return n;
+}
+
+void collect_job_skills(string job, mapping resolved, mapping seen,
+                        int own) {
+    mapping tree = trees[job];
+    if (!tree || seen[job]) return;
+    seen[job] = 1;
+    // 先繼承，讓自己的條目覆寫
+    foreach (mixed parent in tree["inherit"])
+        collect_job_skills(parent, resolved, seen, 0);
+    foreach (mixed name in keys(tree["skills"])) {
+        mapping entry = tree["skills"][name];
+        if (!own && entry["exclude"]) continue;
+        resolved[name] = entry;
+    }
+}
+
+
+// 某職業已解析的可學條目：自己的 Tree 加繼承者
+// （遞迴；Exclude 條目留在其定義職業），衝突時
+// 自己的條目勝出。依技能名排序。未知 job -> ({})。
+mixed *query_job_skills(string job) {
+    mapping resolved = ([]);
+    collect_job_skills(job, resolved, ([]), 1);
+    mixed *out = ({});
+    foreach (mixed name in sort_array(keys(resolved), 0))
+        out += ({ resolved[name] });
+    return out;
+}
+
+// 一個已解析條目（自己的或繼承的），或 0。
+mapping query_tree_entry(string job, string name) {
+    mapping resolved = ([]);
+    collect_job_skills(job, resolved, ([]), 1);
+    return resolved[name];
+}
+
+// 給定已學等級（aegis -> level）時條目未滿足的 Requires：
+// ({ ([ "name":, "level": 需要, "have": ]) })；空 = 已滿足。
+mixed *query_unmet_requires(mapping entry, mapping learned) {
+    mixed *out = ({});
+    if (!entry) return out;
+    foreach (mixed req in entry["requires"]) {
+        int have = learned && learned[req["name"]] ?
+                   learned[req["name"]] : 0;
+        if (have < req["level"])
+            out += ({ ([ "name": req["name"], "level": req["level"],
+                         "have": have + 0 ]) });
+    }
+    return out;
+}
+
+// 學習再一級的點數花費閘門。learned 是角色的
+// aegis -> level 對映表，points 是未花技能
+// 點，base_level/job_level 是角色等級（傳大值
+// 可跳過那些閘門）。可學時回 0，否則：
+//   1 技能不在該 job 的樹中   2 Requires 未滿足
+//   3 base level 太低            4 job level 太低
+//   5 已達 tree MaxLevel      6 無技能點
+// 即使 skill_db MaxLevel 較高，tree MaxLevel 仍限制學習
+// （rAthena job 上限）；feature/skill 仍 clamp 至 skill_db。
+int validate_learn(string job, string name, mapping learned,
+                   int points, int base_level, int job_level) {
+    mapping entry = query_tree_entry(job, name);
+    if (!entry) return 1;
+    int have = learned && learned[name] ? learned[name] : 0;
+    if (have >= entry["max_level"]) return 5;
+    if (sizeof(query_unmet_requires(entry, learned))) return 2;
+    if (base_level < entry["base_level"]) return 3;
+    if (job_level < entry["job_level"]) return 4;
+    if (points < 1) return 6;
+    return 0;
+}

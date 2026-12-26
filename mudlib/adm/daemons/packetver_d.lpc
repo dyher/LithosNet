@@ -1,0 +1,1715 @@
+// packetver_d：真 RO client 協定對齊的 LPC 設定層。
+//
+// driver 只提供通用協定引擎（framing / 封包表 / schema / crypto
+// 管線）；packetver 差異、封包表、金鑰全部在這裡以 LPC 資料表達，
+// 換版本 = 換這裡的設定，不動 driver。舊自有協定（protocols.lpc）
+// 保留為 demo 模式，NEOLITH_PROTOCOL=ro 切換真形狀：
+//
+//   NEOLITH_PROTOCOL   demo（預設）| ro
+//   NEOLITH_PACKETVER  代表版日期（預設 20211103）；形狀門檻見下
+//   NEOLITH_PACKET_KEYS "k0,k1,k2" 十進位或 0x 十六進位（map 連線
+//                      cmd 混淆的 packet_keys；未設 = 不混淆）
+//   NEOLITH_PACKET_DB  使用者自己的 packet_db 路徑（mudlib 內相對
+//                      路徑），匯入長度表覆寫/補齊封包表
+// env 缺席時讀 conf/import/protocol_conf.txt（key: value，
+// protocol/packetver/packet_keys/packet_db；範例
+// protocol_conf_sample.txt 複製改名才生效）。手機 APK 無法設
+// env 時改這個檔切 ro 模式；env 優先序高於檔案。
+//
+// 封包形狀對照來源：rAthena packets.hpp / auriga packet_db.lua 的
+// 公開形狀（欄位佈局與長度），本檔以代表封包撰寫，未複製整包
+// 封包表；整表由使用者以 packet_db 匯入器吃自己的表。
+//
+// 誠實缺口：尚未以真 client 實機驗證（見 docs/協定對齊.md）；
+// 現代 spawn 封包族（0x09ff/0x09fd/0x09fe，packetver 門檻選
+// 形狀）、技能/商店/NPC 對話/物品拾取使用穿脫/組隊/密語/
+// 重生/表情/離開/經驗通知、背包/裝備清單（0x00a3/0x00a4
+// 經典、>= 20180704 切 0x0b09/0x0b0a 現代 cmd）、倉庫
+// （0x00a5/0x00a6 清單 + 0x00f2-0x00f8 存取關閉）、交易
+// （0x00e4-0x00f0）、露天商店（0x012d-0x0137/0x01b2/
+// 0x0800/0x0801/0x0a28）、郵件 Rodex（0x09e7-0x09f6/
+// 0x0a03-0x0a13/0x0a51/0x0ac0-0x0ac2/0x0a6e/0x0b63/
+// 0x0b97/0x0b98，門檻形狀見 mail_*_cmd）、拍賣經典族
+// （0x024b-0x025f，現代 client >= 20141112 已移除拍賣 UI，
+// 見拍賣段註記）、寵物族（0x019e-0x01aa 捕捉/選單/資訊/
+// 餵食/狀態/蛋清單/表情、0x02d8/0x02d9 設定含自動餵食、
+// 0x09fb/0x09fc 進化，見寵物段註記）、城戰族
+// （現代城堡 UI 0x0b27 清單/0x0b28 傳送請求/0x0b2e
+// 結果/0x0b2c 投資資訊請求/0x0b2d 經濟防禦，
+// >= 20190731 形狀；WoE 公告 0x009a ssss 前綴、
+// 地圖屬性 0x099b siege 位元（經典 0x0199），
+// 見城戰段註記）、公會
+// （0x014d/0x0154/0x0165-0x016f/
+// 0x0172/0x0173/0x017e/0x017f/0x01b6）真形狀封包已定義並
+// 由 map_d 翻譯層與 script_d 對話送出點接線，部分欄位尾端
+// （現代清單紀錄的隨機選項/階級等）為公開形狀近似；
+// shuffled cmd 全表仍依 packet_db 匯入長度後 raw 接收。
+
+string mode;          // "demo" | "ro"
+int packetver;
+mixed *packet_keys;   // ({ k0, k1, k2 }) 或 0（不混淆）
+mapping imported;     // cmd -> len（packet_db 匯入，-1 變長）
+int imported_count;
+
+// conf/import/protocol_conf.txt 差分（env 缺席時的來源）。
+mapping load_protocol_conf() {
+    string path = "/conf/import/protocol_conf.txt";
+    if (file_size(path) < 0) return ([]);
+    string data = read_file(path);
+    if (!data) return ([]);
+    mapping doc = mmorpg_parse_kv(data,
+        ([ "separator": ":", "comment": "//", "sections": 0 ]));
+    write("[packetver] protocol_conf 套用（env 優先）\n");
+    return doc;
+}
+
+string conf_str(mapping doc, string key) {
+    mixed v = doc[key];
+    if (stringp(v)) return v;
+    if (intp(v)) return "" + v;
+    return "";
+}
+
+void create() {
+    mapping conf = load_protocol_conf();
+    mode = mmorpg_env("NEOLITH_PROTOCOL", conf_str(conf, "protocol"));
+    if (mode != "ro") mode = "demo";
+    packetver = 20211103;
+    string pv = mmorpg_env("NEOLITH_PACKETVER",
+                           conf_str(conf, "packetver"));
+    int n;
+    if (pv != "" && sscanf(pv, "%d", n) && n > 0) packetver = n;
+    packet_keys = 0;
+    string keys = mmorpg_env("NEOLITH_PACKET_KEYS",
+                             conf_str(conf, "packet_keys"));
+    if (keys != "") {
+        mixed *parts = explode(keys, ",");
+        if (sizeof(parts) == 3) {
+            packet_keys = ({});
+            foreach (mixed part in parts) {
+                int v;
+                if (sscanf(part, "0x%x", v) || sscanf(part, "%d", v))
+                    packet_keys += ({ v });
+            }
+            if (sizeof(packet_keys) != 3) packet_keys = 0;
+        }
+    }
+    imported = ([]);
+    imported_count = 0;
+    string db = mmorpg_env("NEOLITH_PACKET_DB",
+                           conf_str(conf, "packet_db"));
+    if (db != "") import_packet_db(db);
+}
+
+string query_mode() { return mode; }
+int query_packetver() { return packetver; }
+mixed *query_packet_keys() { return packet_keys; }
+int query_imported_count() { return imported_count; }
+
+// 測試/運維用：直接設定（不經 env）。keys 為 ({k0,k1,k2}) 或 0。
+void configure(string m, int pv, mixed *keys) {
+    mode = m == "ro" ? "ro" : "demo";
+    if (pv > 0) packetver = pv;
+    packet_keys = keys;
+}
+
+// ---- packet_db 匯入器 -------------------------------------------------
+// 吃使用者自己的表，三種公開形狀：
+//   auriga packet_db.lua : p(0x0064,55) / p(0x0072,19,"fn",{...})
+//   rAthena packet_db.txt: 0x0064,55   （舊 txt 形狀）
+//   Hercules .conf       : 0x0064: 55  / Length = 55 形狀見下
+// 只取 cmd->len（-1 變長）；handler/schema 仍由本檔核心表定義，
+// 匯入長度覆寫同 cmd、補齊未知 cmd（raw 接收不中斷連線）。
+int import_packet_db(string path) {
+    string data = read_file(path);
+    if (!data) return -1;
+    int count = 0;
+    foreach (mixed line in explode(data, "\n")) {
+        int cmd, len;
+        // auriga lua: p(0x0064,55,...)
+        if (sscanf(line, "%*sp(0x%x,%d", cmd, len) == 2 ||
+            sscanf(line, "p(0x%x,%d", cmd, len) == 2 ||
+            // rAthena txt: 0x0064,55
+            sscanf(line, "0x%x,%d", cmd, len) == 2 ||
+            // Hercules conf 形狀: 0x0064: 55
+            sscanf(line, "0x%x: %d", cmd, len) == 2) {
+            if (cmd > 0 && len != 0) {
+                imported[cmd] = len;
+                count++;
+            }
+        }
+    }
+    imported_count = count;
+    write("[packetver] packet_db " + path + " imported " + count +
+          " lengths\n");
+    return count;
+}
+
+// 把匯入長度併入封包表：核心表已有 schema 的只覆寫 len（形狀
+// 以核心表為準、長度以使用者表為準），未知 cmd 補 len-only raw。
+mapping merge_imported(mapping packets) {
+    foreach (mixed cmd in keys(imported)) {
+        if (packets[cmd]) packets[cmd]["len"] = imported[cmd];
+        else packets[cmd] = ([ "len": imported[cmd] ]);
+    }
+    return packets;
+}
+
+// CHARACTER_INFO 紀錄形狀（char list 0x006b 的重複紀錄）：
+// packetver >= 20211103 為 64-bit exp/hp/sp 形狀，其餘經典形狀。
+mixed *charinfo_fields() {
+    if (packetver >= 20211103)
+        return ({
+            ({ "char_id", "I" }), ({ "exp", "q" }), ({ "money", "i" }),
+            ({ "jobexp", "q" }), ({ "joblevel", "i" }),
+            ({ "bodystate", "i" }), ({ "healthstate", "i" }),
+            ({ "effectstate", "i" }), ({ "virtue", "i" }),
+            ({ "honor", "i" }), ({ "jobpoint", "h" }),
+            ({ "hp", "q" }), ({ "maxhp", "q" }),
+            ({ "sp", "q" }), ({ "maxsp", "q" }),
+            ({ "walkspeed", "H" }), ({ "job", "H" }),
+            ({ "hair", "H" }), ({ "weapon", "H" }),
+            ({ "level", "H" }), ({ "skillpoint", "H" }),
+            ({ "head_bottom", "H" }), ({ "shield", "H" }),
+            ({ "head_top", "H" }), ({ "head_mid", "H" }),
+            ({ "hair_color", "H" }), ({ "clothes_color", "H" }),
+            ({ "name", "s24" }),
+            ({ "str", "B" }), ({ "agi", "B" }), ({ "vit", "B" }),
+            ({ "int", "B" }), ({ "dex", "B" }), ({ "luk", "B" }),
+            ({ "slot", "B" }), ({ "rename", "H" }),
+            ({ "map", "s16" }), ({ "delete_date", "I" }),
+            ({ "robe", "I" }), ({ "slotchange", "I" }),
+            ({ "rename_addon", "I" }), ({ "sex", "B" }),
+        });
+    return ({
+        ({ "char_id", "I" }), ({ "exp", "i" }), ({ "money", "i" }),
+        ({ "jobexp", "i" }), ({ "joblevel", "i" }),
+        ({ "bodystate", "i" }), ({ "healthstate", "i" }),
+        ({ "effectstate", "i" }), ({ "virtue", "i" }),
+        ({ "honor", "i" }), ({ "jobpoint", "h" }),
+        ({ "hp", "i" }), ({ "maxhp", "i" }),
+        ({ "sp", "h" }), ({ "maxsp", "h" }),
+        ({ "walkspeed", "H" }), ({ "job", "H" }),
+        ({ "hair", "H" }), ({ "weapon", "H" }),
+        ({ "level", "H" }), ({ "skillpoint", "H" }),
+        ({ "head_bottom", "H" }), ({ "shield", "H" }),
+        ({ "head_top", "H" }), ({ "head_mid", "H" }),
+        ({ "hair_color", "H" }), ({ "clothes_color", "H" }),
+        ({ "name", "s24" }),
+        ({ "str", "B" }), ({ "agi", "B" }), ({ "vit", "B" }),
+        ({ "int", "B" }), ({ "dex", "B" }), ({ "luk", "B" }),
+        ({ "slot", "B" }), ({ "rename", "H" }), ({ "map", "s16" }),
+        ({ "delete_date", "I" }), ({ "robe", "I" }),
+        ({ "slotchange", "I" }), ({ "rename_addon", "I" }),
+        ({ "sex", "B" }),
+    });
+}
+
+// ---- packetver 形狀門檻（LPC 設定，driver 不寫死）---------------
+// 現代 spawn 封包族：>= 20150513 用 0x09ff（standentry）/
+// 0x09fd（newentry）/ 0x09fe（moveentry，含移動 tick+pos6），
+// 其餘經典 0x0078。商店清單 item_id 寬度：>= 20180704 用
+// I（32-bit item id 形狀），其餘 H。門檻為代表版近似，
+// 使用者以 NEOLITH_PACKETVER 選版、packet_db 覆寫長度。
+int modern_spawn() { return packetver >= 20150513; }
+int wide_item_id() { return packetver >= 20180704; }
+string item_id_type() { return wide_item_id() ? "I" : "H"; }
+
+// 背包清單 cmd 門檻：>= 20180704（寬 item_id 同期）現代族
+// 0x0b09（一般）/0x0b0a（裝備），其餘經典 0x00a3/0x00a4。
+// 紀錄形狀兩代共用本檔欄位（item_id 寬度依門檻）；現代
+// 紀錄尾端的隨機選項/階級欄位未建模（誠實近似）。
+// 倉庫清單維持經典 0x00a5/0x00a6 cmd（現代倉庫 cmd 未
+// 查證可信，不臆造），item_id 寬度同門檻。
+// 露天商店清單紀錄（買家 0x0133 / 賣家 0x0136 共用形狀，
+// 欄位序差 amount/index 先後由 mine 旗標表達）：price、
+// amount、index、type、item_id、identify、damaged、
+// refine、cards x4。窄形狀 22 bytes、寬形狀 24。現代紀錄
+// 的隨機選項/位置/外觀/階級尾端未建模（同背包清單誠實
+// 近似，docs/協定對齊.md）。
+mixed *vending_item_fields(int mine) {
+    mixed *amount_index = mine
+        ? ({ ({ "index", "H" }), ({ "amount", "H" }) })
+        : ({ ({ "amount", "H" }), ({ "index", "H" }) });
+    return ({ ({ "price", "I" }) }) + amount_index + ({
+        ({ "item_type", "B" }), ({ "item_id", item_id_type() }),
+        ({ "identify", "B" }), ({ "damaged", "B" }),
+        ({ "refine", "B" }),
+        ({ "card1", "H" }), ({ "card2", "H" }),
+        ({ "card3", "H" }), ({ "card4", "H" }),
+    });
+}
+
+int inventory_list_cmd(int equip) {
+    if (wide_item_id()) return equip ? 0x0b0a : 0x0b09;
+    return equip ? 0x00a4 : 0x00a3;
+}
+
+// ---- 郵件 Rodex 形狀門檻（rAthena packets_struct/clif 查證）--
+// 清單 cmd：>= 20170419 0x0ac2（紀錄帶 opentype、表頭只剩
+// IsEnd）、>= 20160601 0x0a7d、其餘 0x09f0。讀信 ack 與
+// 加附件 ack：RE >= 20200723（MAIN >= 20200916）新形狀
+// 0x0b63/0x0b3f（refine 移到尾端 + grade），其餘
+// 0x09eb/0x0a05。本檔 packetver 以 RE 代表版為準，門檻
+// 取 20200723。卡片槽寬度同 item_id 門檻（EQUIPSLOTINFO）。
+int mail_list_cmd() {
+    if (packetver >= 20170419) return 0x0ac2;
+    if (packetver >= 20160601) return 0x0a7d;
+    return 0x09f0;
+}
+int mail_read_ack_cmd() {
+    return packetver >= 20200723 ? 0x0b63 : 0x09eb;
+}
+int mail_add_ack_cmd() {
+    return packetver >= 20200723 ? 0x0b3f : 0x0a05;
+}
+
+// 隨機選項 x5（index/value/param，MAX_ITEM_OPTIONS=5）。
+mixed *mail_option_fields() {
+    mixed *out = ({});
+    for (int i = 1; i <= 5; i++)
+        out += ({ ({ "opt" + i + "_index", "h" }),
+                  ({ "opt" + i + "_value", "h" }),
+                  ({ "opt" + i + "_param", "B" }) });
+    return out;
+}
+
+// 卡片槽 x4（寬度同 item_id）。
+mixed *mail_card_fields() {
+    return ({
+        ({ "card1", item_id_type() }),
+        ({ "card2", item_id_type() }),
+        ({ "card3", item_id_type() }),
+        ({ "card4", item_id_type() }),
+    });
+}
+
+// 讀信附件紀錄（ZC_ACK_READ_RODEX_SUB）：新形狀 refine/grade
+// 在尾端，舊形狀 refine 在卡片槽前、無 grade。
+mixed *mail_read_item_fields() {
+    mixed *head = ({
+        ({ "count", "h" }), ({ "item_id", item_id_type() }),
+        ({ "identify", "B" }), ({ "damaged", "B" }),
+    });
+    mixed *mid = ({
+        ({ "location", "I" }), ({ "item_type", "B" }),
+        ({ "view_sprite", "H" }), ({ "bind", "H" }),
+    });
+    if (packetver >= 20200723)
+        return head + mail_card_fields() + mid +
+            mail_option_fields() + ({
+                ({ "refine", "B" }), ({ "grade", "B" }) });
+    return head + ({ ({ "refine", "B" }) }) +
+        mail_card_fields() + mid + mail_option_fields();
+}
+
+// 加附件 ack（ZC_ACK_ADD_ITEM_RODEX）：新形狀 refine/grade
+// 在尾端，舊形狀 refine 在卡片槽前、無 grade。
+mixed *mail_add_ack_fields() {
+    mixed *head = ({
+        ({ "result", "B" }), ({ "index", "h" }),
+        ({ "count", "h" }), ({ "item_id", item_id_type() }),
+        ({ "item_type", "B" }), ({ "identify", "B" }),
+        ({ "damaged", "B" }),
+    });
+    mixed *tail = ({
+        ({ "weight", "h" }), ({ "favorite", "B" }),
+        ({ "location", "I" }),
+    });
+    if (packetver >= 20200723)
+        return head + mail_card_fields() +
+            mail_option_fields() + tail + ({
+                ({ "refine", "B" }), ({ "grade", "B" }) });
+    return head + ({ ({ "refine", "B" }) }) +
+        mail_card_fields() + mail_option_fields() + tail;
+}
+
+// 郵件清單紀錄（maillistinfo）：>= 20170419 紀錄首帶
+// opentype 且無 regDateTime；標題以 title_len（含結尾
+// \0）+ z 字串表達，wire 形狀同官方變長標題。
+mixed *mail_list_fields() {
+    mixed *head = packetver >= 20170419
+        ? ({ ({ "opentype", "B" }) }) : ({});
+    mixed *mid = ({
+        ({ "mail_id", "q" }), ({ "is_read", "B" }),
+        ({ "mail_type", "B" }), ({ "sender", "s24" }),
+    });
+    mixed *reg = packetver >= 20170419
+        ? ({}) : ({ ({ "reg_time", "i" }) });
+    return head + mid + reg + ({
+        ({ "expire", "i" }), ({ "title_len", "h" }),
+        ({ "title", "z" }),
+    });
+}
+
+// 一般物品清單紀錄（背包/倉庫共用，經典形狀）：index、
+// item_id、type、identify、count、location（可裝備位置
+// 位元，一般物品 0）。窄形狀 10 bytes、寬形狀 12 bytes。
+mixed *normal_item_fields() {
+    return ({
+        ({ "index", "H" }), ({ "item_id", item_id_type() }),
+        ({ "item_type", "B" }), ({ "identify", "B" }),
+        ({ "count", "H" }), ({ "location", "H" }),
+    });
+}
+
+// 裝備清單紀錄（背包/倉庫共用，經典含 expire/bound 形狀）：
+// index、item_id、type、identify、location（可裝備位置）、
+// equipped（穿著中位置位元，未穿 0）、damaged、refine、
+// cards x4、expire、bound。窄形狀 26 bytes、寬形狀 28。
+mixed *equip_item_fields() {
+    return ({
+        ({ "index", "H" }), ({ "item_id", item_id_type() }),
+        ({ "item_type", "B" }), ({ "identify", "B" }),
+        ({ "location", "H" }), ({ "equipped", "H" }),
+        ({ "damaged", "B" }), ({ "refine", "B" }),
+        ({ "card1", "H" }), ({ "card2", "H" }),
+        ({ "card3", "H" }), ({ "card4", "H" }),
+        ({ "expire", "I" }), ({ "bound", "H" }),
+    });
+}
+
+// kind: "stand" | "new" | "move" -> spawn cmd（依門檻選形狀）
+int spawn_cmd(string kind) {
+    if (!modern_spawn()) return 0x0078;
+    if (kind == "move") return 0x09fe;
+    if (kind == "new") return 0x09fd;
+    return 0x09ff;
+}
+
+// 現代 spawn 紀錄欄位（0x09ff/0x09fd 同形；0x09fe 以
+// tick+pos6 取代 pos3）。object_type：0 玩家、1 NPC/怪、
+// 2 寵物（map_d 翻譯層填，形狀近似未真機驗證）。
+mixed *modern_spawn_fields(int moving) {
+    mixed *head = ({
+        ({ "object_type", "B" }), ({ "entity_id", "I" }),
+        ({ "account_id", "I" }), ({ "speed", "H" }),
+        ({ "opt1", "H" }), ({ "opt2", "H" }), ({ "option", "I" }),
+        ({ "class", "H" }), ({ "hair", "H" }), ({ "weapon", "I" }),
+        ({ "head_bottom", "H" }), ({ "shield", "H" }),
+        ({ "head_top", "H" }), ({ "head_mid", "H" }),
+        ({ "hair_color", "H" }), ({ "clothes_color", "H" }),
+        ({ "head_dir", "H" }), ({ "robe", "H" }),
+        ({ "guild_id", "I" }), ({ "emblem", "H" }),
+        ({ "manner", "H" }), ({ "virtue", "I" }),
+        ({ "karma", "B" }), ({ "sex", "B" }),
+    });
+    mixed *tail = ({
+        ({ "xsize", "B" }), ({ "ysize", "B" }),
+        ({ "level", "H" }), ({ "font", "H" }),
+        ({ "max_hp", "I" }), ({ "hp", "I" }),
+        ({ "boss", "B" }), ({ "body", "H" }),
+    });
+    if (moving)
+        return head + ({ ({ "tick", "I" }), ({ "move", "pos6" }) }) +
+            tail;
+    return head + ({ ({ "pos", "pos3" }) }) + tail;
+}
+
+// cmd 混淆管線（map 連線）：cryptKey 依 packet_keys 輪替，
+// state0 = k0，之後 state = state*k1 + k2；wire cmd ^=
+// (state >> 16) & 0x7fff。引擎的 cmd_xor_lcg 以 seed=k0、
+// pre_advance=2 表達 rAthena 的初始兩步
+// （(((k0*k1)+k2)*k1)+k2），之後每封包推進一次，收送同形狀。
+mixed *crypto_steps() {
+    if (!packet_keys) return ({});
+    return ({ ({ "cmd_xor_lcg", packet_keys[0], packet_keys[1],
+                 packet_keys[2], 16, 0x7fff, 2 }) });
+}
+
+mapping base_config() {
+    return ([
+        "endian": "<",
+        "cmd_offset": 0, "cmd_size": 2,
+        "len_offset": 2, "len_size": 2, "len_bias": 0,
+        "len_variable_only": 1,
+        "unknown": "error",
+    ]);
+}
+
+void define_ro_protocols() {
+    // ---- 登入 Login ------------------------------------------------------
+    mapping login_packets = ([
+        // CA_LOGIN：固定 55，version + 帳號 + 密碼 + clienttype
+        0x0064: ([ "len": 55, "handler": "on_login", "fields": ({
+            ({ "version", "I" }), ({ "name", "s24" }),
+            ({ "pass", "s24" }), ({ "clienttype", "B" }),
+        }) ]),
+        // AC_REFUSE_LOGIN：固定 23，錯誤碼 + 封鎖日期字串
+        0x006a: ([ "len": 23, "fields": ({
+            ({ "code", "B" }), ({ "block_date", "s20" }),
+        }) ]),
+    ]);
+    if (packetver >= 20170315) {
+        // AC_ACCEPT_LOGIN（0x0ac4）：變長，含 web token 與
+        // char server 清單（ip/port/name/users/type/new/unknown128）
+        login_packets[0x0ac4] = ([ "len": -1, "fields": ({
+            ({ "auth", "I" }), ({ "account_id", "I" }),
+            ({ "login2", "I" }), ({ "last_ip", "I" }),
+            ({ "last_login", "s26" }), ({ "sex", "B" }),
+            ({ "token", "s17" }),
+            ([ "name": "servers", "type": "array",
+               "fields": ({
+                   ({ "ip", "I" }), ({ "port", "H" }),
+                   ({ "name", "s20" }), ({ "users", "H" }),
+                   ({ "type", "H" }), ({ "new", "H" }),
+                   ({ "unknown", "bytes128" }),
+               }) ]),
+        }) ]);
+    } else {
+        // AC_ACCEPT_LOGIN（0x0069 經典）：無 token、server 紀錄短形
+        login_packets[0x0069] = ([ "len": -1, "fields": ({
+            ({ "auth", "I" }), ({ "account_id", "I" }),
+            ({ "login2", "I" }), ({ "last_ip", "I" }),
+            ({ "last_login", "s26" }), ({ "sex", "B" }),
+            ([ "name": "servers", "type": "array",
+               "fields": ({
+                   ({ "ip", "I" }), ({ "port", "H" }),
+                   ({ "name", "s20" }), ({ "users", "H" }),
+                   ({ "type", "H" }), ({ "new", "H" }),
+               }) ]),
+        }) ]);
+    }
+    mapping cfg = base_config();
+    cfg["packets"] = merge_imported(login_packets);
+    mmorpg_proto_define("ro_login", cfg);
+
+    // ---- 角色 Char -------------------------------------------------------
+    // 連線開頭 client 先送 4 bytes account_id（prefix_bytes 跳過），
+    // 之後才是封包流。
+    mapping char_packets = ([
+        // CH_ENTER：固定 17
+        0x0065: ([ "len": 17, "handler": "on_char_enter", "fields": ({
+            ({ "account_id", "I" }), ({ "auth", "I" }),
+            ({ "login2", "I" }), ({ "unknown", "H" }),
+            ({ "sex", "B" }),
+        }) ]),
+        // HC_ACCEPT_ENTER：變長，total/premium/extension + 紀錄陣列
+        0x006b: ([ "len": -1, "fields": ({
+            ({ "total", "B" }), ({ "premium_start", "B" }),
+            ({ "premium_end", "B" }), ({ "extension", "s20" }),
+            ([ "name": "chars", "type": "array",
+               "fields": charinfo_fields() ]),
+        }) ]),
+        // HC_REFUSE_ENTER / 創角失敗 / 刪角失敗：固定 3，錯誤碼
+        0x006c: ([ "len": 3, "fields": ({ ({ "code", "B" }) }) ]),
+        0x006e: ([ "len": 3, "fields": ({ ({ "code", "B" }) }) ]),
+        0x0070: ([ "len": 3, "fields": ({ ({ "code", "B" }) }) ]),
+        // CH_SELECT_CHAR：固定 3，slot
+        0x0066: ([ "len": 3, "handler": "on_char_select",
+                   "fields": ({ ({ "slot", "B" }) }) ]),
+        // CH_MAKE_CHAR：name + slot + haircolor + hairstyle
+        // （20151001+ 形狀尾端 job；舊形狀以 x2 補齊同長）
+        0x0067: ([ "len": 37, "handler": "on_ro_char_create",
+                   "fields": ({
+                       ({ "name", "s24" }), ({ "slot", "B" }),
+                       ({ "hair_color", "H" }), ({ "hair", "H" }),
+                       ({ "job", "H" }), ({ "x1", "x2" }),
+                   }) ]),
+        // CH_DELETE_CHAR：char_id + email
+        0x0068: ([ "len": 46, "handler": "on_ro_char_delete",
+                   "fields": ({
+                       ({ "char_id", "I" }), ({ "email", "s40" }),
+                   }) ]),
+        // HC_ACCEPT_DELETECHAR：固定 2
+        0x006f: ([ "len": 2, "fields": ({}) ]),
+    ]);
+    if (packetver >= 20170315) {
+        // HC_NOTIFY_ZONESVR（0x0ac5）：char_id + map + ip/port/domain
+        char_packets[0x0ac5] = ([ "len": 156, "fields": ({
+            ({ "char_id", "I" }), ({ "map", "s16" }),
+            ({ "ip", "I" }), ({ "port", "H" }),
+            ({ "domain", "s128" }),
+        }) ]);
+    } else {
+        // HC_NOTIFY_ZONESVR（0x0071 經典）：char_id + map + ip/port
+        char_packets[0x0071] = ([ "len": 28, "fields": ({
+            ({ "char_id", "I" }), ({ "map", "s16" }),
+            ({ "ip", "I" }), ({ "port", "H" }),
+        }) ]);
+    }
+    cfg = base_config();
+    cfg["prefix_bytes"] = 4;
+    cfg["packets"] = merge_imported(char_packets);
+    mmorpg_proto_define("ro_char", cfg);
+
+    // ---- 地圖 Map --------------------------------------------------------
+    mapping map_packets = ([
+        // CZ_ENTER：固定 19（連線開頭另有 4 bytes account_id）
+        0x0072: ([ "len": 19, "handler": "on_map_enter", "fields": ({
+            ({ "account_id", "I" }), ({ "char_id", "I" }),
+            ({ "auth", "I" }), ({ "tick", "I" }), ({ "sex", "B" }),
+        }) ]),
+        // ZC_ACCEPT_ENTER：tick + packed pos + 視野尺寸
+        0x0073: ([ "len": 11, "fields": ({
+            ({ "tick", "I" }), ({ "pos", "pos3" }),
+            ({ "xsize", "B" }), ({ "ysize", "B" }),
+        }) ]),
+        // CZ_LOADEND_ACK / CZ_REQUEST_TIME / ZC_NOTIFY_TIME
+        0x007d: ([ "len": 2, "handler": "on_ro_load_end",
+                   "fields": ({}) ]),
+        0x007e: ([ "len": 6, "handler": "on_ro_tick",
+                   "fields": ({ ({ "tick", "I" }) }) ]),
+        0x007f: ([ "len": 6, "fields": ({ ({ "tick", "I" }) }) ]),
+        // ZC_NOTIFY_STANDENTRY（經典 spawn）：固定 54
+        0x0078: ([ "len": 54, "fields": ({
+            ({ "entity_id", "I" }), ({ "speed", "H" }),
+            ({ "opt1", "H" }), ({ "opt2", "H" }),
+            ({ "option", "I" }), ({ "class", "H" }),
+            ({ "hair", "H" }), ({ "weapon", "H" }),
+            ({ "head_bottom", "H" }), ({ "shield", "H" }),
+            ({ "head_top", "H" }), ({ "head_mid", "H" }),
+            ({ "hair_color", "H" }), ({ "clothes_color", "H" }),
+            ({ "head_dir", "H" }), ({ "guild_id", "I" }),
+            ({ "emblem", "H" }), ({ "manner", "H" }),
+            ({ "opt3", "H" }), ({ "karma", "B" }),
+            ({ "sex", "B" }), ({ "pos", "pos3" }),
+            ({ "xsize", "B" }), ({ "ysize", "B" }),
+            ({ "state", "B" }),
+        }) ]),
+        // ZC_NOTIFY_VANISH：entity + type（0 消失 1 死亡 2 登出）
+        0x0080: ([ "len": 7, "fields": ({
+            ({ "entity_id", "I" }), ({ "reason", "B" }),
+        }) ]),
+        // CZ_REQUEST_MOVE / MOVE2：packed 目的地 dest
+        0x0085: ([ "len": 5, "handler": "on_ro_move",
+                   "fields": ({ ({ "pos", "pos3" }) }) ]),
+        0x035f: ([ "len": 5, "handler": "on_ro_move",
+                   "fields": ({ ({ "pos", "pos3" }) }) ]),
+        // ZC_NOTIFY_MOVE：entity + src/dst packed + tick（移動通知）
+        0x0086: ([ "len": 16, "fields": ({
+            ({ "entity_id", "I" }), ({ "move", "pos6" }),
+            ({ "tick", "I" }),
+        }) ]),
+        // CZ_REQUEST_ACT：target + action（0 攻擊 2 坐下 3 站起）
+        0x0089: ([ "len": 7, "handler": "on_attack", "fields": ({
+            ({ "target_id", "I" }), ({ "action", "B" }),
+        }) ]),
+        // ZC_NOTIFY_ACT：戰鬥結果
+        0x008a: ([ "len": 29, "fields": ({
+            ({ "attacker_id", "I" }), ({ "target_id", "I" }),
+            ({ "tick", "I" }), ({ "src_speed", "I" }),
+            ({ "dst_speed", "I" }), ({ "damage", "h" }),
+            ({ "div", "H" }), ({ "type", "B" }),
+            ({ "damage2", "h" }),
+        }) ]),
+        // CZ_REQUEST_CHAT / ZC_NOTIFY_CHAT：變長，text 以 \0 結尾，
+        // 形狀 "角色名 : 訊息"
+        0x008c: ([ "len": -1, "handler": "on_chat",
+                   "fields": ({ ({ "text", "z" }) }) ]),
+        0x008d: ([ "len": -1, "fields": ({
+            ({ "entity_id", "I" }), ({ "text", "z" }),
+        }) ]),
+        // ZC_ITEM_ENTRY / ZC_ITEM_DISAPPEAR：地面物品
+        0x009d: ([ "len": 17, "fields": ({
+            ({ "entity_id", "I" }), ({ "item_id", "H" }),
+            ({ "identify", "B" }), ({ "x", "H" }), ({ "y", "H" }),
+            ({ "count", "H" }), ({ "subx", "B" }), ({ "suby", "B" }),
+        }) ]),
+        0x00a1: ([ "len": 6, "fields": ({
+            ({ "entity_id", "I" }),
+        }) ]),
+        // ZC_NPCACK_MAPMOVE：傳送結果 map + 座標
+        0x0091: ([ "len": 22, "fields": ({
+            ({ "map", "s16" }), ({ "x", "H" }), ({ "y", "H" }),
+        }) ]),
+        // ZC_NOTIFY_PLAYERCHAT（自己說話回顯形狀）
+        0x008e: ([ "len": -1, "fields": ({
+            ({ "text", "z" }),
+        }) ]),
+        // CZ_REQNAME / ZC_ACK_REQNAME：現代 spawn 無名字欄，
+        // client 以 entity_id 問名（map_d entity_name 回覆）
+        0x0094: ([ "len": 6, "handler": "on_ro_reqname",
+                   "fields": ({ ({ "target_id", "I" }) }) ]),
+        0x0095: ([ "len": 30, "fields": ({
+            ({ "target_id", "I" }), ({ "name", "s24" }),
+        }) ]),
+        // CZ_CONTACTNPC：點 NPC（npc_id 為 map_d 合成 NAID，
+        // 見 map_d ro_npc_id；type 1 對話形狀）
+        0x0090: ([ "len": 7, "handler": "on_ro_contact_npc",
+                   "fields": ({
+                       ({ "npc_id", "I" }), ({ "type", "B" }),
+                   }) ]),
+        // ZC_PAR_CHANGE：狀態參數（var_id：5 HP、6 MaxHP、
+        // 7 SP、8 MaxSP、20 Zeny，公開形狀）
+        0x00b0: ([ "len": 8, "fields": ({
+            ({ "var_id", "H" }), ({ "value", "I" }),
+        }) ]),
+        // ---- 技能封包族 -----------------------------------------
+        // ZC_SKILLINFO_UPDATE / ZC_SKILLINFO_LIST（技能清單）
+        0x010e: ([ "len": 11, "fields": ({
+            ({ "skill_id", "H" }), ({ "level", "H" }),
+            ({ "sp_cost", "H" }), ({ "range", "H" }),
+            ({ "upgradable", "B" }),
+        }) ]),
+        0x010f: ([ "len": -1, "fields": ({
+            ([ "name": "skills", "type": "array",
+               "fields": ({
+                   ({ "skill_id", "H" }), ({ "type", "I" }),
+                   ({ "level", "H" }), ({ "sp_cost", "H" }),
+                   ({ "range", "H" }), ({ "name", "s24" }),
+                   ({ "upgradable", "B" }),
+               }) ]),
+        }) ]),
+        // ZC_ACK_TOUSESKILL：施放失敗回覆（cause 近似對映
+        // demo code，見 map_d send_cast_result）
+        0x0110: ([ "len": 12, "fields": ({
+            ({ "skill_id", "H" }), ({ "btype", "I" }),
+            ({ "item_id", "H" }), ({ "result", "B" }),
+            ({ "cause", "B" }),
+        }) ]),
+        // CZ_UPGRADE_SKILLLEVEL：技能升級
+        0x0112: ([ "len": 4, "handler": "on_ro_skill_upgrade",
+                   "fields": ({ ({ "skill_id", "H" }) }) ]),
+        // CZ_USE_SKILL / CZ_USE_SKILL_TOGROUND：施放（目標/地面）
+        0x0113: ([ "len": 10, "handler": "on_ro_use_skill",
+                   "fields": ({
+                       ({ "level", "H" }), ({ "skill_id", "H" }),
+                       ({ "target_id", "I" }),
+                   }) ]),
+        0x0116: ([ "len": 10, "handler": "on_ro_use_skill_ground",
+                   "fields": ({
+                       ({ "level", "H" }), ({ "skill_id", "H" }),
+                       ({ "x", "H" }), ({ "y", "H" }),
+                   }) ]),
+        // ZC_USE_SKILL：治療顯示（skill/heal/src/dst/result）
+        0x0114: ([ "len": 15, "fields": ({
+            ({ "skill_id", "H" }), ({ "heal", "h" }),
+            ({ "src_id", "I" }), ({ "dst_id", "I" }),
+            ({ "result", "B" }),
+        }) ]),
+        // ZC_NOTIFY_SKILL：技能命中結果（傷害/等級/段數）
+        0x011a: ([ "len": 31, "fields": ({
+            ({ "skill_id", "H" }), ({ "src_id", "I" }),
+            ({ "dst_id", "I" }), ({ "tick", "I" }),
+            ({ "src_speed", "I" }), ({ "dst_speed", "I" }),
+            ({ "damage", "h" }), ({ "level", "H" }),
+            ({ "div", "H" }), ({ "type", "B" }),
+        }) ]),
+        // ZC_USESKILL_ACK：詠唱開始（cast_ms 後結算）
+        0x013e: ([ "len": 24, "fields": ({
+            ({ "src_id", "I" }), ({ "dst_id", "I" }),
+            ({ "x", "H" }), ({ "y", "H" }),
+            ({ "skill_id", "H" }), ({ "element", "I" }),
+            ({ "cast_ms", "I" }),
+        }) ]),
+        // ---- 商店封包族 -----------------------------------------
+        // ZC_SELECT_DEALTYPE / CZ_ACK_SELECT_DEALTYPE
+        // （deal_type 0 買、1 賣）
+        0x00c4: ([ "len": 6, "fields": ({
+            ({ "npc_id", "I" }),
+        }) ]),
+        0x00c5: ([ "len": 7, "handler": "on_ro_select_dealtype",
+                   "fields": ({
+                       ({ "npc_id", "I" }), ({ "deal_type", "B" }),
+                   }) ]),
+        // ZC_PC_PURCHASE_ITEMLIST / ZC_PC_SELL_ITEMLIST：
+        // 變長清單，item_id 寬度依 packetver 門檻（見上）
+        0x00c6: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": ({
+                   ({ "price", "I" }),
+                   ({ "discount_price", "I" }),
+                   ({ "item_type", "B" }),
+                   ({ "item_id", item_id_type() }),
+               }) ]),
+        }) ]),
+        0x00c7: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": ({
+                   ({ "index", "H" }), ({ "price", "I" }),
+                   ({ "discount_price", "I" }),
+               }) ]),
+        }) ]),
+        // CZ_PC_PURCHASE_ITEMLIST / CZ_PC_SELL_ITEMLIST：
+        // 買以 item_id、賣以背包 index（map_d 對映 aegis）
+        0x00c8: ([ "len": -1, "handler": "on_ro_purchase",
+                   "fields": ({
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "count", "H" }),
+                              ({ "item_id", item_id_type() }),
+                          }) ]),
+                   }) ]),
+        0x00c9: ([ "len": -1, "handler": "on_ro_sell",
+                   "fields": ({
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "index", "H" }),
+                              ({ "count", "H" }),
+                          }) ]),
+                   }) ]),
+        // ZC_ACK_PC_PURCHASE_ITEMLIST / _SELL_：result 0 成功
+        0x00ca: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x00cb: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        // ---- NPC 對話封包族 -------------------------------------
+        // ZC_SAY_DIALOG / ZC_WAIT_DIALOG / ZC_CLOSE_DIALOG /
+        // ZC_MENU_LIST（選項以 ':' 串接、尾端 ':'，公開形狀）；
+        // CZ_REQ_NEXT_SCRIPT / CZ_CHOOSE_MENU（select 1..n，
+        // 255 取消）/ CZ_CLOSE_DIALOG。輸入：ZC_OPEN_EDITDLG
+        // （數字）/ ZC_OPEN_EDITDLGSTR（字串），回覆
+        // CZ_REQ_EDITDLG / CZ_REQ_EDITDLGSTR。script_d 的
+        // mes/next/close/menu/input 在 ro 模式改送此族，
+        // npc_id 為 map_d 合成 NAID（910001+序）。
+        0x00b4: ([ "len": -1, "fields": ({
+            ({ "npc_id", "I" }), ({ "text", "z" }),
+        }) ]),
+        0x00b5: ([ "len": 6, "fields": ({
+            ({ "npc_id", "I" }),
+        }) ]),
+        0x00b6: ([ "len": 6, "fields": ({
+            ({ "npc_id", "I" }),
+        }) ]),
+        0x00b7: ([ "len": -1, "fields": ({
+            ({ "npc_id", "I" }), ({ "text", "z" }),
+        }) ]),
+        0x00b8: ([ "len": 7, "handler": "on_ro_choose_menu",
+                   "fields": ({
+                       ({ "npc_id", "I" }), ({ "select", "B" }),
+                   }) ]),
+        0x00b9: ([ "len": 6, "handler": "on_ro_next_script",
+                   "fields": ({ ({ "npc_id", "I" }) }) ]),
+        0x0142: ([ "len": 6, "fields": ({
+            ({ "npc_id", "I" }),
+        }) ]),
+        0x0143: ([ "len": 10, "handler": "on_ro_editdlg",
+                   "fields": ({
+                       ({ "npc_id", "I" }), ({ "value", "I" }),
+                   }) ]),
+        0x0144: ([ "len": 6, "fields": ({
+            ({ "npc_id", "I" }),
+        }) ]),
+        0x0145: ([ "len": -1, "handler": "on_ro_editdlgstr",
+                   "fields": ({
+                       ({ "npc_id", "I" }), ({ "text", "z" }),
+                   }) ]),
+        0x0146: ([ "len": 6, "handler": "on_ro_close_dialog",
+                   "fields": ({ ({ "npc_id", "I" }) }) ]),
+        // ---- 物品封包族（拾取/使用/穿脫）-----------------------
+        // CZ_ITEM_PICKUP：地面 entity id。ZC_ITEM_PICKUP_ACK：
+        // index/count/item_id/identify/damaged/refine/cards/
+        // location/type/result（result 0 成功、非 0 失敗近似
+        // demo code）；item_id 寬度依 packetver 門檻。
+        // CZ_USE_ITEM：背包 index + account_id，ack
+        // ZC_USE_ITEM_ACK（index/count/result，result 1 成功）。
+        // CZ_REQ_WEAR_EQUIP / CZ_REQ_TAKEOFF_EQUIP 以 index
+        // 指定，ack 帶 location 位元（map_d ro_equip_location）
+        // 與 result（1 成功 0 失敗）。index 對映：index 2 起
+        // 依 query_inventory keys 序、server 端快照對映，
+        // 背包清單封包（0x00a3/0x00a4 族）同序送出。
+        0x009f: ([ "len": 6, "handler": "on_ro_pickup",
+                   "fields": ({ ({ "ground_id", "I" }) }) ]),
+        0x00a0: ([ "len": wide_item_id() ? 25 : 23, "fields": ({
+            ({ "index", "H" }), ({ "count", "H" }),
+            ({ "item_id", item_id_type() }),
+            ({ "identify", "B" }), ({ "damaged", "B" }),
+            ({ "refine", "B" }),
+            ({ "card1", "H" }), ({ "card2", "H" }),
+            ({ "card3", "H" }), ({ "card4", "H" }),
+            ({ "location", "H" }), ({ "item_type", "B" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x00a7: ([ "len": 8, "handler": "on_ro_use_item",
+                   "fields": ({
+                       ({ "index", "H" }),
+                       ({ "account_id", "I" }),
+                   }) ]),
+        0x01c8: ([ "len": 7, "fields": ({
+            ({ "index", "H" }), ({ "count", "H" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x00a9: ([ "len": 6, "handler": "on_ro_wear_equip",
+                   "fields": ({
+                       ({ "index", "H" }), ({ "location", "H" }),
+                   }) ]),
+        0x00aa: ([ "len": 7, "fields": ({
+            ({ "index", "H" }), ({ "location", "H" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x00ab: ([ "len": 4, "handler": "on_ro_takeoff_equip",
+                   "fields": ({ ({ "index", "H" }) }) ]),
+        0x00ac: ([ "len": 7, "fields": ({
+            ({ "index", "H" }), ({ "location", "H" }),
+            ({ "result", "B" }),
+        }) ]),
+        // ---- 背包/裝備清單封包族 --------------------------------
+        // ZC_NORMAL_ITEMLIST / ZC_EQUIPMENT_ITEMLIST（經典
+        // 0x00a3/0x00a4）與現代族 0x0b09/0x0b0a（門檻見
+        // inventory_list_cmd；兩代 cmd 都定義、送出依門檻
+        // 選一）。index 2 起依 map_d 背包快照序，與使用/穿脫
+        // 同一對映；裝備紀錄以 aegis 種類為一格（同種多件
+        // 合併一格、代表實例欄位，誠實骨架）。
+        // ZC_DELETE_ITEM_FROM_BODY：背包移除通知（存倉/交易
+        // 託管時送，index + count）。
+        0x00a3: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": normal_item_fields() ]),
+        }) ]),
+        0x00a4: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": equip_item_fields() ]),
+        }) ]),
+        0x0b09: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": normal_item_fields() ]),
+        }) ]),
+        0x0b0a: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": equip_item_fields() ]),
+        }) ]),
+        0x00af: ([ "len": 6, "fields": ({
+            ({ "index", "H" }), ({ "count", "H" }),
+        }) ]),
+        // ---- 倉庫封包族 -----------------------------------------
+        // ZC_STORE_NORMAL/EQUIPMENT_ITEMLIST（0x00a5/0x00a6，
+        // 紀錄同背包、index 1 起依 map_d 倉庫快照序）；
+        // ZC_NOTIFY_STOREITEM_COUNTINFO（0x00f2 已用/容量）；
+        // CZ_MOVE_ITEM_FROM_BODY_TO_STORE（0x00f3 背包 index
+        // + 數量存入）/ ZC_ADD_ITEM_TO_STORE（0x00f4 存入
+        // ack，倉庫 index + 數量 + 物品形狀）；CZ_MOVE_ITEM_
+        // FROM_STORE_TO_BODY（0x00f5 倉庫 index + 數量取出）
+        // / ZC_DELETE_ITEM_FROM_STORE（0x00f6 取出 ack，取出
+        // 物品另以 0x00a0 入包通知）；CZ_CLOSE_STORE /
+        // ZC_CLOSE_STORE（0x00f7/0x00f8）。開倉無 CZ 封包
+        // （真流程經 NPC script openstorage；本骨架另有
+        // @storage 觸發同一結算，見 map_d）。公會倉庫共用
+        // 同族封包，session 種類由 map_d 記錄。
+        0x00a5: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": normal_item_fields() ]),
+        }) ]),
+        0x00a6: ([ "len": -1, "fields": ({
+            ([ "name": "items", "type": "array",
+               "fields": equip_item_fields() ]),
+        }) ]),
+        0x00f2: ([ "len": 6, "fields": ({
+            ({ "cur_count", "H" }), ({ "max_count", "H" }),
+        }) ]),
+        0x00f3: ([ "len": 8, "handler": "on_ro_storage_deposit",
+                   "fields": ({
+                       ({ "index", "H" }), ({ "amount", "I" }),
+                   }) ]),
+        0x00f4: ([ "len": wide_item_id() ? 23 : 21, "fields": ({
+            ({ "index", "H" }), ({ "amount", "I" }),
+            ({ "item_id", item_id_type() }),
+            ({ "identify", "B" }), ({ "damaged", "B" }),
+            ({ "refine", "B" }),
+            ({ "card1", "H" }), ({ "card2", "H" }),
+            ({ "card3", "H" }), ({ "card4", "H" }),
+        }) ]),
+        0x00f5: ([ "len": 8, "handler": "on_ro_storage_withdraw",
+                   "fields": ({
+                       ({ "index", "H" }), ({ "amount", "I" }),
+                   }) ]),
+        0x00f6: ([ "len": 8, "fields": ({
+            ({ "index", "H" }), ({ "amount", "I" }),
+        }) ]),
+        0x00f7: ([ "len": 2, "handler": "on_ro_storage_close",
+                   "fields": ({}) ]),
+        0x00f8: ([ "len": 2, "fields": ({}) ]),
+        // ---- 交易封包族 -----------------------------------------
+        // CZ_REQ_EXCHANGE_ITEM（0x00e4 對象 char_id）/
+        // ZC_REQ_EXCHANGE_ITEM（0x00e5 邀請者名）；
+        // CZ_ACK_EXCHANGE_ITEM（0x00e6 result 3 接受、其餘
+        // 拒絕）/ ZC_ACK_EXCHANGE_ITEM（0x00e7 result 3
+        // 接受、4 拒絕、其餘失敗近似）；CZ_ADD_EXCHANGE_ITEM
+        // （0x00e8 背包 index + 數量，index 0 = zeny）/
+        // ZC_ADD_EXCHANGE_ITEM（0x00e9 對方放入通知，zeny 時
+        // item_id 0）/ ZC_ACK_ADD_EXCHANGE_ITEM（0x00ea 自己
+        // 放入 ack，result 0 成功）；CZ_CONCLUDE_EXCHANGE_ITEM
+        // （0x00eb 鎖定）/ ZC_CONCLUDE_EXCHANGE_ITEM（0x00ec
+        // who 0 自己 1 對方）；CZ_EXEC_EXCHANGE_ITEM（0x00ed
+        // 最終確認）/ ZC_EXEC_EXCHANGE_ITEM（0x00f0 result
+        // 0 成功）；CZ_CANCEL_EXCHANGE_ITEM（0x00ee）/
+        // ZC_CANCEL_EXCHANGE_ITEM（0x00ef）。結算走 trade_d
+        // escrow：鎖定即 confirm（雙方鎖定原子交換），exec
+        // 在已交換後回成功 ack（形狀近似，見 map_d）。
+        0x00e4: ([ "len": 6, "handler": "on_ro_trade_request",
+                   "fields": ({ ({ "target_id", "I" }) }) ]),
+        0x00e5: ([ "len": 26, "fields": ({
+            ({ "name", "s24" }),
+        }) ]),
+        0x00e6: ([ "len": 3, "handler": "on_ro_trade_ack",
+                   "fields": ({ ({ "result", "B" }) }) ]),
+        0x00e7: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x00e8: ([ "len": 8, "handler": "on_ro_trade_add",
+                   "fields": ({
+                       ({ "index", "H" }), ({ "amount", "I" }),
+                   }) ]),
+        0x00e9: ([ "len": wide_item_id() ? 21 : 19, "fields": ({
+            ({ "amount", "I" }),
+            ({ "item_id", item_id_type() }),
+            ({ "identify", "B" }), ({ "damaged", "B" }),
+            ({ "refine", "B" }),
+            ({ "card1", "H" }), ({ "card2", "H" }),
+            ({ "card3", "H" }), ({ "card4", "H" }),
+        }) ]),
+        0x00ea: ([ "len": 5, "fields": ({
+            ({ "index", "H" }), ({ "result", "B" }),
+        }) ]),
+        0x00eb: ([ "len": 2, "handler": "on_ro_trade_conclude",
+                   "fields": ({}) ]),
+        0x00ec: ([ "len": 3, "fields": ({
+            ({ "who", "B" }),
+        }) ]),
+        0x00ed: ([ "len": 2, "handler": "on_ro_trade_exec",
+                   "fields": ({}) ]),
+        0x00ee: ([ "len": 2, "handler": "on_ro_trade_cancel",
+                   "fields": ({}) ]),
+        0x00ef: ([ "len": 2, "fields": ({}) ]),
+        0x00f0: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        // ---- 露天商店封包族 -------------------------------------
+        // ZC_OPENSTORE（0x012d 可上架格數，@vending 觸發；
+        // 真流程經 MC_VENDING 技能，本骨架以 @ 指令為入口）；
+        // CZ_REQ_OPENSTORE（0x012f 標題 s80 + {背包 index/
+        // 數量/價格}）/ CZ_REQ_OPENSTORE2（0x01b2 多 result
+        // 1 開攤 0 取消）；CZ_REQ_CLOSESTORE（0x012e 收攤）；
+        // ZC_STORE_ENTRY（0x0131 攤位看板 owner+標題 s80，
+        // AOI 廣播）/ ZC_DISAPPEAR_ENTRY（0x0132 看板消失）；
+        // CZ_REQ_BUY_FROMMC（0x0130 賣家 account_id 請求清單）
+        // / ZC_PC_PURCHASE_ITEMLIST_FROMMC（0x0133 owner+
+        // vender_id+清單；0x0800 為 unique id 變體同形定義）；
+        // CZ_PC_PURCHASE_ITEMLIST_FROMMC（0x0134 賣家+
+        // {數量/index}）/ 0x0801 多 unique id；
+        // ZC_PC_PURCHASE_RESULT_FROMMC（0x0135 index/數量/
+        // result 0 成功 1 zeny 不足 4 存量不足 6 資訊錯誤）；
+        // ZC_PC_PURCHASE_MYITEMLIST（0x0136 賣家自己清單）+
+        // ZC_ACK_OPENSTORE2（0x0a28 result 0 成功 1 失敗）；
+        // ZC_DELETEITEM_FROM_MCSTORE（0x0137 售出通知，
+        // >= 20141016 帶買家/日期/zeny）。結算走 trade_d
+        // 託管（含離線攤購買、稅、待退回），index 為清單
+        // 快照序（2 起），見 map_d ro 露天段。owner 以
+        // char_id 表達（本骨架 account/char 同號段近似，
+        // 同交易 target_id 形狀）。
+        0x012d: ([ "len": 4, "fields": ({
+            ({ "num", "H" }),
+        }) ]),
+        0x012f: ([ "len": -1, "handler": "on_ro_vending_open",
+                   "fields": ({
+                       ({ "title", "s80" }),
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "index", "H" }),
+                              ({ "amount", "H" }),
+                              ({ "price", "I" }),
+                          }) ]),
+                   }) ]),
+        0x01b2: ([ "len": -1, "handler": "on_ro_vending_open2",
+                   "fields": ({
+                       ({ "title", "s80" }),
+                       ({ "result", "B" }),
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "index", "H" }),
+                              ({ "amount", "H" }),
+                              ({ "price", "I" }),
+                          }) ]),
+                   }) ]),
+        0x012e: ([ "len": 2, "handler": "on_ro_vending_close",
+                   "fields": ({}) ]),
+        0x0131: ([ "len": 86, "fields": ({
+            ({ "owner_id", "I" }), ({ "title", "s80" }),
+        }) ]),
+        0x0132: ([ "len": 6, "fields": ({
+            ({ "owner_id", "I" }),
+        }) ]),
+        0x0130: ([ "len": 6, "handler": "on_ro_vending_list",
+                   "fields": ({ ({ "owner_id", "I" }) }) ]),
+        0x0133: ([ "len": -1, "fields": ({
+            ({ "owner_id", "I" }), ({ "vender_id", "I" }),
+            ([ "name": "items", "type": "array",
+               "fields": vending_item_fields(0) ]),
+        }) ]),
+        0x0800: ([ "len": -1, "fields": ({
+            ({ "owner_id", "I" }), ({ "vender_id", "I" }),
+            ([ "name": "items", "type": "array",
+               "fields": vending_item_fields(0) ]),
+        }) ]),
+        0x0134: ([ "len": -1, "handler": "on_ro_vending_buy",
+                   "fields": ({
+                       ({ "owner_id", "I" }),
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "amount", "H" }),
+                              ({ "index", "H" }),
+                          }) ]),
+                   }) ]),
+        0x0801: ([ "len": -1, "handler": "on_ro_vending_buy2",
+                   "fields": ({
+                       ({ "owner_id", "I" }),
+                       ({ "unique_id", "I" }),
+                       ([ "name": "items", "type": "array",
+                          "fields": ({
+                              ({ "amount", "H" }),
+                              ({ "index", "H" }),
+                          }) ]),
+                   }) ]),
+        0x0135: ([ "len": 7, "fields": ({
+            ({ "index", "H" }), ({ "amount", "H" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x0136: ([ "len": -1, "fields": ({
+            ({ "owner_id", "I" }),
+            ([ "name": "items", "type": "array",
+               "fields": vending_item_fields(1) ]),
+        }) ]),
+        0x0a28: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x0137: ([ "len": packetver >= 20141016 ? 18 : 6,
+                   "fields": packetver >= 20141016 ? ({
+                       ({ "index", "H" }), ({ "amount", "H" }),
+                       ({ "buyer_id", "I" }), ({ "date", "I" }),
+                       ({ "zeny", "I" }),
+                   }) : ({
+                       ({ "index", "H" }), ({ "amount", "H" }),
+                   }) ]),
+        // ---- 郵件 Rodex 封包族 -----------------------------------
+        // 佈局依 rAthena packets_struct.hpp / clif_packetdb /
+        // clif.cpp 查證（packetver 20211103 形狀，門檻見
+        // mail_*_cmd）。ZC_NOTIFY_UNREADMAIL（0x09e7 result
+        // 1 有未讀）；CZ_OPEN_MAILBOX（>= 20170419 0x0ac0
+        // 三個 Upper_MailID，其餘 0x09e8 opentype+Upper）/
+        // CZ_CLOSE_MAILBOX（0x09e9）；CZ_REQ_NEXT_MAIL_LIST
+        // （0x09ee）/ CZ_REQ_REFRESH_MAIL_LIST（>= 20170419
+        // 0x0ac1 Upper+unknown16，其餘 0x09ef）皆回清單
+        // mail_list_cmd（>= 20170419 全送、表頭 IsEnd=1；
+        // 舊形狀 opentype/cnt/IsEnd）；CZ_REQ_READ_MAIL
+        // （0x09ea）/ ZC_ACK_READ_RODEX（mail_read_ack_cmd，
+        // 內文 z 字串後接附件紀錄陣列，text_len 含結尾
+        // \0）；CZ_REQ_OPEN_WRITE_MAIL（0x0a08 收件者）/
+        // ZC_ACK_OPEN_WRITE_MAIL（0x0a12 result 1 成功）；
+        // CZ_CHECK_RECEIVE_CHARACTER_NAME（0x0a13）與
+        // CZ_CHECKNAME2（0x0b97 多 own_char）/
+        // ZC_CHECKNAME（0x0a51 char_id/class/level/name，
+        // 查無回 char_id 0）；CZ_REQ_ADD_ITEM_TO_MAIL
+        // （0x0a04 index/count）/ ZC_ACK_ADD_ITEM_RODEX
+        // （mail_add_ack_cmd，result 0 成功 1 超重 2 錯誤
+        // 3 空間 4 不可交易）；CZ_REQ_REMOVE_ITEM_MAIL
+        // （0x0a06）/ ZC_ACK_REMOVE_ITEM_MAIL（0x0a07
+        // result 1 成功）；CZ_REQ_CANCEL_WRITE_MAIL
+        // （0x0a03）；CZ_REQ_WRITE_MAIL（> 20160600
+        // 0x0a6e 帶 receiver_char_id，其餘 0x09ec；
+        // 標題/內文 z 字串，長度欄含結尾 \0）/
+        // ZC_ACK_WRITE_MAIL（0x09ed result 0 成功 1 失敗
+        // 2 次數 3 物品 4 收件者未確認 5 拒收）；
+        // CZ_REQ_ZENY_FROM_MAIL（0x09f1）/
+        // ZC_ACK_ZENY_FROM_MAIL（0x09f2 result 0 成功
+        // 1 失敗 2 過量）；物品同形 0x09f3/0x09f4；
+        // CZ_REQ_DELETE_MAIL（0x09f5）/
+        // ZC_ACK_DELETE_MAIL（0x09f6，成功才回，同
+        // rAthena）；CZ_RODEX_RETURN（0x0b98 msg_id，
+        // rAthena 未實作，本骨架接 trade_d 退信）。
+        // opentype：0 一般 1 帳號 2 退回（本骨架退回信
+        // 標 2、其餘 0，帳號信箱未建模）。經典郵件族
+        // （< 20150513 的 0x023f 等）未對齊。
+        0x09e7: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x09e9: ([ "len": 2, "handler": "on_ro_mail_close",
+                   "fields": ({}) ]),
+        0x09ea: ([ "len": 11, "handler": "on_ro_mail_read",
+                   "fields": ({
+                       ({ "opentype", "B" }),
+                       ({ "mail_id", "q" }),
+                   }) ]),
+        0x09ed: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x09ee: ([ "len": 11, "handler": "on_ro_mail_list",
+                   "fields": ({
+                       ({ "opentype", "B" }),
+                       ({ "lower_mail_id", "q" }),
+                   }) ]),
+        0x09f1: ([ "len": 11, "handler": "on_ro_mail_get_zeny",
+                   "fields": ({
+                       ({ "mail_id", "q" }),
+                       ({ "opentype", "B" }),
+                   }) ]),
+        0x09f2: ([ "len": 12, "fields": ({
+            ({ "mail_id", "q" }), ({ "opentype", "B" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x09f3: ([ "len": 11, "handler": "on_ro_mail_get_item",
+                   "fields": ({
+                       ({ "mail_id", "q" }),
+                       ({ "opentype", "B" }),
+                   }) ]),
+        0x09f4: ([ "len": 12, "fields": ({
+            ({ "mail_id", "q" }), ({ "opentype", "B" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x09f5: ([ "len": 11, "handler": "on_ro_mail_delete",
+                   "fields": ({
+                       ({ "opentype", "B" }),
+                       ({ "mail_id", "q" }),
+                   }) ]),
+        0x09f6: ([ "len": 11, "fields": ({
+            ({ "opentype", "B" }), ({ "mail_id", "q" }),
+        }) ]),
+        0x0a03: ([ "len": 2, "handler": "on_ro_mail_cancel_write",
+                   "fields": ({}) ]),
+        0x0a04: ([ "len": 6, "handler": "on_ro_mail_add_item",
+                   "fields": ({
+                       ({ "index", "h" }), ({ "count", "h" }),
+                   }) ]),
+        0x0a06: ([ "len": 6,
+                   "handler": "on_ro_mail_remove_item",
+                   "fields": ({
+                       ({ "index", "h" }), ({ "count", "H" }),
+                   }) ]),
+        0x0a07: ([ "len": 9, "fields": ({
+            ({ "result", "B" }), ({ "index", "h" }),
+            ({ "count", "H" }), ({ "weight", "h" }),
+        }) ]),
+        0x0a08: ([ "len": 26,
+                   "handler": "on_ro_mail_open_write",
+                   "fields": ({ ({ "receiver", "s24" }) }) ]),
+        0x0a12: ([ "len": 27, "fields": ({
+            ({ "receiver", "s24" }), ({ "result", "B" }),
+        }) ]),
+        0x0a13: ([ "len": 26, "handler": "on_ro_mail_check_name",
+                   "fields": ({ ({ "name", "s24" }) }) ]),
+        0x0b97: ([ "len": 27, "handler": "on_ro_mail_check_name",
+                   "fields": ({
+                       ({ "name", "s24" }),
+                       ({ "own_char", "B" }),
+                   }) ]),
+        0x0a51: ([ "len": 34, "fields": ({
+            ({ "char_id", "i" }), ({ "class", "h" }),
+            ({ "level", "h" }), ({ "name", "s24" }),
+        }) ]),
+        0x0b98: ([ "len": 6, "handler": "on_ro_mail_return",
+                   "fields": ({ ({ "mail_id", "I" }) }) ]),
+        // ---- 拍賣經典封包族 -------------------------------------
+        // 佈局依 rAthena clif.cpp / packets.hpp /
+        // clif_packetdb.hpp 查證。注意：rAthena 明載拍賣
+        // feature 預設關閉，且 PACKETVER >= 20141112 的
+        // 現代 client 已無拍賣 UI（battle.cpp 會自動停用
+        // feature.auction，值 2 才強制保留）；本骨架仍定義
+        // 經典族供舊 client / roBrowser 舊版形狀對接，現代
+        // client 進不去拍賣視窗屬 client 限制、非 server 缺口。
+        // ZC_AUCTION_WINDOWS（0x025f type 0 開 1 關，@auction
+        // 觸發，同 rAthena atcommand auction 入口）；
+        // CZ_AUCTION_CREATE（0x024b type，取消上架暫存）；
+        // CZ_AUCTION_ADD_ITEM（0x024c 背包 index + count，
+        // 經典恆 1）/ ZC_ACK_AUCTION_ADD_ITEM（0x0256 index
+        // + result 0 成功 1 失敗）；CZ_AUCTION_ADD（0x024d
+        // 起標價/一口價/時數，成功回 0x0250 result 1 確認、
+        // 超過 5 件 result 4、手續費不足 result 5、取消
+        // result 2）；CZ_AUCTION_CANCEL（0x024e 取消刊登，
+        // 成功 result 2、已有出價 result 3、id 錯誤回
+        // 0x025e 形狀 result 2、非賣家 result 1）；
+        // CZ_AUCTION_BUY（0x024f auction_id + 出價金額，達
+        // 一口價立即成交；result 0 失敗 1 成功 6 得標
+        // 7 被超價 8 zeny 不足 9 競標超過 5 件）；
+        // CZ_AUCTION_ITEM_SEARCH（0x0251 type 0 防具 1 武器
+        // 2 卡片 3 雜物 4 名稱搜尋 5 價格上限（auction_id
+        // 欄位重用為價格，char 端實作形狀）+ text s24 +
+        // page）/ CZ_AUCTION_REQ_MY_INFO（0x025c type 0
+        // 我的刊登 1 我的競標）皆回 ZC_AUCTION_ITEM_REQ_
+        // SEARCH（0x0252 pages/count + 83 bytes 紀錄，5 筆
+        // 一頁）；CZ_AUCTION_REQ_MY_SELL_STOP（0x025d 賣家
+        // 提前結標，須已有出價）/ 結標 ack 0x025e result H
+        // （rAthena wire 以 0x025d 送出，屬其註記的經典
+        // client bug；本骨架用 packetdb 登錄形狀走 schema
+        // 混淆管線，誠實差異）。結算走 trade_d 託管（上架費/成交稅/
+        // 被超價退回待領/到期結算），與 rAthena 差異：費用
+        // 為 trade_d 固定上架費而非每小時費、得標物與得款
+        // 走 pending 待領而非郵件寄送、最低加價門檻為
+        // trade_d 形狀（現價 + max(100, 1%)）。
+        0x025f: ([ "len": 6, "fields": ({
+            ({ "type", "I" }),
+        }) ]),
+        0x024b: ([ "len": 4, "handler": "on_ro_auction_create",
+                   "fields": ({ ({ "type", "H" }) }) ]),
+        0x024c: ([ "len": 8, "handler": "on_ro_auction_set_item",
+                   "fields": ({
+                       ({ "index", "H" }), ({ "count", "I" }),
+                   }) ]),
+        0x0256: ([ "len": 5, "fields": ({
+            ({ "index", "H" }), ({ "result", "B" }),
+        }) ]),
+        0x024d: ([ "len": 12, "handler": "on_ro_auction_register",
+                   "fields": ({
+                       ({ "now_money", "I" }),
+                       ({ "max_money", "I" }),
+                       ({ "hours", "H" }),
+                   }) ]),
+        0x024e: ([ "len": 6, "handler": "on_ro_auction_cancel",
+                   "fields": ({ ({ "auction_id", "I" }) }) ]),
+        0x024f: ([ "len": 10, "handler": "on_ro_auction_bid",
+                   "fields": ({
+                       ({ "auction_id", "I" }),
+                       ({ "money", "I" }),
+                   }) ]),
+        0x0250: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x0251: ([ "len": 34, "handler": "on_ro_auction_search",
+                   "fields": ({
+                       ({ "type", "H" }),
+                       ({ "auction_id", "I" }),
+                       ({ "text", "s24" }),
+                       ({ "page", "H" }),
+                   }) ]),
+        0x025c: ([ "len": 4, "handler": "on_ro_auction_my_info",
+                   "fields": ({ ({ "type", "H" }) }) ]),
+        0x0252: ([ "len": -1, "fields": ({
+            ({ "pages", "I" }), ({ "count", "I" }),
+            ([ "name": "auctions", "type": "array",
+               "fields": ({
+                   ({ "auction_id", "I" }),
+                   ({ "seller_name", "s24" }),
+                   ({ "item_id", "H" }),
+                   ({ "item_type", "I" }),
+                   ({ "amount", "H" }),
+                   ({ "identify", "B" }),
+                   ({ "damaged", "B" }),
+                   ({ "refine", "B" }),
+                   ({ "card1", "H" }), ({ "card2", "H" }),
+                   ({ "card3", "H" }), ({ "card4", "H" }),
+                   ({ "now_price", "I" }),
+                   ({ "max_price", "I" }),
+                   ({ "buyer_name", "s24" }),
+                   ({ "delete_time", "I" }),
+               }) ]),
+        }) ]),
+        0x025d: ([ "len": 6, "handler": "on_ro_auction_close",
+                   "fields": ({ ({ "auction_id", "I" }) }) ]),
+        0x025e: ([ "len": 4, "fields": ({
+            ({ "result", "H" }),
+        }) ]),
+        // ---- 寵物封包族 -----------------------------------------
+        // 佈局依 rAthena clif.cpp / packets_struct.hpp /
+        // clif_packetdb.hpp 查證。捕捉：馴服道具使用觸發
+        // ZC_START_CAPTURE（0x019e，無欄位）、CZ_TRYCAPTURE_
+        // MONSTER（0x019f 目標 entity id）/ ZC_TRYCAPTURE_
+        // MONSTER（0x01a0 result 0 失敗 1 成功，輪盤結果）。
+        // 選單 CZ_COMMAND_PET（0x01a1 type 0 資訊 1 餵食
+        // 2 表演 3 收回蛋 4 脫配件）；資訊 ZC_PROPERTY_PET
+        // （0x01a2 名 s24/renamed/level/fullness/relationship/
+        // accessory，>= 20081126 尾端加 job=mob class）；
+        // 餵食結果 ZC_FEED_PET（0x01a3 result + 食物 item_id，
+        // 寬度同 item_id 門檻）；狀態推送 ZC_CHANGESTATE_PET
+        // （0x01a4 type 0 init 1 親密度 2 飢餓 3 配件 4 表演
+        // 5 髮型 6 更新蛋（>= 20180704）+ entity id + data）。
+        // 改名 CZ_RENAME_PET（0x01a5 名 s24，只能改一次）；
+        // 孵化：孵化器使用觸發 ZC_PETEGG_LIST（0x01a6 背包
+        // index 清單）/ CZ_SELECT_PETEGG（0x01a7 index）；
+        // 表情 CZ_PET_ACT（0x01a9 data）/ ZC_PET_ACT
+        // （0x01aa entity id + data，AOI 廣播）。設定
+        // CZ_CONFIG（0x02d8 type/flag，type 2=寵物自動餵食）/
+        // ZC_CONFIG（0x02d9 同形 ack）。進化 CZ_PET_EVOLUTION
+        // （0x09fb 目標蛋 item_id（寬度同門檻）+ 材料
+        // {index/amount}*，>= 20141008）/ ZC_PET_EVOLUTION_
+        // RESULT（0x09fc result 1 無寵物 2 非寵物蛋 3 無配方
+        // 4 材料不足 5 親密度不足 6 成功；本定義表無進化
+        // 配方，已知蛋回 3 誠實近似）。結算走 pet_d。
+        0x019e: ([ "len": 2, "fields": ({}) ]),
+        0x019f: ([ "len": 6, "handler": "on_ro_pet_capture",
+                   "fields": ({ ({ "target_id", "I" }) }) ]),
+        0x01a0: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x01a1: ([ "len": 3, "handler": "on_ro_pet_menu",
+                   "fields": ({ ({ "type", "B" }) }) ]),
+        0x01a2: ([ "len": packetver >= 20081126 ? 37 : 35,
+                   "fields": ({
+            ({ "name", "s24" }), ({ "renamed", "B" }),
+            ({ "level", "h" }), ({ "fullness", "h" }),
+            ({ "relationship", "h" }),
+            ({ "accessory", "h" }),
+        }) + (packetver >= 20081126
+              ? ({ ({ "job", "h" }) }) : ({})) ]),
+        0x01a3: ([ "len": wide_item_id() ? 7 : 5,
+                   "fields": ({
+            ({ "result", "B" }),
+            ({ "item_id", item_id_type() }),
+        }) ]),
+        0x01a4: ([ "len": 11, "fields": ({
+            ({ "type", "B" }), ({ "entity_id", "I" }),
+            ({ "data", "i" }),
+        }) ]),
+        0x01a5: ([ "len": 26, "handler": "on_ro_pet_rename",
+                   "fields": ({ ({ "name", "s24" }) }) ]),
+        0x01a6: ([ "len": -1, "fields": ({
+            ([ "name": "eggs", "type": "array",
+               "fields": ({ ({ "index", "H" }) }) ]),
+        }) ]),
+        0x01a7: ([ "len": 4,
+                   "handler": "on_ro_pet_select_egg",
+                   "fields": ({ ({ "index", "H" }) }) ]),
+        0x01a9: ([ "len": 6, "handler": "on_ro_pet_act",
+                   "fields": ({ ({ "data", "I" }) }) ]),
+        0x01aa: ([ "len": 10, "fields": ({
+            ({ "entity_id", "I" }), ({ "data", "I" }),
+        }) ]),
+        0x02d8: ([ "len": 10, "handler": "on_ro_config",
+                   "fields": ({
+                       ({ "type", "I" }), ({ "flag", "I" }),
+                   }) ]),
+        0x02d9: ([ "len": 10, "fields": ({
+            ({ "type", "I" }), ({ "flag", "I" }),
+        }) ]),
+        0x09fb: ([ "len": -1,
+                   "handler": "on_ro_pet_evolution",
+                   "fields": ({
+            ({ "egg_id", item_id_type() }),
+            ([ "name": "items", "type": "array",
+               "fields": ({
+                   ({ "index", "h" }),
+                   ({ "amount", "h" }),
+               }) ]),
+        }) ]),
+        0x09fc: ([ "len": 6, "fields": ({
+            ({ "result", "I" }),
+        }) ]),
+        // ---- 城戰封包族 -----------------------------------------
+        // 佈局依 rAthena packets_struct.hpp / clif.cpp 查證。
+        // 現代城堡 UI（>= 20190731，請求 >= 20190522）：
+        // ZC_GUILD_AGIT_INFO（0x0b27 自家城堡 client_id
+        // 清單，進圖/公會資訊時推送、無城堡不送）、
+        // CZ_REQ_AGIT_INVESTMENT（0x0b2c castle client_id）/
+        // ZC_REQ_ACK_AGIT_INVESTMENT（0x0b2d client_id +
+        // economy + defense，僅歸屬公會）、
+        // CZ_REQ_MOVE_GUILD_AGIT（0x0b28 client_id）/
+        // ZC_REQ_ACK_MOVE_GUILD_AGIT（0x0b2e result 0 成功
+        // 1 zeny 不足 2 模式不允許，傳送費平時/攻城中
+        // 不同，城堡地圖內不可傳送）。投資本身走城堡
+        // NPC/@woe invest 結算（woe_d invest_castle），
+        // 現代 UI 只有資訊查詢封包。WoE 公告
+        // ZC_BROADCAST（0x009a，訊息前綴 "ssss" 為 WoE
+        // 公告形狀，佔領/開始/結束全服推送）。
+        // 地圖屬性 ZC_MAPPROPERTY_R2（0x099b type + flags，
+        // >= 20121010；經典 ZC_NOTIFY_MAPPROPERTY 0x0199
+        // 只有 type）：城堡地圖 flags 帶 GUILD|SIEGE 位元
+        // （公會游標 + 頭頂徽章），type 0 一般/1 PvP 近似。
+        // 華麗金屬/守護石/守護者以 mob spawn 呈現（既有
+        // 形狀），無專屬狀態封包（rAthena 同形）。
+        0x0b27: ([ "len": -1, "fields": ({
+            ([ "name": "castles", "type": "array",
+               "fields": ({ ({ "castle_id", "B" }) }) ]),
+        }) ]),
+        0x0b28: ([ "len": 3,
+                   "handler": "on_ro_castle_teleport",
+                   "fields": ({ ({ "castle_id", "B" }) }) ]),
+        0x0b2e: ([ "len": 4, "fields": ({
+            ({ "result", "h" }),
+        }) ]),
+        0x0b2c: ([ "len": 3,
+                   "handler": "on_ro_castle_investment",
+                   "fields": ({ ({ "castle_id", "B" }) }) ]),
+        0x0b2d: ([ "len": 11, "fields": ({
+            ({ "castle_id", "B" }), ({ "economy", "i" }),
+            ({ "defense", "i" }),
+        }) ]),
+        0x009a: ([ "len": -1, "fields": ({
+            ({ "text", "z" }),
+        }) ]),
+        0x099b: ([ "len": 8, "fields": ({
+            ({ "type", "H" }), ({ "flags", "I" }),
+        }) ]),
+        0x0199: ([ "len": 4, "fields": ({
+            ({ "type", "H" }),
+        }) ]),
+        // ---- 公會封包族 -----------------------------------------
+        // CZ_CREATE_GUILD（0x0165 char_id + 公會名）/
+        // ZC_RESULT_CREATE_GUILD（0x0167 result 0 成功）；
+        // CZ_REQ_JOIN_GUILD（0x0168 邀請：對象 account/char
+        // + guild_id，本骨架以 char_id 為準）/
+        // ZC_ACK_REQ_JOIN_GUILD（0x0169 result 0 成功）/
+        // ZC_REQ_JOIN_GUILD（0x016a 受邀通知 guild_id + 名）/
+        // CZ_JOIN_GUILD（0x016b guild_id + result 1 接受）；
+        // ZC_UPDATE_GUILDID（0x016c 所屬公會，guild_id 0 =
+        // 無公會）；ZC_GUILD_MEMBER_ONLINE_STATUS（0x016d
+        // 成員加入/離開/上線通知）；CZ_REQ_GUILD_MENUINTERFACE
+        // （0x014d type 0 基本資訊、1 成員列表，其餘近似回
+        // 基本資訊）/ ZC_GUILD_BASIC_INFO（0x01b6）/
+        // ZC_GUILD_MEMBER_LIST（0x0154）；CZ_GUILD_NOTICE
+        // （0x016e）/ ZC_GUILD_NOTICE（0x016f）；
+        // CZ_REQ_LEAVE_GUILD（0x0172）/ ZC_ACK_LEAVE_GUILD
+        // （0x0173 result 0 成功，id 近似）；
+        // CZ_GUILD_CHAT / ZC_GUILD_CHAT（0x017e/0x017f，
+        // 文字形狀 "角色名 : 訊息"）。
+        0x0165: ([ "len": 30, "handler": "on_ro_guild_create",
+                   "fields": ({
+                       ({ "char_id", "I" }), ({ "name", "s24" }),
+                   }) ]),
+        0x0167: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x0168: ([ "len": 14, "handler": "on_ro_guild_invite",
+                   "fields": ({
+                       ({ "account_id", "I" }),
+                       ({ "char_id", "I" }),
+                       ({ "guild_id", "I" }),
+                   }) ]),
+        0x0169: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x016a: ([ "len": 30, "fields": ({
+            ({ "guild_id", "I" }), ({ "name", "s24" }),
+        }) ]),
+        0x016b: ([ "len": 10, "handler": "on_ro_guild_join",
+                   "fields": ({
+                       ({ "guild_id", "I" }),
+                       ({ "result", "I" }),
+                   }) ]),
+        0x016c: ([ "len": 43, "fields": ({
+            ({ "guild_id", "I" }), ({ "emblem_id", "I" }),
+            ({ "mode", "I" }), ({ "is_master", "B" }),
+            ({ "inter_sid", "I" }), ({ "name", "s24" }),
+        }) ]),
+        0x016d: ([ "len": 14, "fields": ({
+            ({ "account_id", "I" }), ({ "char_id", "I" }),
+            ({ "online", "I" }),
+        }) ]),
+        0x014d: ([ "len": 6, "handler": "on_ro_guild_menu",
+                   "fields": ({ ({ "type", "I" }) }) ]),
+        0x01b6: ([ "len": 110, "fields": ({
+            ({ "guild_id", "I" }), ({ "level", "I" }),
+            ({ "members", "I" }), ({ "max_members", "I" }),
+            ({ "avg_level", "I" }), ({ "exp", "I" }),
+            ({ "max_exp", "I" }), ({ "points", "I" }),
+            ({ "honor", "I" }), ({ "virtue", "I" }),
+            ({ "emblem_id", "I" }), ({ "name", "s24" }),
+            ({ "master", "s24" }), ({ "territory", "s16" }),
+        }) ]),
+        0x0154: ([ "len": -1, "fields": ({
+            ([ "name": "members", "type": "array",
+               "fields": ({
+                   ({ "account_id", "I" }),
+                   ({ "char_id", "I" }),
+                   ({ "hair", "H" }), ({ "hair_color", "H" }),
+                   ({ "sex", "H" }), ({ "class", "H" }),
+                   ({ "level", "H" }),
+                   ({ "contribution", "I" }),
+                   ({ "online", "I" }), ({ "position", "I" }),
+                   ({ "name", "s24" }),
+               }) ]),
+        }) ]),
+        0x016e: ([ "len": 186, "handler": "on_ro_guild_notice",
+                   "fields": ({
+                       ({ "guild_id", "I" }),
+                       ({ "subject", "s60" }),
+                       ({ "notice", "s120" }),
+                   }) ]),
+        0x016f: ([ "len": 182, "fields": ({
+            ({ "subject", "s60" }), ({ "notice", "s120" }),
+        }) ]),
+        0x0172: ([ "len": 10, "handler": "on_ro_guild_leave",
+                   "fields": ({
+                       ({ "guild_id", "I" }),
+                       ({ "char_id", "I" }),
+                   }) ]),
+        0x0173: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x017e: ([ "len": -1, "handler": "on_ro_guild_chat",
+                   "fields": ({ ({ "text", "z" }) }) ]),
+        0x017f: ([ "len": -1, "fields": ({
+            ({ "text", "z" }),
+        }) ]),
+        // ---- 組隊封包族 -----------------------------------------
+        // CZ_MAKE_GROUP / ZC_ACK_MAKE_GROUP（result 0 成功）；
+        // CZ_REQ_JOIN_GROUP（target char_id，公開形狀為 AID，
+        // 本骨架 char_id 與 entity id 同值）；
+        // ZC_REQ_JOIN_GROUP（party_id + 隊伍名）；
+        // CZ_JOIN_GROUP（party_id + result 1 接受 0 拒絕）；
+        // ZC_GROUP_LIST（隊伍名 + 成員 char_id/名/地圖/
+        // 隊長/上線）；CZ_REQ_LEAVE_GROUP；
+        // ZC_DELETE_MEMBER_FROM_GROUP；經驗分享
+        // CZ_CHANGE_GROUPEXPOPTION / ZC_GROUPINFO_CHANGE；
+        // 隊伍聊天 CZ_PARTY_CHAT / ZC_NOTIFY_CHAT_PARTY；
+        // 隊員 HP ZC_NOTIFY_HP_TO_GROUPM。
+        0x00f9: ([ "len": 26, "handler": "on_ro_make_group",
+                   "fields": ({ ({ "name", "s24" }) }) ]),
+        0x00fa: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x00fc: ([ "len": 6, "handler": "on_ro_req_join_group",
+                   "fields": ({ ({ "target_id", "I" }) }) ]),
+        0x00fe: ([ "len": 30, "fields": ({
+            ({ "party_id", "I" }), ({ "name", "s24" }),
+        }) ]),
+        0x00ff: ([ "len": 10, "handler": "on_ro_join_group",
+                   "fields": ({
+                       ({ "party_id", "I" }),
+                       ({ "result", "I" }),
+                   }) ]),
+        0x00fb: ([ "len": -1, "fields": ({
+            ({ "name", "s24" }),
+            ([ "name": "members", "type": "array",
+               "fields": ({
+                   ({ "char_id", "I" }), ({ "name", "s24" }),
+                   ({ "map", "s16" }), ({ "leader", "B" }),
+                   ({ "online", "B" }),
+               }) ]),
+        }) ]),
+        0x0100: ([ "len": 2, "handler": "on_ro_leave_group",
+                   "fields": ({}) ]),
+        0x0105: ([ "len": 31, "fields": ({
+            ({ "char_id", "I" }), ({ "name", "s24" }),
+            ({ "result", "B" }),
+        }) ]),
+        0x0102: ([ "len": 6,
+                   "handler": "on_ro_change_groupexpoption",
+                   "fields": ({ ({ "exp_option", "I" }) }) ]),
+        0x0101: ([ "len": 8, "fields": ({
+            ({ "exp_option", "I" }),
+            ({ "item_pickup_rule", "B" }),
+            ({ "item_share_rule", "B" }),
+        }) ]),
+        0x0108: ([ "len": -1, "handler": "on_ro_party_chat",
+                   "fields": ({ ({ "text", "z" }) }) ]),
+        0x0109: ([ "len": -1, "fields": ({
+            ({ "char_id", "I" }), ({ "text", "z" }),
+        }) ]),
+        0x0106: ([ "len": 10, "fields": ({
+            ({ "char_id", "I" }), ({ "hp", "H" }),
+            ({ "max_hp", "H" }),
+        }) ]),
+        // ---- 密語 / 重生 / 表情 / 離開 / 經驗 -------------------
+        // CZ_WHISPER / ZC_WHISPER（對方名 + 訊息）/
+        // ZC_ACK_WHISPER（result 0 成功、1 對方不線上近似）。
+        // CZ_RESTART（type 0 重生、1 回選角——後者骨架回
+        // ack 後斷線）/ ZC_RESTART_ACK。表情
+        // CZ_REQ_EMOTION / ZC_EMOTION（AOI 廣播）。
+        // CZ_REQUEST_QUIT / ZC_ACK_REQ_QUIT（result 0 允許，
+        // 之後 server 斷線）。ZC_NOTIFY_EXP：char_id/量/
+        // type（1 base、2 job）/quest 旗標。
+        0x0096: ([ "len": -1, "handler": "on_ro_whisper",
+                   "fields": ({
+                       ({ "name", "s24" }), ({ "text", "z" }),
+                   }) ]),
+        0x0097: ([ "len": -1, "fields": ({
+            ({ "name", "s24" }), ({ "text", "z" }),
+        }) ]),
+        0x0098: ([ "len": 3, "fields": ({
+            ({ "result", "B" }),
+        }) ]),
+        0x00b2: ([ "len": 3, "handler": "on_ro_restart",
+                   "fields": ({ ({ "type", "B" }) }) ]),
+        0x00b3: ([ "len": 3, "fields": ({
+            ({ "type", "B" }),
+        }) ]),
+        0x00bf: ([ "len": 3, "handler": "on_ro_emotion",
+                   "fields": ({ ({ "type", "B" }) }) ]),
+        0x00c0: ([ "len": 7, "fields": ({
+            ({ "entity_id", "I" }), ({ "type", "B" }),
+        }) ]),
+        0x018a: ([ "len": 2, "handler": "on_ro_request_quit",
+                   "fields": ({}) ]),
+        0x018b: ([ "len": 4, "fields": ({
+            ({ "result", "H" }),
+        }) ]),
+        0x07f6: ([ "len": 13, "fields": ({
+            ({ "char_id", "I" }), ({ "amount", "I" }),
+            ({ "type", "H" }), ({ "quest", "B" }),
+        }) ]),
+    ]);
+    // 郵件門檻形狀（cmd/欄位依 packetver，見 mail_*_cmd）
+    if (packetver >= 20170419) {
+        map_packets[0x0ac0] = ([ "len": 26,
+            "handler": "on_ro_mail_list", "fields": ({
+                ({ "upper_char_id", "q" }),
+                ({ "upper_return_id", "q" }),
+                ({ "upper_account_id", "q" }),
+            }) ]);
+        map_packets[0x0ac1] = ([ "len": 26,
+            "handler": "on_ro_mail_list", "fields": ({
+                ({ "upper_mail_id", "q" }),
+                ({ "unknown", "bytes16" }),
+            }) ]);
+        map_packets[mail_list_cmd()] = ([ "len": -1,
+            "fields": ({
+                ({ "is_end", "B" }),
+                ([ "name": "mails", "type": "array",
+                   "fields": mail_list_fields() ]),
+            }) ]);
+    } else {
+        map_packets[0x09e8] = ([ "len": 11,
+            "handler": "on_ro_mail_list", "fields": ({
+                ({ "opentype", "B" }),
+                ({ "upper_mail_id", "q" }),
+            }) ]);
+        map_packets[0x09ef] = ([ "len": 11,
+            "handler": "on_ro_mail_list", "fields": ({
+                ({ "opentype", "B" }),
+                ({ "upper_mail_id", "q" }),
+            }) ]);
+        map_packets[mail_list_cmd()] = ([ "len": -1,
+            "fields": ({
+                ({ "opentype", "B" }), ({ "cnt", "B" }),
+                ({ "is_end", "B" }),
+                ([ "name": "mails", "type": "array",
+                   "fields": mail_list_fields() ]),
+            }) ]);
+    }
+    map_packets[mail_read_ack_cmd()] = ([ "len": -1,
+        "fields": ({
+            ({ "opentype", "B" }), ({ "mail_id", "q" }),
+            ({ "text_len", "h" }), ({ "zeny", "q" }),
+            ({ "item_cnt", "B" }), ({ "text", "z" }),
+            ([ "name": "items", "type": "array",
+               "fields": mail_read_item_fields() ]),
+        }) ]);
+    // 加附件 ack 長度：寬 item_id 新 64/舊 63，窄新 55/舊 54
+    map_packets[mail_add_ack_cmd()] = ([
+        "len": (wide_item_id() ? 63 : 54) +
+            (packetver >= 20200723 ? 1 : 0),
+        "fields": mail_add_ack_fields() ]);
+    if (packetver > 20160600) {
+        map_packets[0x0a6e] = ([ "len": -1,
+            "handler": "on_ro_mail_send", "fields": ({
+                ({ "receiver", "s24" }),
+                ({ "sender", "s24" }), ({ "zeny", "q" }),
+                ({ "title_len", "h" }),
+                ({ "text_len", "h" }),
+                ({ "receiver_char_id", "i" }),
+                ({ "title", "z" }), ({ "text", "z" }),
+            }) ]);
+    } else {
+        map_packets[0x09ec] = ([ "len": -1,
+            "handler": "on_ro_mail_send", "fields": ({
+                ({ "receiver", "s24" }),
+                ({ "sender", "s24" }), ({ "zeny", "q" }),
+                ({ "title_len", "h" }),
+                ({ "text_len", "h" }),
+                ({ "title", "z" }), ({ "text", "z" }),
+            }) ]);
+    }
+    if (modern_spawn()) {
+        // 現代 spawn 族（門檻見 modern_spawn）：stand/new 同形
+        // 79 bytes，move 含 tick+pos6 共 86 bytes（形狀近似）
+        map_packets[0x09ff] = ([ "len": 79,
+            "fields": modern_spawn_fields(0) ]);
+        map_packets[0x09fd] = ([ "len": 79,
+            "fields": modern_spawn_fields(0) ]);
+        map_packets[0x09fe] = ([ "len": 86,
+            "fields": modern_spawn_fields(1) ]);
+    }
+    cfg = base_config();
+    cfg["prefix_bytes"] = 4;
+    cfg["packets"] = merge_imported(map_packets);
+    mixed *steps = crypto_steps();
+    if (sizeof(steps)) cfg["crypto"] = steps;
+    mmorpg_proto_define("ro_map", cfg);
+    write("[packetver] ro protocols defined packetver=" + packetver +
+          " obfuscation=" + (packet_keys ? "on" : "off") +
+          " imported=" + imported_count + "\n");
+}
+
+// boot 依模式選 listener 協定名。
+string proto_name(string link) {
+    return mode == "ro" ? "ro_" + link : link;
+}

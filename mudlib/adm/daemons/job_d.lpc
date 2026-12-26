@@ -1,0 +1,1490 @@
+// 職業 daemon：RO 職業表（id 對齊 rAthena：0..20 一/二轉、
+// 24 槍手/25 忍者、4001..4021 轉生進階系、4023..4043 養子系、
+// 4046..4048 跆拳道系、4054..4072 三轉、4096..4108 養子三轉（真表校準）、4211/4212 影狼/朧、4215 叛亂者、
+// 4218 召喚師/4308 靈魂使者（喵族）、4252..4264 四轉）
+// 與玩法公式。
+//
+// 這裡全是純函式與靜態資料，不持有玩家狀態：std/char 負責把
+// 經驗/等級/點數存進角色，map_d 只查 job_names 對映技能樹；
+// 轉職條件、經驗曲線、負重/攻速/詠唱等規則集中在本檔，
+// 之後要對齊 rAthena 真表時只換這裡的數字，不動呼叫端。
+//
+// 誠實註記（骨架近似）：經驗曲線是「rAthena 形狀」的遞增公式，
+// 不是 rAthena exp 表逐值複刻——起點量級配合本 mudlib 範例怪
+// （Poring BaseExp 150 / JobExp 40，殺兩隻左右升一級），
+// 後段以百分比複利拉出 RO 後期陡峭的形狀。HP/SP 成長、
+// 職業素質加成（固定給滿額，不分 job level 階段）、武器
+// subtype 清單同樣是骨架近似值，待匯入 rAthena job 資料後校準。
+
+mapping jobs;   // id -> 職業資料 mapping（見 add_job）
+mapping job_id_overrides; // 骨架職業 aegis -> 真表 id（校準別名層）
+mapping job_calibration_sources; // aegis -> "import"/"manual"/"table"
+mixed *job_calibration_conflicts; // 校準衝突紀錄清單
+
+int max_base_level;   // 全域基礎等級上限（四轉 275）
+int max_stat;         // 全域單項素質上限（三/四轉 130）
+// Renewal 等級形狀（LPC 設定，對齊現行 rAthena）：一/二轉
+// BaseLv 99、三轉 200、四轉 275；JobLv 初心者 10、一/二轉
+// 50、三轉 70、四轉 70；素質上限一/二轉 99、三/四轉 130。
+// 四轉另有特性素質（POW/STA/WIS/SPL/CON/CRT）：上限 100，
+// 點數雙來源（四轉 JobLv 每級 1 點 + BaseLv 201..275 每級
+// 2 點，見 trait_point_sources），配點成本扁平 1 點/級，
+// 結算在 formula_d trait_effects、配點在 std/char（數值為
+// 文件化近似，非 rAthena 逐值表，待匯入校準）。逐職上限
+// 存職業表（max_base_level/max_job_level/max_stat/
+// max_trait_stat），全域值只是曲線函式的天花板。
+
+// 素質加成 mapping：六圍全給鍵，查表端不必判缺鍵。
+mapping bonus(int str, int agi, int vit, int int_stat, int dex, int luk) {
+    return ([ "str": str, "agi": agi, "vit": vit,
+              "int": int_stat, "dex": dex, "luk": luk ]);
+}
+
+// 登記一筆職業。欄位：
+//   id/name/aegis/name_zh：name 與 aegis 同為 skill_tree 的 Job 名
+//     （如 "Swordman"），name_zh 為繁中顯示名。
+//   tier：0 初心者、1 一轉、2 二轉、3 三轉、4 四轉；parent：
+//     上位來源職業 id（初心者 -1，一轉 0，二轉為對應一轉，
+//     三轉為對應二轉，四轉為對應三轉）。
+//   hp_base/hp_growth、sp_base/sp_growth：max_hp/max_sp 公式用。
+//   aspd_base：舊骨架基準（保留欄位，aspd() 已改真表公式）。
+//   weight_bonus：職業負重加成（商人系），max_weight() 用。
+//   stat_bonus：職業素質加成 mapping（骨架：固定滿額）。
+//   weapon_subtypes：可裝備武器 SubType 陣列（rAthena 命名）。
+//   max_base_level/max_job_level/max_stat/max_trait_stat：由
+//     tier 推導（99/200/275、10/50/70/70、99/130、特性
+//     0/100，見檔頭 Renewal 形狀）。
+void add_job(int id, string name, string name_zh, int tier, int parent,
+             int hp_base, int hp_growth, int sp_base, int sp_growth,
+             int aspd_base, int weight_bonus, mapping stat_bonus,
+             mixed *weapon_subtypes) {
+    add_job_ex(id, name, name_zh, tier, parent, hp_base, hp_growth,
+               sp_base, sp_growth, aspd_base, weight_bonus, stat_bonus,
+               weapon_subtypes, ([]));
+}
+
+// add_job 的擴充形：opts 可覆寫 class_type（"Normal"/"Upper"/
+// "Baby"，裝備 Classes 限制與 Upper script 變數用）、expanded
+// （擴充職業 1）、base_job（對應的一般職業 id：轉生/養子系指
+// 回一般系，裝備 Jobs 比對與 BaseClass 推導用；預設自身）、
+// race（種族 "human"/"doram"，預設 human；召喚師/靈魂使者
+// 為 doram，建角種族判定見 account_d）、
+// max_base_level/max_job_level/max_stat（逐職上限覆寫，如進階
+// 二轉 JobLv 70、養子素質上限 80、影狼/朧/叛亂者 175/60/125）。
+void add_job_ex(int id, string name, string name_zh, int tier,
+                int parent, int hp_base, int hp_growth, int sp_base,
+                int sp_growth, int aspd_base, int weight_bonus,
+                mapping stat_bonus, mixed *weapon_subtypes,
+                mapping opts) {
+    jobs[id] = ([
+        "id": id, "name": name, "aegis": name, "name_zh": name_zh,
+        "tier": tier, "parent": parent,
+        "hp_base": hp_base, "hp_growth": hp_growth,
+        "sp_base": sp_base, "sp_growth": sp_growth,
+        "aspd_base": aspd_base, "weight_bonus": weight_bonus,
+        "stat_bonus": stat_bonus,
+        "weapon_subtypes": weapon_subtypes,
+        "class_type": opts["class_type"] ? opts["class_type"]
+            : "Normal",
+        "race": opts["race"] ? opts["race"] : "human",
+        "expanded": opts["expanded"] ? 1 : 0,
+        "base_job": member_array("base_job", keys(opts)) >= 0
+            ? opts["base_job"] : id,
+        "max_job_level": opts["max_job_level"]
+            ? opts["max_job_level"]
+            : (tier == 0 ? 10 : (tier >= 3 ? 70 : 50)),
+        "max_base_level": opts["max_base_level"]
+            ? opts["max_base_level"]
+            : (tier == 4 ? 275 : (tier == 3 ? 200 : 99)),
+        "max_stat": opts["max_stat"] ? opts["max_stat"]
+            : (tier >= 3 ? 130 : 99),
+        "max_trait_stat": member_array("max_trait_stat", keys(opts)) >= 0
+            ? opts["max_trait_stat"] : (tier == 4 ? 100 : 0),
+    ]);
+}
+
+
+// 轉生/養子變體登記：以對應一般職業為底，HP/SP 成長與素質
+// 加成依 pct 縮放（轉生 125%、養子 75%，骨架近似；rAthena
+// 逐職表待匯入校準），武器/負重/攻速沿用，tier 沿用一般系，
+// parent 指變體系上位（進階初心者/養子初心者為 -1）。
+void add_variant(int id, string name, string name_zh, int base,
+                 int parent, string class_type, int pct,
+                 mapping opts) {
+    mapping def = jobs[base];
+    mapping stat_bonus = ([]);
+    foreach (mixed key in keys(def["stat_bonus"]))
+        stat_bonus[key] = def["stat_bonus"][key] * pct / 100;
+    mixed *weapons = ({});
+    foreach (mixed subtype in def["weapon_subtypes"])
+        weapons += ({ subtype });
+    mapping merged = ([ "class_type": class_type,
+                        "base_job": base ]);
+    foreach (mixed key in keys(opts)) merged[key] = opts[key];
+    add_job_ex(id, name, name_zh, def["tier"], parent,
+               def["hp_base"] * pct / 100,
+               def["hp_growth"] * pct / 100,
+               def["sp_base"] * pct / 100,
+               def["sp_growth"] * pct / 100,
+               def["aspd_base"], def["weight_bonus"], stat_bonus,
+               weapons, merged);
+}
+
+void create() {
+    max_base_level = 275;
+    max_stat = 130;
+    jobs = ([]);
+    job_id_overrides = ([]);
+    job_calibration_sources = ([]);
+    foreach (mixed aegis in keys(skeleton_job_ids())) {
+        job_id_overrides[aegis] = skeleton_job_ids()[aegis];
+        job_calibration_sources[aegis] = "rathena";
+    }
+    job_calibration_conflicts = ({});
+    // id 對齊 rAthena：0 初心者、1..6 一轉、7..12 二轉。
+    add_job(0, "Novice", "初心者", 0, -1, 90, 5, 25, 2, 150, 0,
+            bonus(0, 0, 0, 0, 0, 0),
+            ({ "Dagger", "1hSword", "Mace" }));
+    add_job(1, "Swordman", "劍士", 1, 0, 110, 12, 20, 2, 152, 0,
+            bonus(5, 2, 3, 0, 2, 0),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "1hAxe", "2hAxe", "Mace" }));
+    add_job(2, "Mage", "法師", 1, 0, 70, 4, 40, 6, 150, 0,
+            bonus(0, 1, 0, 6, 2, 1),
+            ({ "Dagger", "Staff", "2hStaff" }));
+    add_job(3, "Archer", "弓箭手", 1, 0, 85, 7, 30, 3, 153, 0,
+            bonus(0, 3, 0, 0, 6, 2),
+            ({ "Dagger", "Bow" }));
+    add_job(4, "Acolyte", "服事", 1, 0, 85, 7, 40, 5, 150, 0,
+            bonus(0, 0, 2, 5, 1, 3),
+            ({ "Mace", "Staff", "Book" }));
+    add_job(5, "Merchant", "商人", 1, 0, 95, 9, 25, 3, 150, 800,
+            bonus(4, 0, 3, 0, 2, 2),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe", "2hAxe" }));
+    add_job(6, "Thief", "盜賊", 1, 0, 90, 8, 25, 3, 155, 0,
+            bonus(2, 6, 0, 0, 3, 2),
+            ({ "Dagger", "Bow", "1hSword" }));
+    add_job(7, "Knight", "騎士", 2, 1, 130, 16, 25, 3, 154, 0,
+            bonus(8, 3, 6, 0, 3, 1),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "1hAxe", "2hAxe", "Mace" }));
+    add_job(8, "Priest", "祭司", 2, 4, 95, 9, 50, 7, 150, 0,
+            bonus(0, 0, 4, 8, 2, 5),
+            ({ "Mace", "Staff", "Book" }));
+    add_job(9, "Wizard", "巫師", 2, 2, 75, 5, 50, 8, 150, 0,
+            bonus(0, 1, 0, 10, 4, 2),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(10, "Blacksmith", "鐵匠", 2, 5, 115, 13, 30, 4, 152, 800,
+            bonus(8, 0, 5, 0, 5, 2),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe", "2hAxe" }));
+    add_job(11, "Hunter", "獵人", 2, 3, 95, 9, 35, 4, 154, 0,
+            bonus(0, 5, 0, 0, 9, 3),
+            ({ "Dagger", "Bow" }));
+    add_job(12, "Assassin", "刺客", 2, 6, 100, 10, 30, 4, 156, 0,
+            bonus(5, 9, 0, 0, 4, 3),
+            ({ "Dagger", "Katar", "1hSword" }));
+    // 二轉 2-2 系（id 對齊 rAthena 14..20；13 Knight2 為騎乘
+    // 形狀不另立職業）：三轉皇家禁衛/修羅/術士/影武者/基因
+    // 學者/樂師/舞孃的上位來源。轉職流程 NPC 尚未涵蓋此系
+    // （誠實缺口，見 docs/COMPAT-rAthena.md），常數/技能樹
+    // 形狀先行，jobchange 可達。
+    add_job(14, "Crusader", "十字軍", 2, 1, 125, 15, 30, 4, 153, 0,
+            bonus(6, 2, 7, 2, 3, 2),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "Mace" }));
+    add_job(15, "Monk", "武僧", 2, 4, 110, 12, 35, 5, 154, 0,
+            bonus(6, 4, 4, 3, 4, 2),
+            ({ "Mace", "Knuckle", "Staff" }));
+    add_job(16, "Sage", "賢者", 2, 2, 80, 6, 45, 7, 150, 0,
+            bonus(1, 2, 2, 9, 5, 2),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(17, "Rogue", "流氓", 2, 6, 100, 10, 30, 4, 155, 0,
+            bonus(4, 7, 2, 1, 6, 3),
+            ({ "Dagger", "Bow", "1hSword" }));
+    add_job(18, "Alchemist", "煉金術師", 2, 5, 105, 11, 35, 5, 151, 800,
+            bonus(5, 2, 4, 6, 5, 2),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe" }));
+    add_job(19, "Bard", "詩人", 2, 3, 90, 8, 40, 5, 153, 0,
+            bonus(1, 4, 2, 4, 8, 4),
+            ({ "Dagger", "Bow", "Instrument" }));
+    add_job(20, "Dancer", "舞者", 2, 3, 90, 8, 40, 5, 153, 0,
+            bonus(1, 6, 2, 4, 7, 4),
+            ({ "Dagger", "Bow", "Whip" }));
+    // 三轉（id 對齊 rAthena 4054..4072，跳過轉生 _T 與騎乘
+    // 2 形狀 id）：盧恩騎士/術士（Warlock 元素使者）/遊俠/
+    // 大主教/機械工匠/十字切割者/皇家禁衛/元素使（Sorcerer
+    // 學者系）/樂師/舞孃/修羅/基因學者/影武者。繁中名依
+    // 台服慣用譯名；HP/SP 成長與素質加成為骨架近似（量級
+    // 高於二轉），待匯入 rAthena job_stats 後校準。
+    add_job(4054, "Rune_Knight", "盧恩騎士", 3, 7, 160, 22, 35, 5,
+            155, 0, bonus(12, 5, 10, 2, 5, 3),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "1hAxe", "2hAxe", "Mace" }));
+    add_job(4055, "Warlock", "術士", 3, 9, 90, 8, 70, 12, 151, 0,
+            bonus(1, 2, 3, 16, 7, 4),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(4056, "Ranger", "遊俠", 3, 11, 115, 13, 50, 7, 155, 0,
+            bonus(3, 8, 4, 3, 14, 6),
+            ({ "Dagger", "Bow" }));
+    add_job(4057, "Arch_Bishop", "大主教", 3, 8, 115, 13, 75, 11,
+            151, 0, bonus(2, 2, 7, 14, 5, 8),
+            ({ "Mace", "Staff", "Book" }));
+    add_job(4058, "Mechanic", "機械工匠", 3, 10, 140, 18, 45, 7,
+            153, 800, bonus(13, 3, 8, 2, 9, 4),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe", "2hAxe" }));
+    add_job(4059, "Guillotine_Cross", "十字切割者", 3, 12, 125, 15,
+            45, 7, 157, 0, bonus(9, 14, 4, 2, 8, 6),
+            ({ "Dagger", "Katar", "1hSword" }));
+    add_job(4066, "Royal_Guard", "皇家禁衛", 3, 14, 155, 21, 45, 7,
+            154, 0, bonus(10, 4, 12, 4, 6, 4),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "Mace" }));
+    add_job(4067, "Sorcerer", "元素使", 3, 16, 95, 9, 65, 11, 151, 0,
+            bonus(2, 4, 4, 15, 8, 4),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(4068, "Minstrel", "樂師", 3, 19, 110, 12, 60, 9, 154, 0,
+            bonus(3, 7, 4, 7, 12, 7),
+            ({ "Dagger", "Bow", "Instrument" }));
+    add_job(4069, "Wanderer", "舞孃", 3, 20, 110, 12, 60, 9, 154, 0,
+            bonus(3, 9, 4, 7, 11, 7),
+            ({ "Dagger", "Bow", "Whip" }));
+    add_job(4070, "Sura", "修羅", 3, 15, 135, 17, 55, 8, 155, 0,
+            bonus(11, 7, 7, 5, 7, 4),
+            ({ "Mace", "Knuckle", "Staff" }));
+    add_job(4071, "Genetic", "基因學者", 3, 18, 125, 15, 55, 8,
+            152, 800, bonus(9, 4, 7, 10, 9, 4),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe" }));
+    add_job(4072, "Shadow_Chaser", "影武者", 3, 17, 120, 14, 50, 7,
+            156, 0, bonus(8, 11, 4, 3, 10, 6),
+            ({ "Dagger", "Bow", "1hSword" }));
+    // 四轉（id 對齊 rAthena 4252..4264 形狀）：龍騎士/機甲神匠
+    // （Meister）/影子十字軍/大魔導師/樞機主教/風鷹射手/
+    // 帝國禁衛/生化學者/深淵追獵者/元素大師/審判者/吟遊詩人
+    // （Troubadour）/女吟遊詩人（Trouvere）。繁中名為骨架譯名（台服正式譯名待校準）；HP/SP
+    // 成長與素質加成為骨架近似（量級高於三轉）；擴充四轉
+    // （天帝/靈魂Ascetic/不知火/夜巡者等）未做，靈魂使者在
+    // 擴充段以骨架形狀先行，誠實缺口見 docs/COMPAT-rAthena.md。
+    add_job(4252, "Dragon_Knight", "龍騎士", 4, 4054, 190, 28,
+            45, 7, 156, 0, bonus(16, 7, 14, 3, 7, 4),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "1hAxe", "2hAxe", "Mace" }));
+    add_job(4253, "Meister", "機甲神匠", 4, 4058, 170, 24, 60, 10,
+            154, 800, bonus(17, 5, 11, 3, 12, 6),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe", "2hAxe" }));
+    add_job(4254, "Shadow_Cross", "影子十字軍", 4, 4059, 150, 20,
+            60, 10, 158, 0, bonus(12, 18, 6, 3, 11, 8),
+            ({ "Dagger", "Katar", "1hSword" }));
+    add_job(4255, "Arch_Mage", "大魔導師", 4, 4055, 110, 11, 90,
+            16, 152, 0, bonus(2, 3, 5, 22, 10, 6),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(4256, "Cardinal", "樞機主教", 4, 4057, 140, 18, 95,
+            15, 152, 0, bonus(3, 3, 10, 19, 7, 11),
+            ({ "Mace", "Staff", "Book" }));
+    add_job(4257, "Windhawk", "風鷹射手", 4, 4056, 140, 18, 65,
+            10, 156, 0, bonus(4, 11, 6, 4, 19, 8),
+            ({ "Dagger", "Bow" }));
+    add_job(4258, "Imperial_Guard", "帝國禁衛", 4, 4066, 185, 27,
+            60, 10, 155, 0, bonus(14, 6, 16, 6, 8, 6),
+            ({ "Dagger", "1hSword", "2hSword", "1hSpear", "2hSpear",
+               "Mace" }));
+    add_job(4259, "Biolo", "生化學者", 4, 4071, 150, 20, 70, 11,
+            153, 800, bonus(12, 6, 9, 14, 12, 6),
+            ({ "Dagger", "1hSword", "Mace", "1hAxe" }));
+    add_job(4260, "Abyss_Chaser", "深淵追獵者", 4, 4072, 145, 19,
+            65, 10, 157, 0, bonus(11, 15, 6, 4, 14, 8),
+            ({ "Dagger", "Bow", "1hSword" }));
+    add_job(4261, "Elemental_Master", "元素大師", 4, 4067, 115,
+            12, 85, 15, 152, 0, bonus(3, 5, 6, 20, 11, 6),
+            ({ "Dagger", "Staff", "2hStaff", "Book" }));
+    add_job(4262, "Inquisitor", "審判者", 4, 4070, 160, 22, 70,
+            11, 156, 0, bonus(15, 9, 10, 7, 9, 6),
+            ({ "Mace", "Knuckle", "Staff" }));
+    add_job(4263, "Troubadour", "吟遊詩人", 4, 4068, 135, 17, 75,
+            12, 155, 0, bonus(4, 9, 6, 9, 16, 9),
+            ({ "Dagger", "Bow", "Instrument" }));
+    add_job(4264, "Trouvere", "女吟遊詩人", 4, 4069, 135, 17, 75, 12,
+            155, 0, bonus(4, 12, 6, 9, 15, 9),
+            ({ "Dagger", "Bow", "Whip" }));
+    // ---- 轉生進階系（Upper，id 對齊 rAthena 4001..4021，跳過
+    // 騎乘形狀 4014/4022）：二轉 BaseLv 99/JobLv 50 轉生為進階
+    // 初心者（流程見 rebirth_requirements 與轉生使者 NPC），
+    // 進階一轉 JobLv 10、進階二轉 JobLv 40 轉職，進階二轉
+    // JobLv 上限 70（一般二轉 50）。繁中名依台服慣用譯名。----
+    add_variant(4001, "Novice_High", "進階初心者", 0, -1,
+                "Upper", 125, ([]));
+    add_variant(4002, "Swordman_High", "進階劍士", 1, 4001,
+                "Upper", 125, ([]));
+    add_variant(4003, "Mage_High", "進階法師", 2, 4001,
+                "Upper", 125, ([]));
+    add_variant(4004, "Archer_High", "進階弓箭手", 3, 4001,
+                "Upper", 125, ([]));
+    add_variant(4005, "Acolyte_High", "進階服事", 4, 4001,
+                "Upper", 125, ([]));
+    add_variant(4006, "Merchant_High", "進階商人", 5, 4001,
+                "Upper", 125, ([]));
+    add_variant(4007, "Thief_High", "進階盜賊", 6, 4001,
+                "Upper", 125, ([]));
+    add_variant(4008, "Lord_Knight", "騎士領主", 7, 4002,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4009, "High_Priest", "神官", 8, 4005,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4010, "High_Wizard", "超魔導師", 9, 4003,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4011, "Whitesmith", "神工匠", 10, 4006,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4012, "Sniper", "神射手", 11, 4004,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4013, "Assassin_Cross", "十字刺客", 12, 4007,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4015, "Paladin", "聖殿十字軍", 14, 4002,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4016, "Champion", "武術宗師", 15, 4005,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4017, "Professor", "智者", 16, 4003,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4018, "Stalker", "神行太保", 17, 4007,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4019, "Creator", "創造者", 18, 4006,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4020, "Clown", "搞笑藝人", 19, 4004,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    add_variant(4021, "Gypsy", "冷豔舞姬", 20, 4004,
+                "Upper", 125, ([ "max_job_level": 70 ]));
+    // ---- 養子系（Baby，id 對齊 rAthena 4023..4043，跳過騎乘
+    // 形狀 4036/4044；養子超級初心者 4045 在擴充段）：素質
+    // 上限 80、HP/SP 成長約一般系 75%（骨架近似）。養子建立
+    // 走結婚/領養流程（social_d），職業形狀先行、jobchange
+    // 可達；養子三轉見本段末（4096 起骨架區段）。----
+    add_variant(4023, "Baby_Novice", "養子初心者", 0, -1,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4024, "Baby_Swordman", "養子劍士", 1, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4025, "Baby_Mage", "養子法師", 2, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4026, "Baby_Archer", "養子弓箭手", 3, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4027, "Baby_Acolyte", "養子服事", 4, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4028, "Baby_Merchant", "養子商人", 5, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4029, "Baby_Thief", "養子盜賊", 6, 4023,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4030, "Baby_Knight", "養子騎士", 7, 4024,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4031, "Baby_Priest", "養子祭司", 8, 4027,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4032, "Baby_Wizard", "養子巫師", 9, 4025,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4033, "Baby_Blacksmith", "養子鐵匠", 10, 4028,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4034, "Baby_Hunter", "養子獵人", 11, 4026,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4035, "Baby_Assassin", "養子刺客", 12, 4029,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4037, "Baby_Crusader", "養子十字軍", 14, 4024,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4038, "Baby_Monk", "養子武僧", 15, 4027,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4039, "Baby_Sage", "養子賢者", 16, 4025,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4040, "Baby_Rogue", "養子流氓", 17, 4029,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4041, "Baby_Alchemist", "養子煉金術師", 18, 4028,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4042, "Baby_Bard", "養子詩人", 19, 4026,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    add_variant(4043, "Baby_Dancer", "養子舞者", 20, 4026,
+                "Baby", 75, ([ "max_stat": 80 ]));
+    // ---- 養子三轉（id 4096..4108，2026-12-26 依 rAthena
+    // mmo.hpp JOB_BABY_* 順序校準：RK/WL/Ranger/AB/
+    // Mechanic/GX/RG/Sorcerer/Minstrel/Wanderer/Sura/
+    // Genetic/SC）----
+    // add_variant 語意：base = 對應三轉職業（tier/成長/武器
+    // 沿用三轉、HP/SP 與素質加成 75% 縮放，base_job 指回
+    // 三轉供裝備 Jobs 比對），parent = 對應養子二轉（轉職
+    // 來源，query_next_jobs/can_change 以此把關）。上限形狀：
+    // BaseLv 175 / JobLv 60 / 素質 80（養子上限），特性素質
+    // 不開（tier 3 預設 0）。轉職門檻養子二轉 BaseLv 99 +
+    // JobLv 50（can_change 特例）。注意：third_job_requirements
+    // 掃 tier 3 會一併列出本段（from = 養子二轉），
+    // query_baby_job(三轉) 亦解析至本段。
+    add_variant(4096, "Baby_Rune_Knight", "養子盧恩騎士", 4054,
+                4030, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4099, "Baby_Arch_Bishop", "養子大主教", 4057,
+                4031, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4097, "Baby_Warlock", "養子術士", 4055,
+                4032, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4100, "Baby_Mechanic", "養子機械工匠", 4058,
+                4033, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4098, "Baby_Ranger", "養子遊俠", 4056,
+                4034, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4101, "Baby_Guillotine_Cross", "養子十字切割者",
+                4059, 4035, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4102, "Baby_Royal_Guard", "養子皇家禁衛", 4066,
+                4037, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4106, "Baby_Sura", "養子修羅", 4070,
+                4038, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4103, "Baby_Sorcerer", "養子元素使", 4067,
+                4039, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4108, "Baby_Shadow_Chaser", "養子影武者", 4072,
+                4040, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4107, "Baby_Genetic", "養子基因學者", 4071,
+                4041, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4104, "Baby_Minstrel", "養子樂師", 4068,
+                4042, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    add_variant(4105, "Baby_Wanderer", "養子舞孃", 4069,
+                4043, "Baby", 75,
+                ([ "max_stat": 80, "max_base_level": 175,
+                   "max_job_level": 60 ]));
+    // ---- 擴充職業（id 對齊 rAthena）：跆拳道 4046 -> 拳聖
+    // 4047/靈媒 4048、忍者 25 -> 影狼 4211/朧 4212、槍手 24
+    // -> 叛亂者 4215。跆拳道系/忍者/槍手上限 99/50/99，影狼/
+    // 朧/叛亂者 175/60/125（Renewal 擴充二轉形狀）。專屬機制
+    // （拳聖太陽/月亮/星星、靈媒靈魂連結、忍術符咒、槍械彈藥
+    // 種類）未建模，代表技能走既有結算（誠實缺口）。----
+    add_job_ex(4046, "Taekwon", "跆拳道", 1, 0, 100, 10, 30, 4,
+               155, 0, bonus(4, 6, 3, 1, 4, 2),
+               ({ "Knuckle", "Book" }),
+               ([ "expanded": 1 ]));
+    add_job_ex(4047, "Star_Gladiator", "拳聖", 2, 4046, 120, 14,
+               40, 6, 156, 0, bonus(7, 8, 5, 3, 6, 3),
+               ({ "Knuckle", "Book" }),
+               ([ "expanded": 1 ]));
+    add_job_ex(4048, "Soul_Linker", "靈媒", 2, 4046, 95, 9,
+               55, 8, 152, 0, bonus(2, 4, 3, 9, 6, 5),
+               ({ "Dagger", "Staff", "Book" }),
+               ([ "expanded": 1 ]));
+    add_job_ex(25, "Ninja", "忍者", 1, 0, 90, 8, 35, 5, 155, 0,
+               bonus(3, 6, 2, 4, 6, 2),
+               ({ "Dagger", "Huuma" }),
+               ([ "expanded": 1 ]));
+    add_job_ex(4211, "Kagerou", "影狼", 2, 25, 130, 16, 55, 8,
+               156, 0, bonus(8, 11, 5, 6, 10, 4),
+               ({ "Dagger", "Huuma" }),
+               ([ "expanded": 1, "max_base_level": 175,
+                  "max_job_level": 60, "max_stat": 125 ]));
+    add_job_ex(4212, "Oboro", "朧", 2, 25, 125, 15, 60, 9,
+               156, 0, bonus(6, 10, 4, 10, 10, 4),
+               ({ "Dagger", "Huuma" }),
+               ([ "expanded": 1, "max_base_level": 175,
+                  "max_job_level": 60, "max_stat": 125 ]));
+    add_job_ex(24, "Gunslinger", "槍手", 1, 0, 95, 9, 30, 4,
+               154, 0, bonus(3, 5, 3, 1, 8, 3),
+               ({ "Revolver", "Rifle", "Shotgun", "Gatling",
+                  "Grenade" }),
+               ([ "expanded": 1 ]));
+    add_job_ex(4215, "Rebellion", "叛亂者", 2, 24, 135, 17,
+               50, 7, 155, 0, bonus(7, 9, 6, 3, 14, 5),
+               ({ "Revolver", "Rifle", "Shotgun", "Gatling",
+                  "Grenade" }),
+               ([ "expanded": 1, "max_base_level": 175,
+                  "max_job_level": 60, "max_stat": 125 ]));
+    // ---- 超級初心者系 / 召喚師系（擴充形狀，LPC 設定）----
+    // 超級初心者 23（rAthena id）：初心者 BaseLv 45 + JobLv 10
+    // 轉職（can_change 特例），上限 99/99/99，武器廣但素質
+    // 加成平庸（骨架近似）；一轉各系技能全學的真形狀未建模，
+    // 技能樹先繼承初心者 + 代表技能（誠實缺口）。
+    // 進階超級初心者 4190（Super_Novice_E 形狀）：超級初心者
+    // 99/99 進階，上限 160/50/125（Renewal 擴充形狀近似）。
+    // 養子超級初心者 4045：養子初心者 BaseLv 45 + JobLv 10，
+    // Baby 類別、素質上限 80、成長約超級初心者 75%。
+    // 召喚師 4218（喵族/Doram）：真形狀為喵族建角專屬職業
+    // （account_d create_char_race 建角即此職、race "doram"，
+    // 起始地圖 lasagna 未建圖暫用 prontera）；本骨架另保留
+    // 初心者 JobLv 10 轉職的簡化路徑（can_change 形狀維持，
+    // 人類轉入不改種族），上限 200/60/125，武器 Foxtail
+    // （狐尾杖 SubType 形狀）+ Staff/Book。三系（海/陸/空）
+    // 機制表見 query_doram_branch / doram_branch_bonus。
+    // 靈魂使者 4308（Spirit_Handler 形狀）：召喚師的擴充四轉
+    // 骨架，id 4308 已核對 rAthena JOB_SPIRIT_HANDLER，上限 275/70/130 + 特性素質 100，
+    // 轉職條件召喚師 BaseLv 200 + JobLv 60（can_change 特例）。
+    add_job_ex(23, "Super_Novice", "超級初心者", 1, 0, 100, 8,
+               35, 4, 152, 0, bonus(3, 3, 3, 3, 3, 3),
+               ({ "Dagger", "1hSword", "Mace", "Staff", "Book",
+                  "Bow", "Knuckle" }),
+               ([ "expanded": 1, "max_job_level": 99 ]));
+    add_job_ex(4190, "Super_Novice_E", "進階超級初心者", 2, 23,
+               140, 16, 55, 8, 154, 0, bonus(7, 7, 7, 7, 7, 7),
+               ({ "Dagger", "1hSword", "Mace", "Staff", "Book",
+                  "Bow", "Knuckle" }),
+               ([ "expanded": 1, "max_base_level": 160,
+                  "max_job_level": 50, "max_stat": 125 ]));
+    add_variant(4045, "Baby_Super_Novice", "養子超級初心者", 23,
+                4023, "Baby", 75,
+                ([ "expanded": 1, "max_stat": 80,
+                   "max_job_level": 99 ]));
+    add_job_ex(4218, "Summoner", "召喚師", 1, 0, 95, 9, 50, 8,
+               152, 0, bonus(2, 4, 3, 9, 7, 5),
+               ({ "Foxtail", "Staff", "Book", "Dagger" }),
+               ([ "expanded": 1, "race": "doram",
+                  "max_base_level": 200,
+                  "max_job_level": 60, "max_stat": 125 ]));
+    add_job_ex(4308, "Spirit_Handler", "靈魂使者", 4, 4218,
+               150, 20, 80, 13, 155, 0,
+               bonus(5, 8, 8, 18, 13, 9),
+               ({ "Foxtail", "Staff", "Book", "Dagger" }),
+               ([ "expanded": 1, "race": "doram" ]));
+}
+
+// 把 id / name / aegis / 繁中名 / script 常數名（Job_Swordman、
+// Job_Swordsman 皆可）解析成職業 id；查無回 -1。回傳為
+// 內部 canonical id：骨架職業（養子三轉/靈魂使者）校準
+// 後傳入真表 id 亦解析回骨架 id（override 別名層，見
+// 校準段），既有存檔與寫死骨架 id 的呼叫端不受影響；
+// 對外真 id 查 query_job_external_id。
+int query_job_id(mixed job) {
+    if (intp(job)) {
+        if (jobs[job]) return job;
+        foreach (mixed aegis in keys(job_id_overrides))
+            if (job_id_overrides[aegis] == job)
+                return skeleton_job_ids()[aegis];
+        return -1;
+    }
+    if (!stringp(job)) return -1;
+    string want = lower_case(job);
+    if (want == "job_swordsman" || want == "swordsman") want = "swordman";
+    // 三/四轉 script 常數別名（rAthena const 形狀）-> 本表
+    // aegis 名
+    mapping alias = ([ "rune_knight": "rune_knight",
+        "archbishop": "arch_bishop", "arch_bishop": "arch_bishop",
+        "royal_guard": "royal_guard",
+        "guillotine_cross": "guillotine_cross",
+        "shadow_chaser": "shadow_chaser",
+        "dragon_knight": "dragon_knight",
+        "shadow_cross": "shadow_cross",
+        "arch_mage": "arch_mage",
+        "imperial_guard": "imperial_guard",
+        "abyss_chaser": "abyss_chaser",
+        "elemental_master": "elemental_master",
+        // 轉生/養子/擴充別名（Hercules 拼法與舊譯名）
+        "high_novice": "novice_high",
+        "swordsman_high": "swordman_high",
+        "high_swordsman": "swordman_high",
+        "high_swordman": "swordman_high",
+        "high_mage": "mage_high", "high_archer": "archer_high",
+        "high_acolyte": "acolyte_high",
+        "high_merchant": "merchant_high",
+        "high_thief": "thief_high",
+        "baby_swordsman": "baby_swordman",
+        "taekwon_master": "star_gladiator",
+        "star_gladiator": "star_gladiator",
+        "soul_linker": "soul_linker",
+        // 超級初心者/召喚師系別名（Hercules 拼法與種族名）
+        "super_novice": "super_novice",
+        "supernovice": "super_novice",
+        "super_novice_e": "super_novice_e",
+        "super_novice_extended": "super_novice_e",
+        "extended_super_novice": "super_novice_e",
+        "super_novice_ex": "super_novice_e",
+        "baby_super_novice": "baby_super_novice",
+        "super_baby": "baby_super_novice",
+        "summoner": "summoner",
+        "doram_summoner": "summoner",
+        "spirit_handler": "spirit_handler" ]);
+    if (sizeof(want) > 4 && want[0..3] == "job_") want = want[4..];
+    if (alias[want]) want = alias[want];
+    foreach (mixed id in keys(jobs)) {
+        mapping def = jobs[id];
+        if (lower_case(def["name"]) == want || def["name_zh"] == job)
+            return id;
+    }
+    return -1;
+}
+
+// 職業資料的複本（巢狀 mapping/陣列一併複製，呼叫端改不壞表）；
+// 查無回 0。
+mixed query_job(mixed job) {
+    int id = query_job_id(job);
+    if (id < 0) return 0;
+    // 逐鍵複製（mapping + ([]) 在本 driver 不保證是複本）
+    mapping def = ([]);
+    foreach (mixed key in keys(jobs[id])) def[key] = jobs[id][key];
+    mapping stat_bonus = ([]);
+    foreach (mixed key in keys(def["stat_bonus"]))
+        stat_bonus[key] = def["stat_bonus"][key];
+    def["stat_bonus"] = stat_bonus;
+    mixed *weapons = ({});
+    foreach (mixed subtype in def["weapon_subtypes"])
+        weapons += ({ subtype });
+    def["weapon_subtypes"] = weapons;
+    // 校準形狀：id 為內部 canonical（骨架）id，external_id
+    // 為對外真表 id（未校準時同 id），skeleton_id 僅骨架
+    // 職業非 0。協定/script 常數對外輸出應讀 external_id。
+    def["external_id"] = query_job_external_id(id);
+    def["skeleton_id"] = skeleton_job_ids()[def["name"]]
+        ? skeleton_job_ids()[def["name"]] : 0;
+    return def;
+}
+
+// 全部職業：id -> 職業資料複本。
+mapping query_all() {
+    mapping out = ([]);
+    foreach (mixed id in keys(jobs)) out[id] = query_job(id);
+    return out;
+}
+
+// 繁中職業名；查無回 0。
+mixed query_name_zh(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["name_zh"];
+}
+
+int query_max_base_level() { return max_base_level; }
+int query_max_stat() { return max_stat; }
+
+// 逐職上限（Renewal 形狀，LPC 設定見檔頭）；查無職業回 0。
+int query_max_base_level_for(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["max_base_level"];
+}
+int query_max_stat_for(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["max_stat"];
+}
+int query_tier(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? -1 : jobs[id]["tier"];
+}
+
+// 該職業 job level 上限；查無職業回 0。
+int query_max_job_level(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["max_job_level"];
+}
+
+// 可轉往的職業 id 陣列：初心者 -> 六個一轉，一轉 -> 對應二轉
+// （劍士/服事等有 2-1/2-2 兩系），二轉 -> 對應三轉，三轉 ->
+// 對應四轉，四轉空。
+mixed *query_next_jobs(mixed job) {
+    int id = query_job_id(job);
+    mixed *out = ({});
+    if (id < 0) return out;
+    foreach (mixed other in keys(jobs))
+        if (jobs[other]["parent"] == id) out += ({ other });
+    // 進階二轉的三轉去向：parent 掛一般二轉，以 base_job 對映
+    if (jobs[id]["class_type"] == "Upper" && jobs[id]["tier"] == 2)
+        foreach (mixed other in keys(jobs))
+            if (jobs[other]["tier"] == 3 &&
+                jobs[other]["parent"] == jobs[id]["base_job"])
+                out += ({ other });
+    return out;
+}
+
+// 職業類別（"Normal"/"Upper"/"Baby"）；查無回 0。
+mixed query_class_type(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["class_type"];
+}
+// 職業種族（"human"/"doram"；召喚師/靈魂使者為 doram，
+// 其餘 human）；查無回 0。角色種族以建角欄位為準
+// （std/char query_race），本函式供建角/顯示推導。
+mixed query_race(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["race"];
+}
+// 是否擴充職業（跆拳道系/忍者系/槍手系）。
+int query_is_expanded(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["expanded"];
+}
+// 對應的一般職業 id（轉生/養子指回一般系，其餘自身）；查無 -1。
+int query_base_job(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? -1 : jobs[id]["base_job"];
+}
+// 一般職業的養子變體 id（含三轉 -> 養子三轉 4096..4108）；
+// 無對應（擴充/四轉等）回 -1。
+int query_baby_job(mixed job) {
+    int id = query_job_id(job);
+    if (id < 0) return -1;
+    foreach (mixed other in keys(jobs))
+        if (jobs[other]["class_type"] == "Baby" &&
+            jobs[other]["base_job"] == id)
+            return other;
+    return -1;
+}
+// 一般二轉的進階二轉 id；無對應回 -1。
+int query_upper_job(mixed job) {
+    int id = query_job_id(job);
+    if (id < 0) return -1;
+    foreach (mixed other in keys(jobs))
+        if (jobs[other]["class_type"] == "Upper" &&
+            jobs[other]["tier"] == 2 &&
+            jobs[other]["base_job"] == id)
+            return other;
+    return -1;
+}
+
+// ---- 骨架職業 id 校準（養子三轉 / 靈魂使者）--------------------
+// 養子三轉 4096..4108 與靈魂使者 4308 已於
+// 2026-12-26 對照 rAthena mmo.hpp 校準為真 id。校準形狀比照 skill_d override，但職業 id 被
+// 角色存檔與多處呼叫端寫死引用，故採「別名層」而非改掛
+// jobs 表：內部 canonical id 維持骨架 id，override 登記
+// aegis -> 真表 id；query_job_id(真 id) 解析回 canonical，
+// 對外輸出讀 query_job_external_id / query_job 的
+// external_id 欄位。匯入 job 資料時以 calibrate_job_ids
+// 以 aegis 名自動對映（本檔尚無 job_db loader，此為匯入
+// 路徑的登記入口，誠實形狀）；衝突（真 id 撞既有職業或
+// 其他 override）不套用並記錄，見 job_calibration_report。
+mapping skeleton_job_ids() {
+    return ([
+        "Baby_Rune_Knight": 4096, "Baby_Warlock": 4097,
+        "Baby_Ranger": 4098, "Baby_Arch_Bishop": 4099,
+        "Baby_Mechanic": 4100, "Baby_Guillotine_Cross": 4101,
+        "Baby_Royal_Guard": 4102, "Baby_Sorcerer": 4103,
+        "Baby_Minstrel": 4104, "Baby_Wanderer": 4105,
+        "Baby_Sura": 4106, "Baby_Genetic": 4107,
+        "Baby_Shadow_Chaser": 4108, "Spirit_Handler": 4308,
+    ]);
+}
+int is_skeleton_job(mixed job) {
+    int id = query_job_id(job);
+    if (id < 0) return 0;
+    return skeleton_job_ids()[jobs[id]["name"]] ? 1 : 0;
+}
+void record_job_calibration_conflict(string aegis, int id,
+                                     string other,
+                                     string reason) {
+    foreach (mixed c in job_calibration_conflicts)
+        if (c["aegis"] == aegis && c["id"] == id &&
+            c["other_aegis"] == other && c["reason"] == reason)
+            return;
+    job_calibration_conflicts += ({ ([
+        "aegis": aegis ? aegis : "", "id": id,
+        "other_aegis": other ? other : "", "reason": reason ]) });
+}
+// 登記骨架職業真表 id。僅骨架登錄表內職業可登記（其餘
+// 職業 id 已對齊真表，登記視為不合法）；id <= 0 清除。
+// 回 1 成功、0 不合法/衝突（衝突記錄待人工核對）。
+int set_job_id_override(string aegis, int id) {
+    if (!aegis || !skeleton_job_ids()[aegis]) return 0;
+    if (id <= 0) {
+        map_delete(job_id_overrides, aegis);
+        map_delete(job_calibration_sources, aegis);
+        return 1;
+    }
+    if (jobs[id] && jobs[id]["name"] != aegis) {
+        record_job_calibration_conflict(aegis, id,
+            jobs[id]["name"], "id_occupied");
+        return 0;
+    }
+    foreach (mixed other in keys(job_id_overrides))
+        if (other != aegis && job_id_overrides[other] == id) {
+            record_job_calibration_conflict(aegis, id, other,
+                "override_duplicate");
+            return 0;
+        }
+    job_id_overrides[aegis] = id;
+    if (!job_calibration_sources[aegis])
+        job_calibration_sources[aegis] = "manual";
+    return 1;
+}
+int query_job_id_override(string aegis) {
+    return aegis && job_id_overrides[aegis]
+        ? job_id_overrides[aegis] : 0;
+}
+// 對外真表 id：已校準回 override，否則 canonical id；
+// 查無職業回 -1。
+int query_job_external_id(mixed job) {
+    int id = query_job_id(job);
+    if (id < 0) return -1;
+    int override = query_job_id_override(jobs[id]["name"]);
+    return override ? override : id;
+}
+mapping query_job_id_overrides() {
+    mapping out = ([]);
+    foreach (mixed aegis in keys(job_id_overrides))
+        out[aegis] = job_id_overrides[aegis];
+    return out;
+}
+// override 持久形狀（純資料，比照 skill_d）。
+mapping job_id_override_table() {
+    return ([ "version": 1, "kind": "job_id_overrides",
+              "overrides": query_job_id_overrides(),
+              "skeleton": skeleton_job_ids() ]);
+}
+mapping load_job_id_override_table(mapping table) {
+    mapping out = ([ "ok": 0, "applied": 0, "rejected": 0,
+                     "conflicts":
+                         sizeof(job_calibration_conflicts) ]);
+    if (!mapp(table)) return out;
+    mapping overrides = mapp(table["overrides"])
+        ? table["overrides"] : table;
+    foreach (mixed aegis in sort_array(keys(overrides), 0)) {
+        int id = intp(overrides[aegis]) ? overrides[aegis] : 0;
+        if (id > 0 && set_job_id_override(aegis, id)) {
+            job_calibration_sources[aegis] = "table";
+            out["applied"]++;
+        } else
+            out["rejected"]++;
+    }
+    out["ok"] = out["rejected"] ? 0 : 1;
+    out["conflicts"] = sizeof(job_calibration_conflicts);
+    return out;
+}
+// 校準報告（形狀比照 skill_d calibration_report）。
+mapping job_calibration_report() {
+    mixed *entries = ({});
+    int calibrated = 0, pending = 0;
+    mapping skeleton = skeleton_job_ids();
+    foreach (mixed aegis in sort_array(keys(skeleton), 0)) {
+        int override = query_job_id_override(aegis);
+        string status = override &&
+            (override != skeleton[aegis] ||
+             job_calibration_sources[aegis] == "rathena")
+            ? "calibrated" : "pending";
+        if (status == "calibrated") calibrated++;
+        else pending++;
+        entries += ({ ([
+            "aegis": aegis, "skeleton_id": skeleton[aegis],
+            "current_id": override ? override : skeleton[aegis],
+            "override_id": override,
+            "source": job_calibration_sources[aegis]
+                ? job_calibration_sources[aegis] : "",
+            "status": status ]) });
+    }
+    mixed *conflicts = ({});
+    foreach (mixed c in job_calibration_conflicts) {
+        mapping copy = ([]);
+        foreach (mixed key in keys(c)) copy[key] = c[key];
+        conflicts += ({ copy });
+    }
+    return ([ "total": sizeof(skeleton),
+              "calibrated": calibrated, "pending": pending,
+              "not_loaded": 0,
+              "conflict_count": sizeof(conflicts),
+              "entries": entries, "conflicts": conflicts,
+              "overrides": query_job_id_overrides() ]);
+}
+// 以匯入列批量校準：rows 為 job 資料列清單（Id/Name 或
+// id/name/aegis 欄位形狀皆可），骨架 aegis 帶非骨架 id
+// 者自動登記 override（來源 "import"）。
+mapping calibrate_job_ids(mixed *rows) {
+    mapping out = ([ "scanned": 0, "calibrated": 0,
+                     "already": 0, "rejected": 0 ]);
+    if (arrayp(rows))
+        foreach (mixed row in rows) {
+            if (!mapp(row)) continue;
+            string aegis = stringp(row["Name"]) ? row["Name"]
+                : stringp(row["aegis"]) ? row["aegis"]
+                : stringp(row["name"]) ? row["name"] : "";
+            int id = intp(row["Id"]) ? row["Id"]
+                : intp(row["id"]) ? row["id"] : 0;
+            if (!skeleton_job_ids()[aegis] || id <= 0) continue;
+            out["scanned"]++;
+            if (id == skeleton_job_ids()[aegis]) continue;
+            if (query_job_id_override(aegis) == id) {
+                out["already"]++;
+            } else if (set_job_id_override(aegis, id)) {
+                job_calibration_sources[aegis] = "import";
+                out["calibrated"]++;
+            } else
+                out["rejected"]++;
+        }
+    out["report"] = job_calibration_report();
+    return out;
+}
+
+// ---- 喵族（Doram）三系機制表 ------------------------------------
+// 召喚師技能分海（sea）/陸（land）/空（sky）三系（LPC 設定
+// 表，aegis 清單形狀；代表技能定義在 skill_db_sample，
+// id 已真表校準）。同系
+// 加成形狀：已學同系技能「種類數」達門檻給該系技能威力
+// 百分比加成（doram_branch_bonus），map_d 施放 SU_ 技能時
+// 以 query_doram_branch 分類、統計已學同系種類數後查表
+// 套用；真表逐技能歸屬/數值待匯入校準（誠實近似）。
+mapping doram_branch_skills() {
+    return ([
+        "sea": ({ "SU_TUNAPARTY", "SU_TUNABELLY",
+                  "SU_BUNCHOFSHRIMP" }),
+        "land": ({ "SU_PICKYPECK", "SU_SCAROFTAROU",
+                   "SU_LUNATICCARROTBEAT" }),
+        "sky": ({ "SU_CN_METEOR", "SU_GROOMING",
+                  "SU_SV_STEMSPEAR",
+                  "SU_SV_ROOTTWIST" }),
+    ]);
+}
+mapping doram_branch_names_zh() {
+    return ([ "sea": "海", "land": "陸", "sky": "空" ]);
+}
+// SU_ 技能 aegis -> "sea"/"land"/"sky"；非三系表內技能
+// （含未登錄的 SU_ 技能）回 0。
+mixed query_doram_branch(string skill_aegis) {
+    if (!skill_aegis) return 0;
+    mapping branches = doram_branch_skills();
+    foreach (mixed branch in keys(branches))
+        if (member_array(skill_aegis, branches[branch]) >= 0)
+            return branch;
+    return 0;
+}
+// 同系加成表（LPC 設定）：已學同系種類數門檻 -> 加成。
+// power_pct 為該系技能威力百分比加成（damage/heal 共用
+// 形狀），sp_reduction_pct 為 SP 消耗減免百分比。
+mixed *doram_branch_bonus_table() {
+    return ({ ([ "min_learned": 4, "power_pct": 15,
+                 "sp_reduction_pct": 10 ]),
+              ([ "min_learned": 3, "power_pct": 10,
+                 "sp_reduction_pct": 5 ]),
+              ([ "min_learned": 2, "power_pct": 5,
+                 "sp_reduction_pct": 0 ]),
+              ([ "min_learned": 0, "power_pct": 0,
+                 "sp_reduction_pct": 0 ]) });
+}
+// branch 在已學同系 learned_count 種時的加成形狀：
+// ([ "branch":, "name_zh":, "learned_count":, "power_pct":,
+//    "sp_reduction_pct": ])；branch 不合法回 0。
+mixed doram_branch_bonus(string branch, int learned_count) {
+    if (!branch || !doram_branch_skills()[branch]) return 0;
+    if (learned_count < 0) learned_count = 0;
+    foreach (mixed row in doram_branch_bonus_table())
+        if (learned_count >= row["min_learned"])
+            return ([ "branch": branch,
+                      "name_zh": doram_branch_names_zh()[branch],
+                      "learned_count": learned_count,
+                      "power_pct": row["power_pct"],
+                      "sp_reduction_pct":
+                          row["sp_reduction_pct"] ]);
+    return 0;
+}
+
+// 轉職條件（rAthena 形狀，LPC 設定）：初心者 job level 10 可
+// 轉任一一轉；一轉 job level 40 可轉對應二轉；二轉 BaseLv 99
+// + JobLv 50 可轉對應三轉；三轉 BaseLv 200 + JobLv 70 可轉
+// 對應四轉（parent 必須吻合）。門檻數字同時在
+// third/fourth_job_requirements() 供 NPC 流程查詢，改一處
+// 同步另一處（can_change 為把關真值）。
+int can_change(mixed from, mixed to, int base_lv, int job_lv) {
+    int from_id = query_job_id(from);
+    int to_id = query_job_id(to);
+    if (from_id < 0 || to_id < 0 || from_id == to_id) return 0;
+    // 進階二轉 -> 三轉：三轉 parent 掛一般二轉，以 base_job 對映
+    int parent_ok = jobs[to_id]["parent"] == from_id ||
+        (jobs[from_id]["class_type"] == "Upper" &&
+         jobs[from_id]["tier"] == 2 && jobs[to_id]["tier"] == 3 &&
+         jobs[to_id]["parent"] == jobs[from_id]["base_job"]);
+    if (!parent_ok) return 0;
+    // 超級初心者系/召喚師系特例（LPC 設定，優先於階級通則；
+    // expanded_job_requirements 同步數字）：
+    // 初心者 BaseLv 45 + JobLv 10 -> 超級初心者（養子同形狀）；
+    // 初心者 JobLv 10 -> 召喚師（真形狀為喵族建角專屬、
+    // 無轉職路徑；本骨架保留初心者轉入簡化形狀，人類轉入
+    // 不改 race，建角正路見 account_d create_char_race）；
+    // 超級初心者 99/99 -> 進階超級初心者；
+    // 召喚師 BaseLv 200 + JobLv 60 -> 靈魂使者（骨架形狀）；
+    // 養子二轉 BaseLv 99 + JobLv 50 -> 養子三轉（4096..4108，
+    // parent 把關已確保對應系別）。
+    if (to_id == 23 || to_id == 4045)
+        return base_lv >= 45 && job_lv >= 10 ? 1 : 0;
+    if (to_id == 4218) return job_lv >= 10 ? 1 : 0;
+    if (jobs[from_id]["class_type"] == "Baby" &&
+        jobs[from_id]["tier"] == 2 &&
+        jobs[to_id]["class_type"] == "Baby" &&
+        jobs[to_id]["tier"] == 3)
+        return base_lv >= 99 && job_lv >= 50 ? 1 : 0;
+    if (to_id == 4190)
+        return base_lv >= 99 && job_lv >= 99 ? 1 : 0;
+    if (to_id == 4308)
+        return base_lv >= 200 && job_lv >= 60 ? 1 : 0;
+    if (jobs[from_id]["tier"] == 0) return job_lv >= 10 ? 1 : 0;
+    // 擴充二轉門檻：拳聖/靈媒跆拳道 JobLv 50；影狼/朧/叛亂者
+    // BaseLv 99 + JobLv 50（expanded_job_requirements 同步）
+    if (to_id == 4047 || to_id == 4048)
+        return job_lv >= 50 ? 1 : 0;
+    if (to_id == 4211 || to_id == 4212 || to_id == 4215)
+        return base_lv >= 99 && job_lv >= 50 ? 1 : 0;
+    if (jobs[from_id]["tier"] == 1) return job_lv >= 40 ? 1 : 0;
+    if (jobs[from_id]["tier"] == 2)
+        return base_lv >= 99 && job_lv >= 50 ? 1 : 0;
+    if (jobs[from_id]["tier"] == 3)
+        return base_lv >= 200 && job_lv >= 70 ? 1 : 0;
+    return 0;
+}
+
+// ---- 轉生（Upper）----
+// 轉生條件（LPC 設定；轉生使者 NPC 以相同數字執行）：一般二轉
+// （非擴充/非養子/非進階）BaseLv 99 + JobLv 50 可轉生為進階
+// 初心者（4001），等級/素質重置並額外給素質點獎勵 52 點
+// （rAthena 轉生總素質點差額形狀）。費用本骨架不收（rAthena
+// 任務需 1,285,000 zeny 或任務道具，誠實缺口）；轉生只能一次
+// （std/char rebirth_count 把關）。之後進階一轉（JobLv 10）->
+// 進階二轉（JobLv 40，上限 70）-> 三轉（99/50，can_change）。
+mapping rebirth_requirements() {
+    return ([ "base_level": 99, "job_level": 50,
+              "stat_point_bonus": 52, "zeny_cost": 0,
+              "target": 4001, "target_name_zh": "進階初心者" ]);
+}
+
+// 轉生條件檢查：回 0 可轉生、1 非一般二轉、2 BaseLv 不足、
+// 3 JobLv 不足。
+int check_rebirth(mixed from, int base_lv, int job_lv) {
+    int id = query_job_id(from);
+    if (id < 0 || jobs[id]["tier"] != 2 ||
+        jobs[id]["class_type"] != "Normal" || jobs[id]["expanded"])
+        return 1;
+    mapping req = rebirth_requirements();
+    if (base_lv < req["base_level"]) return 2;
+    if (job_lv < req["job_level"]) return 3;
+    return 0;
+}
+
+// ---- 擴充職業轉職需求 ----
+// 跆拳道/忍者/槍手：初心者 JobLv 10；拳聖/靈媒：跆拳道
+// JobLv 50；影狼/朧/叛亂者：忍者/槍手 BaseLv 99 + JobLv 50；
+// 超級初心者/養子超級初心者：初心者系 BaseLv 45 + JobLv 10；
+// 進階超級初心者：超級初心者 99/99；召喚師：初心者 JobLv 10
+// （LPC 設定，喵族建角形狀簡化）；靈魂使者：召喚師 200/60。
+// 擴充職業導師 NPC 以相同數字執行（can_change 把關真值）。
+mapping expanded_job_requirements() {
+    return ([
+        4046: ([ "from": 0, "to": 4046, "base_level": 1,
+                 "job_level": 10 ]),
+        24:   ([ "from": 0, "to": 24, "base_level": 1,
+                 "job_level": 10 ]),
+        25:   ([ "from": 0, "to": 25, "base_level": 1,
+                 "job_level": 10 ]),
+        4047: ([ "from": 4046, "to": 4047, "base_level": 1,
+                 "job_level": 50 ]),
+        4048: ([ "from": 4046, "to": 4048, "base_level": 1,
+                 "job_level": 50 ]),
+        4211: ([ "from": 25, "to": 4211, "base_level": 99,
+                 "job_level": 50 ]),
+        4212: ([ "from": 25, "to": 4212, "base_level": 99,
+                 "job_level": 50 ]),
+        4215: ([ "from": 24, "to": 4215, "base_level": 99,
+                 "job_level": 50 ]),
+        // 超級初心者系/召喚師系（can_change 特例同步）
+        23:   ([ "from": 0, "to": 23, "base_level": 45,
+                 "job_level": 10 ]),
+        4045: ([ "from": 4023, "to": 4045, "base_level": 45,
+                 "job_level": 10 ]),
+        4190: ([ "from": 23, "to": 4190, "base_level": 99,
+                 "job_level": 99 ]),
+        4218: ([ "from": 0, "to": 4218, "base_level": 1,
+                 "job_level": 10 ]),
+        4308: ([ "from": 4218, "to": 4308, "base_level": 200,
+                 "job_level": 60 ]),
+    ]);
+}
+
+mixed query_expanded_job_requirement(mixed to) {
+    int id = query_job_id(to);
+    mapping req = expanded_job_requirements()[id];
+    if (!req) return 0;
+    mapping out = ([]);
+    foreach (mixed key in keys(req)) out[key] = req[key];
+    out["name_zh"] = jobs[id]["name_zh"];
+    out["from_name_zh"] = jobs[req["from"]]["name_zh"];
+    return out;
+}
+
+// 擴充轉職條件檢查：回 0 可申請、1 非對應前置職業、
+// 2 BaseLv 不足、3 JobLv 不足、4 非擴充目標。
+int check_expanded_job(mixed from, mixed to, int base_lv,
+                       int job_lv) {
+    int to_id = query_job_id(to);
+    mapping req = expanded_job_requirements()[to_id];
+    if (!req) return 4;
+    if (query_job_id(from) != req["from"]) return 1;
+    if (base_lv < req["base_level"]) return 2;
+    if (job_lv < req["job_level"]) return 3;
+    return 0;
+}
+
+// 三轉轉職需求（LPC 設定；npc_sample 三轉轉職官以相同數字
+// 執行流程）：BaseLv 99 + JobLv 50 起可申請（can_change 把
+// 關）。盧恩騎士/大主教有完整試煉（收集 + 對話考驗，
+// trial="full"），其餘三轉先條件檢查 + 確認轉職
+// （trial="confirm"），試煉內容待後續批次補。
+mapping third_job_requirements() {
+    mapping req = ([]);
+    foreach (mixed id in keys(jobs)) {
+        if (jobs[id]["tier"] != 3) continue;
+        req[id] = ([ "from": jobs[id]["parent"], "to": id,
+            "base_level": 99, "job_level": 50,
+            "trial": "confirm", "item": 0, "count": 0,
+            "item_name_zh": "" ]);
+    }
+    req[4054]["trial"] = "full";       // 盧恩騎士
+    req[4054]["item"] = 931;           // 獸人獠牙
+    req[4054]["count"] = 10;
+    req[4054]["item_name_zh"] = "獸人獠牙";
+    req[4057]["trial"] = "full";       // 大主教
+    req[4057]["item"] = 705;           // 四葉幸運草
+    req[4057]["count"] = 10;
+    req[4057]["item_name_zh"] = "四葉幸運草";
+    return req;
+}
+
+mixed query_third_job_requirement(mixed to) {
+    int id = query_job_id(to);
+    mapping req = third_job_requirements()[id];
+    if (!req) return 0;
+    mapping out = ([]);
+    foreach (mixed key in keys(req)) out[key] = req[key];
+    out["name_zh"] = jobs[id]["name_zh"];
+    out["from_name_zh"] = jobs[req["from"]]["name_zh"];
+    return out;
+}
+
+// 三轉條件檢查（不含試煉物品/考驗）：回 0 可申請、1 非對應
+// 二轉、2 BaseLv 不足、3 JobLv 不足、4 非三轉目標。
+int check_third_job(mixed from, mixed to, int base_lv, int job_lv) {
+    int to_id = query_job_id(to);
+    mapping req = third_job_requirements()[to_id];
+    if (!req) return 4;
+    // 一般二轉或對應進階二轉（base_job 對映）皆可申請三轉
+    int from_id = query_job_id(from);
+    if (from_id != req["from"] &&
+        !(from_id >= 0 &&
+          jobs[from_id]["class_type"] == "Upper" &&
+          jobs[from_id]["tier"] == 2 &&
+          jobs[from_id]["base_job"] == req["from"]))
+        return 1;
+    if (base_lv < req["base_level"]) return 2;
+    if (job_lv < req["job_level"]) return 3;
+    return 0;
+}
+
+// 四轉轉職需求（LPC 設定；形狀骨架）：三轉 BaseLv 200 +
+// JobLv 70 起可申請（can_change 把關），全部先條件檢查 +
+// 確認轉職（trial="confirm"），四轉試煉任務內容未做（誠實
+// 缺口）。轉職後 BaseLv 上限 275、JobLv 上限 70、特性素質
+// 解鎖形狀（max_trait_stat）。
+mapping fourth_job_requirements() {
+    mapping req = ([]);
+    foreach (mixed id in keys(jobs)) {
+        if (jobs[id]["tier"] != 4) continue;
+        // 靈魂使者（擴充四轉骨架）前置召喚師 JobLv 上限 60，
+        // 門檻 JobLv 60；其餘四轉三轉 200/70（can_change 同步）
+        req[id] = ([ "from": jobs[id]["parent"], "to": id,
+            "base_level": 200,
+            "job_level": id == 4308 ? 60 : 70,
+            "trial": "confirm", "item": 0, "count": 0,
+            "item_name_zh": "" ]);
+    }
+    return req;
+}
+
+mixed query_fourth_job_requirement(mixed to) {
+    int id = query_job_id(to);
+    mapping req = fourth_job_requirements()[id];
+    if (!req) return 0;
+    mapping out = ([]);
+    foreach (mixed key in keys(req)) out[key] = req[key];
+    out["name_zh"] = jobs[id]["name_zh"];
+    out["from_name_zh"] = jobs[req["from"]]["name_zh"];
+    return out;
+}
+
+// 四轉條件檢查（不含試煉）：回 0 可申請、1 非對應三轉、
+// 2 BaseLv 不足、3 JobLv 不足、4 非四轉目標。
+int check_fourth_job(mixed from, mixed to, int base_lv, int job_lv) {
+    int to_id = query_job_id(to);
+    mapping req = fourth_job_requirements()[to_id];
+    if (!req) return 4;
+    if (query_job_id(from) != req["from"]) return 1;
+    if (base_lv < req["base_level"]) return 2;
+    if (job_lv < req["job_level"]) return 3;
+    return 0;
+}
+
+// ---- 特性素質（四轉 POW/STA/WIS/SPL/CON/CRT）----
+// 真配點資料（LPC 設定，文件化近似）：單項上限 100（逐職
+// max_trait_stat，四轉/靈魂使者 100、其餘 0），配點成本扁平
+// 每級 1 特性點。點數雙來源：(1) 四轉 JobLv 每級 1 點
+// （trait_points_for_job_level，JobLv 70 累計 70）；(2) 特性
+// 資格職業 BaseLv 201..275 每級 2 點
+// （trait_points_for_base_level，275 累計 150）。滿級總池
+// 220 點，約可配滿兩項 + 餘點分散——量級比照四轉配點形狀，
+// 非 rAthena 逐級表複刻，待匯入校準。資格：max_trait_stat
+// > 0 的職業（四轉系），或 BaseLv >= 200 的擴充職業形狀
+// （trait_eligible/trait_cap_for 以等級補資格、上限 100）。
+// 結算公式在 formula_d trait_effects，配點/持久化在 std/char。
+int query_max_trait_stat(mixed job) {
+    int id = query_job_id(job);
+    return id < 0 ? 0 : jobs[id]["max_trait_stat"];
+}
+mixed *trait_stat_names() {
+    return ({ "pow", "sta", "wis", "spl", "con", "crt" });
+}
+// 特性素質定義：name/aegis/name_zh/max（全域上限）/cost
+// （每級成本）/desc_zh（結算方向，數值見 formula_d）。
+mapping trait_stat_defs() {
+    return ([
+        "pow": ([ "name": "pow", "aegis": "POW", "name_zh": "威力",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "物理攻擊百分比與狀態攻擊" ]),
+        "sta": ([ "name": "sta", "aegis": "STA", "name_zh": "耐力",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "最大 HP 百分比與物理防禦" ]),
+        "wis": ([ "name": "wis", "aegis": "WIS", "name_zh": "智慧",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "最大 SP 百分比與魔法防禦" ]),
+        "spl": ([ "name": "spl", "aegis": "SPL", "name_zh": "魔力",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "魔法攻擊百分比與治療量" ]),
+        "con": ([ "name": "con", "aegis": "CON", "name_zh": "集中",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "命中、迴避與詠唱縮短" ]),
+        "crt": ([ "name": "crt", "aegis": "CRT", "name_zh": "創造",
+                  "max": 100, "cost": 1,
+                  "desc_zh": "暴擊率與暴擊傷害" ]),
+    ]);
+}
+// 單項定義複本；名稱大小寫不敏感、亦接受繁中名，查無回 0。
+mixed query_trait_stat_def(string name) {
+    if (!name) return 0;
+    mapping defs = trait_stat_defs();
+    string key = lower_case(name);
+    if (!defs[key])
+        foreach (mixed k in keys(defs))
+            if (defs[k]["name_zh"] == name) key = k;
+    if (!defs[key]) return 0;
+    mapping out = ([]);
+    foreach (mixed k in keys(defs[key])) out[k] = defs[key][k];
+    return out;
+}
+// 特性點來源說明（顯示/文件用，與下方函式數字同步）。
+mapping trait_point_sources() {
+    return ([ "job_level": "四轉 JobLv 每級 1 點（上限累計 70）",
+              "base_level": "特性資格職業 BaseLv 201..275 每級 2 點（上限累計 150）",
+              "cost_per_point": 1, "max_trait_stat": 100,
+              "eligible": "四轉系職業，或 BaseLv >= 200 的擴充職業形狀" ]);
+}
+// 累計點數：四轉 JobLv 來源（job_lv clamp 0..70）。
+int trait_points_for_job_level(mixed job, int job_lv) {
+    if (query_max_trait_stat(job) <= 0 || job_lv < 1) return 0;
+    if (job_lv > 70) job_lv = 70;
+    return job_lv;
+}
+// 累計點數：BaseLv 來源（201 起每級 2 點，275 封頂 150）；
+// 資格由呼叫端 trait_eligible 把關，本函式只算等級形狀。
+int trait_points_for_base_level(int base_lv) {
+    if (base_lv <= 200) return 0;
+    if (base_lv > 275) base_lv = 275;
+    return (base_lv - 200) * 2;
+}
+// 是否具特性配點資格：四轉系，或 BaseLv >= 200（擴充形狀）。
+int trait_eligible(mixed job, int base_lv) {
+    if (query_job_id(job) < 0) return 0;
+    return query_max_trait_stat(job) > 0 || base_lv >= 200 ? 1 : 0;
+}
+// 該職業/等級的單項特性上限；無資格回 0。
+int trait_cap_for(mixed job, int base_lv) {
+    int cap = query_max_trait_stat(job);
+    if (cap > 0) return cap;
+    return trait_eligible(job, base_lv) ? 100 : 0;
+}
+// 累計應得特性點（雙來源合計；無資格回 0）。std/char 以此
+// 對帳補發（升級/轉職/舊存檔遷移），不重複發放。
+int trait_points_total(mixed job, int base_lv, int job_lv) {
+    if (!trait_eligible(job, base_lv)) return 0;
+    return trait_points_for_job_level(job, job_lv) +
+        trait_points_for_base_level(base_lv);
+}
+// 把單項特性由 current 升 1 級的成本（扁平 1）；已達全域
+// 上限或 current 不合法回 0。逐職上限用 trait_cost_for。
+int trait_cost(int current) {
+    if (current < 0 || current >= 100) return 0;
+    return 1;
+}
+int trait_cost_for(mixed job, int base_lv, int current) {
+    int cap = trait_cap_for(job, base_lv);
+    if (!cap || current < 0 || current >= cap) return 0;
+    return 1;
+}
+
+// 二轉轉職需求（LPC 設定；npc_sample 轉職官 script 以相同數字
+// 執行流程，改這裡要同步改 script）：一轉 JobLevel 40 起可申請
+// （can_change 把關）。騎士/祭司有完整試煉（收集物品 + 對話
+// 考驗，trial="full"），其餘二轉先條件檢查 + 確認轉職
+// （trial="confirm"），試煉內容待後續批次補。
+// item/count 為收集物品 id 與數量（0 = 無收集）。
+mapping second_job_requirements() {
+    return ([
+        7:  ([ "from": 1, "to": 7,  "job_level": 40,
+               "trial": "full", "item": 909, "count": 5,
+               "item_name_zh": "黏稠液體" ]),          // 騎士
+        8:  ([ "from": 4, "to": 8,  "job_level": 40,
+               "trial": "full", "item": 705, "count": 3,
+               "item_name_zh": "四葉幸運草" ]),        // 祭司
+        9:  ([ "from": 2, "to": 9,  "job_level": 40,
+               "trial": "confirm", "item": 0, "count": 0,
+               "item_name_zh": "" ]),                  // 巫師
+        10: ([ "from": 5, "to": 10, "job_level": 40,
+               "trial": "confirm", "item": 0, "count": 0,
+               "item_name_zh": "" ]),                  // 鐵匠
+        11: ([ "from": 3, "to": 11, "job_level": 40,
+               "trial": "confirm", "item": 0, "count": 0,
+               "item_name_zh": "" ]),                  // 獵人
+        12: ([ "from": 6, "to": 12, "job_level": 40,
+               "trial": "confirm", "item": 0, "count": 0,
+               "item_name_zh": "" ]),                  // 刺客
+    ]);
+}
+
+// 某二轉職業的需求複本；非二轉/查無回 0。
+mixed query_second_job_requirement(mixed to) {
+    int id = query_job_id(to);
+    mapping req = second_job_requirements()[id];
+    if (!req) return 0;
+    mapping out = ([]);
+    foreach (mixed key in keys(req)) out[key] = req[key];
+    out["name_zh"] = jobs[id]["name_zh"];
+    out["from_name_zh"] = jobs[req["from"]]["name_zh"];
+    return out;
+}
+
+// 二轉條件檢查（不含試煉物品/考驗，那是 NPC 流程）：
+// 回 0 可申請、1 非對應一轉、2 JobLevel 不足、3 非二轉目標。
+int check_second_job(mixed from, mixed to, int job_lv) {
+    int to_id = query_job_id(to);
+    mapping req = second_job_requirements()[to_id];
+    if (!req) return 3;
+    if (query_job_id(from) != req["from"]) return 1;
+    if (job_lv < req["job_level"]) return 2;
+    return 0;
+}
+
+// 升到下一 base level 所需經驗（目前等級 level 的進度門檻）；
+// 已達全域上限 275 或 level 不合法回 0。公式：200 起，每級
+// x111% 再加 40*等級，拉出 rAthena 形狀的遞增曲線（骨架近
+// 似，見檔頭）。逐職上限（一/二轉 99）由呼叫端以
+// query_max_base_level_for 把關（std/char gain_exp）。
+int base_exp_next(int level) {
+    if (level < 1 || level >= max_base_level) return 0;
+    int need = 200;
+    for (int i = 1; i < level; i++) need = need * 111 / 100 + 40 * i;
+    return need;
+}
+
+// 升到下一 job level 所需經驗；已達該職業上限或查無職業回 0。
+// 起點依階級（初心者 60、一轉 120、二轉 300、三轉 2000），
+// 每級 x112% 再加 10*等級（骨架近似，見檔頭）。
+int job_exp_next(mixed job, int level) {
+    int id = query_job_id(job);
+    if (id < 0 || level < 1 || level >= jobs[id]["max_job_level"])
+        return 0;
+    int tier = jobs[id]["tier"];
+    int need = tier == 0 ? 60
+        : (tier == 1 ? 120
+           : (tier == 2 ? 300 : (tier == 3 ? 2000 : 20000)));
+    for (int i = 1; i < level; i++) need = need * 112 / 100 + 10 * i;
+    return need;
+}
+
+// 升到 level 時給的素質點（level < 2 回 0）：3 點起、每 5 級
+// 多 1 點（rAthena 形狀近似；99 級單級 22 點、200 級 42
+// 點、275 級 57 點；200 後另給特性點，見 trait_point_sources，
+// 素質點續給為誠實近似）。
+int stat_points_for_level(int level) {
+    if (level < 2 || level > max_base_level) return 0;
+    return 3 + (level - 2) / 5;
+}
+
+// 把單項素質由 current 升 1 點的素質點成本（rAthena 公式：
+// 2 + (current-1)/10，即 1..10 每點 2、11..20 每點 3……）；
+// 已達全域上限 130 或 current 不合法回 0。逐職上限（一/二轉
+// 99、三轉 130）用 stat_cost_for。
+int stat_cost(int current) {
+    if (current < 1 || current >= max_stat) return 0;
+    return 2 + (current - 1) / 10;
+}
+int stat_cost_for(mixed job, int current) {
+    int cap = query_max_stat_for(job);
+    if (!cap || current < 1 || current >= cap) return 0;
+    return 2 + (current - 1) / 10;
+}
+
+// 最大負重（rAthena 單位，顯示值為其 1/10）：2000 + STR*30，
+// 商人系職業另加 weight_bonus。查無職業視為無加成。
+int max_weight(int str, mixed job) {
+    int id = query_job_id(job);
+    int bonus_w = id < 0 ? 0 : jobs[id]["weight_bonus"];
+    if (str < 0) str = 0;
+    return 2000 + str * 30 + bonus_w;
+}
+
+// 最大 HP：(hp_base + hp_growth*(base level-1)) 再乘 VIT 係數
+// (100+VIT)/100（rAthena 的 VIT 百分比形狀，成長值骨架近似）。
+// 查無職業回 0。
+int max_hp(mixed job, int level, int vit) {
+    int id = query_job_id(job);
+    if (id < 0) return 0;
+    if (level < 1) level = 1;
+    if (vit < 0) vit = 0;
+    mapping def = jobs[id];
+    return (def["hp_base"] + def["hp_growth"] * (level - 1)) *
+        (100 + vit) / 100;
+}
+
+// 最大 SP：形狀同 max_hp，改用 sp 成長與 INT 係數。
+int max_sp(mixed job, int level, int int_stat) {
+    int id = query_job_id(job);
+    if (id < 0) return 0;
+    if (level < 1) level = 1;
+    if (int_stat < 0) int_stat = 0;
+    mapping def = jobs[id];
+    return (def["sp_base"] + def["sp_growth"] * (level - 1)) *
+        (100 + int_stat) / 100;
+}
+
+// 攻速 ASPD（逐職武器延遲真表 + renewal 公式，formula_d
+// aspd_for_job）：temp = sqrt(DEX^2/5 + AGI^2/2)*0.25+196
+// （弓/樂器/鞭/槍械 DEX^2/7），減逐職逐武器延遲，盾牌
+// 另加 Shield 值；上限 193、養子 190。aspd() 為空手形狀
+// （舊簽名相容），aspd_weapon() 指定武器/盾。技能固定
+// 加成（SA_ADVANCEDBOOK 等）未計，查無職業回 0。
+int aspd_weapon(mixed job, int agi, int dex, string weapon,
+                int shield) {
+    int id = query_job_id(job);
+    if (id < 0) return 0;
+    return load_object("/adm/daemons/formula_d")->aspd_for_job(
+        jobs[id]["aegis"], agi, dex, weapon, shield, 0,
+        jobs[id]["class_type"]);
+}
+int aspd(mixed job, int agi, int dex) {
+    return aspd_weapon(job, agi, dex, "Fist", 0);
+}
+
+// 詠唱時間（毫秒，rAthena 經典公式）：base_ms * (150-DEX)/150，
+// DEX 達 150 即瞬發；DEX 超過 150 或 base_ms <= 0 回 0。
+// 固定詠唱（FixedCastTime）不在此列，由呼叫端另加。
+int cast_time(int base_ms, int dex) {
+    if (base_ms <= 0 || dex >= 150) return 0;
+    if (dex < 0) dex = 0;
+    return base_ms * (150 - dex) / 150;
+}
+
+// 該職業能否裝備某武器 SubType（大小寫不敏感）。
+int can_use_weapon(mixed job, string subtype) {
+    int id = query_job_id(job);
+    if (id < 0 || !subtype) return 0;
+    foreach (mixed allowed in jobs[id]["weapon_subtypes"])
+        if (lower_case(allowed) == lower_case(subtype)) return 1;
+    return 0;
+}

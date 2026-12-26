@@ -1,0 +1,158 @@
+// MMORPG 骨架開機：註冊協定定義（LPC 設定）、
+// 依本 process 的角色啟動 binary listener、建立 demo
+// 世界。port 是參數，測試可用臨時／替代
+// port；部署形狀來自 NEOLITH_NODE_* env（node_d）：
+//
+//   （未設定）              單一 process：login+char+全部地圖
+//   NEOLITH_NODE_ROLE=coordinator
+//                           login+char+自有地圖 + node listener；
+//                           account journal／script save 的唯一寫入者
+//   NEOLITH_NODE_ROLE=map   只為 NEOLITH_NODE_MAPS 開 map listener，
+//                           並作連向 coordinator 的 node client
+//   NEOLITH_NODE_NAME       node 名稱（registry key）
+//   NEOLITH_NODE_MAPS       本 process 服務的逗號清單
+//   NEOLITH_NODE_SECRET     共用 hello 密鑰
+//   NEOLITH_NODE_PORT       coordinator 的 node listener port
+//   NEOLITH_NODE_PEER       map 角色：coordinator 的 host:port
+//   NEOLITH_LOGIN_PORT / NEOLITH_CHAR_PORT / NEOLITH_MAP_PORT
+//   NEOLITH_WWW_PORT    HTML5 頁遊靜態服務（預設 18080，0 停用）
+//   NEOLITH_WS_PORT     WebSocket proxy（roBrowser 形狀，預設 5999，
+//                       0 停用；白名單只含本機 login/char/map）
+
+mapping listeners;   // "login"/"char"/"map" -> listener id
+mapping ports;       // "login"/"char"/"map"/"node" -> 實際 port
+
+int env_port(string name, int dflt) {
+    string v = mmorpg_env(name, "");
+    int n;
+    if (v != "" && sscanf(v, "%d", n) && n > 0) return n;
+    return dflt;
+}
+
+int env_port0(string name, int dflt) {
+    string v = mmorpg_env(name, "");
+    int n;
+    if (v != "" && sscanf(v, "%d", n) && n >= 0) return n;
+    return dflt;
+}
+
+mapping start(mapping want) {
+    if (!want) want = ([]);
+    string role = want["role"] ? want["role"]
+        : mmorpg_env("NEOLITH_NODE_ROLE", "single");
+    int login_port = want["login"] ? want["login"]
+        : env_port("NEOLITH_LOGIN_PORT", 16900);
+    int char_port = want["char"] ? want["char"]
+        : env_port("NEOLITH_CHAR_PORT", 16121);
+    int map_port = want["map"] ? want["map"]
+        : env_port("NEOLITH_MAP_PORT", 15121);
+    int node_port = want["node"] ? want["node"]
+        : env_port("NEOLITH_NODE_PORT", 16131);
+    mixed *maps = want["maps"];
+    if (!maps) {
+        string env_maps = mmorpg_env("NEOLITH_NODE_MAPS", "");
+        maps = env_maps != "" ? explode(env_maps, ",") : ({});
+    }
+    string peer = mmorpg_env("NEOLITH_NODE_PEER", "127.0.0.1:16131");
+    string peer_host = "127.0.0.1";
+    int peer_port = 16131;
+    sscanf(peer, "%s:%d", peer_host, peer_port);
+
+    load_object("/adm/protocols")->define_protocols();
+    object packetver_d = load_object("/adm/daemons/packetver_d");
+    if (packetver_d->query_mode() == "ro")
+        packetver_d->define_ro_protocols();
+    // 建立世界前先匯入 rAthena 式資源（db/npc）
+    load_object("/adm/daemons/resource_d")->load_all();
+    object map_d = load_object("/adm/daemons/map_d");
+    map_d->setup_world(maps);
+    // 編譯匯入的 npc script 本體供對話執行
+    load_object("/adm/daemons/script_d")->compile_all();
+
+    listeners = ([]);
+    ports = ([]);
+    object login_d, char_d;
+    if (role != "map") {
+        login_d = load_object("/adm/daemons/login_d");
+        char_d = load_object("/adm/daemons/char_d");
+        listeners["login"] = mmorpg_listen(login_port, packetver_d->proto_name("login"), login_d,
+            ([ "idle_timeout_ms": 60000, "flush": "coalesce" ]));
+        listeners["char"] = mmorpg_listen(char_port, packetver_d->proto_name("char"), char_d,
+            ([ "idle_timeout_ms": 60000, "flush": "coalesce" ]));
+        ports["login"] =
+            mmorpg_listener_info(listeners["login"])["port"];
+        ports["char"] = mmorpg_listener_info(listeners["char"])["port"];
+        login_d->set_char_port(ports["char"]);
+    }
+    listeners["map"] = mmorpg_listen(map_port, packetver_d->proto_name("map"), map_d,
+        ([ "idle_timeout_ms": 120000, "flush": "coalesce" ]));
+    ports["map"] = mmorpg_listener_info(listeners["map"])["port"];
+    map_d->set_map_port(ports["map"]);
+    if (char_d) char_d->set_map_port(ports["map"]);
+
+    // www 頁遊 + WebSocket proxy（單機/coordinator 才開；map node
+    // 不重複開）。wsproxy 白名單只含本 process 的 login/char/map
+    // 目標（127.0.0.1/localhost/公開 IP 三種寫法），roBrowser 的
+    // socketProxy 與 mudlib/www 的 HTML5 client 共用同一入口；
+    // binary frame 原樣承載 demo 或 ro 封包串流。
+    if (role != "map") {
+        int www_port = want["www"] ? want["www"]
+            : env_port0("NEOLITH_WWW_PORT", 18080);
+        int ws_port = want["ws"] ? want["ws"]
+            : env_port0("NEOLITH_WS_PORT", 5999);
+        if (www_port > 0) {
+            listeners["www"] = mmorpg_http_listen(www_port, "/www",
+                ([ "idle_timeout_ms": 30000 ]));
+            ports["www"] = mmorpg_listener_info(listeners["www"])["port"];
+        }
+        if (ws_port > 0) {
+            mapping routes = ([]);
+            string public_ip = mmorpg_env("NEOLITH_PUBLIC_IP", "127.0.0.1");
+            foreach (string host in ({ "127.0.0.1", "localhost", public_ip })) {
+                routes[host + ":" + ports["login"]] =
+                    ({ packetver_d->proto_name("login"), login_d });
+                routes[host + ":" + ports["char"]] =
+                    ({ packetver_d->proto_name("char"), char_d });
+                routes[host + ":" + ports["map"]] =
+                    ({ packetver_d->proto_name("map"), map_d });
+            }
+            listeners["ws"] = mmorpg_wsproxy_listen(ws_port, routes,
+                ([ "idle_timeout_ms": 120000, "flush": "coalesce" ]));
+            ports["ws"] = mmorpg_listener_info(listeners["ws"])["port"];
+        }
+    }
+
+    // node 通道：以真實 map port 設定，再啟動
+    // coordinator listener／map-node client 那一半。
+    object node_d = load_object("/adm/daemons/node_d");
+    node_d->configure(([
+        "role": role,
+        "name": mmorpg_env("NEOLITH_NODE_NAME", role),
+        "secret": mmorpg_env("NEOLITH_NODE_SECRET", ""),
+        "maps": sizeof(maps) ? maps : map_d->query_maps(),
+        "map_port": ports["map"],
+        "node_port": node_port,
+        "peer_host": peer_host, "peer_port": peer_port,
+    ]));
+    node_d->start_channel();
+    ports["node"] = node_d->query_node_port();
+
+    write("[mmorpg] role=" + role +
+          (ports["login"] ? " login :" + ports["login"] : "") +
+          (ports["char"] ? " char :" + ports["char"] : "") +
+          " map :" + ports["map"] +
+          (role == "coordinator" ? " node :" + ports["node"] : "") +
+          (ports["www"] ? " www :" + ports["www"] : "") +
+          (ports["ws"] ? " ws :" + ports["ws"] : "") +
+          "\n");
+    return ports;
+}
+
+void stop() {
+    if (!listeners) return;
+    foreach (mixed name in keys(listeners))
+        mmorpg_listener_close(listeners[name]);
+    listeners = ([]);
+}
+
+mapping query_ports() { return ports; }
