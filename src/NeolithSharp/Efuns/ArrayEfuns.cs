@@ -30,7 +30,7 @@ public static class ArrayEfuns
         t.Add("each", (i, a) => Each(i, a));
         t.Add("max", (i, a) => MinMax(a, true));
         t.Add("min", (i, a) => MinMax(a, false));
-        t.Add("reverse_array", (i, a) => a[0] is LpcArray arr ? new LpcArray(arr.Items.Reverse().ToArray()) : LpcValue.Zero);
+        t.Add("reverse_array", (i, a) => a[0] is LpcArray arr ? new LpcArray(System.Linq.Enumerable.Reverse(arr.Items).ToArray()) : LpcValue.Zero);
         t.Add("shuffle", (i, a) => Shuffle(i, a));
         t.Add("element_of", (i, a) => a[0] is LpcArray arr && arr.Length > 0 ? arr.Items[i.Loop.Random(arr.Length)] : throw new LpcRuntimeException("element_of: empty array"));
         t.Add("flat_array", (i, a) => FlatArray(a[0]));
