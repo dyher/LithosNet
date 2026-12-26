@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AO 幻境奇緣 — www client</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif;
+         background:#1a1d24; color:#e8e4d8; }
+  .screen { display:none; min-height:100vh; }
+  .screen.on { display:block; }
+  #loginScreen { background:#2a2f3a center/cover no-repeat; }
+  .card { max-width:380px; margin:12vh auto; background:rgba(20,22,28,.88);
+          border:1px solid #8a7a4a; border-radius:10px; padding:28px; }
+  .card h1 { margin:0 0 4px; font-size:26px; color:#e8c97a; text-align:center; }
+  .card .sub { text-align:center; color:#a89f8a; margin-bottom:20px; font-size:13px; }
+  label { display:block; font-size:13px; color:#cbbf9e; margin:12px 0 4px; }
+  input[type=text], input[type=password] { width:100%; padding:9px 10px;
+    background:#101216; color:#e8e4d8; border:1px solid #55503e; border-radius:6px; }
+  button { cursor:pointer; background:#6d5a2a; color:#fff7e0; border:1px solid #a8894a;
+           border-radius:6px; padding:9px 16px; font-size:15px; }
+  button:hover { background:#856f33; }
+  button:disabled { opacity:.45; cursor:default; }
+  .big { width:100%; margin-top:20px; }
+  .err { color:#ff9a8a; min-height:20px; font-size:14px; margin-top:10px; text-align:center; }
+  .list { max-width:520px; margin:10vh auto; background:rgba(20,22,28,.92);
+          border:1px solid #8a7a4a; border-radius:10px; padding:24px; }
+  .list h2 { margin:0 0 16px; color:#e8c97a; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:10px;
+         padding:12px; margin:8px 0; background:#23262f; border:1px solid #44403a;
+         border-radius:8px; }
+  .row .meta { color:#a89f8a; font-size:13px; }
+  #gameScreen.on { display:flex; }
+  #mapWrap { flex:1; display:flex; align-items:center; justify-content:center;
+             background:#111318; min-width:0; }
+  canvas { background:#3a4a2f; border:1px solid #55503e; max-width:100%; height:auto; }
+  #side { width:320px; display:flex; flex-direction:column; background:#1e2129;
+          border-left:1px solid #44403a; padding:12px; gap:10px; height:100vh; }
+  #meName { font-size:18px; color:#e8c97a; }
+  .bar { height:16px; background:#101216; border:1px solid #55503e; border-radius:4px;
+         overflow:hidden; position:relative; }
+  .bar > div { height:100%; transition:width .2s; }
+  .bar span { position:absolute; inset:0; text-align:center; font-size:11px;
+              line-height:16px; color:#fff; text-shadow:0 0 3px #000; }
+  #hpFill { background:#b03a2e; } #mpFill { background:#2e5ab0; }
+  .tabs { display:flex; gap:6px; }
+  .tabs button { flex:1; padding:6px 0; font-size:14px; }
+  #panel { background:#23262f; border:1px solid #44403a; border-radius:8px;
+           padding:10px; min-height:110px; max-height:220px; overflow:auto; font-size:14px; }
+  #panel .item { padding:3px 4px; border-bottom:1px solid #33363f; cursor:pointer; }
+  #panel .empty { color:#8a8574; }
+  #chatLog { flex:1; overflow:auto; background:#14161c; border:1px solid #44403a;
+             border-radius:8px; padding:8px; font-size:14px; line-height:1.5; }
+  #chatLog .sys { color:#9ab0d8; } #chatLog .npc { color:#a8d89a; }
+  #chatRow { display:flex; gap:6px; }
+  #chatRow input { flex:1; }
+  #status { font-size:12px; color:#8a8574; }
+  .hint { font-size:12px; color:#8a8574; line-height:1.6; }
+</style>
+</head>
+<body>
+
+<div id="loginScreen" class="screen on">
+  <div class="card">
+    <h1>AO 幻境奇緣</h1>
+    <div class="sub">www client（NeolithSharp + LPC 重寫骨架）</div>
+    <label>帳號</label>
+    <input id="acct" type="text" value="hero" maxlength="20" autocomplete="username">
+    <label>密碼</label>
+    <input id="pw" type="password" value="secret" maxlength="10" autocomplete="current-password">
+    <button id="loginBtn" class="big">登入</button>
+    <div id="loginErr" class="err"></div>
+  </div>
+</div>
+
+<div id="serverScreen" class="screen">
+  <div class="list"><h2>選擇伺服器</h2><div id="serverList"></div>
+    <div id="serverErr" class="err"></div></div>
+</div>
+
+<div id="charScreen" class="screen">
+  <div class="list"><h2>選擇角色</h2><div id="charList"></div>
+    <label>新角色名稱（創角）</label>
+    <div style="display:flex;gap:6px">
+      <input id="newName" type="text" maxlength="20" placeholder="角色名稱">
+      <button id="createBtn">創角</button>
+    </div>
+    <div id="charErr" class="err"></div></div>
+</div>
+
+<div id="gameScreen" class="screen">
+  <div id="mapWrap"><canvas id="map" width="900" height="648"></canvas></div>
+  <div id="side">
+    <div><span id="meName">—</span> <span id="meMeta" class="hint"></span></div>
+    <div class="bar"><div id="hpFill" style="width:100%"></div><span id="hpText">HP</span></div>
+    <div class="bar"><div id="mpFill" style="width:100%"></div><span id="mpText">MP</span></div>
+    <div id="targetInfo" class="hint">未選取目標（點怪物攻擊、點 NPC 對話、點地面物品拾取）</div>
+    <div class="tabs">
+      <button data-panel="inv">背包</button>
+      <button data-panel="equip">裝備</button>
+      <button data-panel="skill">技能</button>
+    </div>
+    <div id="dialog" style="display:none;border:1px solid #6b5a3e;
+      background:#1d1a14;padding:8px;white-space:pre-wrap"></div>
+    <div id="panel"><div class="empty">載入中…</div></div>
+    <div id="chatLog"></div>
+    <div id="chatRow">
+      <input id="chatInput" type="text" maxlength="120" placeholder="輸入聊天，Enter 送出">
+      <button id="chatBtn">送出</button>
+    </div>
+    <div class="hint">移動：點格子或方向鍵 / WASD。背包物品點一下使用；
+      技能點一下對目前目標施放。</div>
+    <div id="status"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---------- 設定（可用 URL 參數覆寫：?ws=5998&loginPort=11031&host=127.0.0.1）----------
+const qs = new URLSearchParams(location.search);
+const WS_PORT = parseInt(qs.get("ws") || "5998", 10);
+const LOGIN_PORT = parseInt(qs.get("loginPort") || "11031", 10);
+const PAGE_HOST = location.hostname || "127.0.0.1";
+// 登入目標 host 須在 wsproxy 白名單（127.0.0.1/localhost/AO_PUBLIC_IP）；
+// 區網開啟時請 server 設 AO_PUBLIC_IP 為該 IP 並以該 IP 開頁。
+const LOGIN_HOST = qs.get("host") || PAGE_HOST;
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8", { fatal: false }); // 名稱編碼未驗證，容錯解碼
+
+function show(id) {
+  for (const s of document.querySelectorAll(".screen")) s.classList.remove("on");
+  $(id).classList.add("on");
+}
+function fixedBytes(s, n) {
+  const b = enc.encode(s), out = new Uint8Array(n);
+  out.set(b.subarray(0, n));
+  return out;
+}
+function cstr(bytes) { // NUL 結尾字串，utf-8 容錯
+  const end = bytes.indexOf(0);
+  return dec.decode(end < 0 ? bytes : bytes.subarray(0, end));
+}
+const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+function packU16(...vals) {
+  const out = new Uint8Array(vals.length * 2), dv = new DataView(out.buffer);
+  vals.forEach((v, i) => dv.setUint16(i * 2, v & 0xffff, true));
+  return out;
+}
+function concat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+// ---------- AO 框架加密（公式同 tools/ao_client_e2e.py encode/decode）----------
+// header 4B：u16le ~payload_len + u8 ~seed + u8 0
+// enc[i] = (~plain[i] + KEY[i%len] + seed) & 0xff，明文首欄 u32le cmd
+class AoConn {
+  constructor(targetHost, targetPort, key, onPacket, onClose) {
+    this.key = enc.encode(key);
+    this.onPacket = onPacket; this.onClose = onClose;
+    this.buf = new Uint8Array(0);
+    const url = `ws://${PAGE_HOST}:${WS_PORT}/${targetHost}:${targetPort}`;
+    this.ws = new WebSocket(url);
+    this.ws.binaryType = "arraybuffer";
+    this.ws.onmessage = ev => this.feed(new Uint8Array(ev.data));
+    this.ws.onclose = () => { clearInterval(this.hb); if (this.onClose) this.onClose(); };
+    this.ws.onerror = () => { if (this.onClose) this.onClose("連線錯誤 " + url); };
+    this.hb = setInterval(() => this.send(0), 25000); // idle timeout 前心跳
+  }
+  get open() { return this.ws.readyState === WebSocket.OPEN; }
+  onOpen(fn) { if (this.open) fn(); else this.ws.addEventListener("open", fn, { once: true }); }
+  close() { clearInterval(this.hb); this.onClose = null; try { this.ws.close(); } catch (e) {} }
+  send(cmd, body) {
+    if (!this.open) return;
+    body = body || new Uint8Array(0);
+    const plain = new Uint8Array(4 + body.length);
+    new DataView(plain.buffer).setUint32(0, cmd, true);
+    plain.set(body, 4);
+    const seed = 0x5a, out = new Uint8Array(4 + plain.length);
+    new DataView(out.buffer).setUint16(0, (~plain.length) & 0xffff, true);
+    out[2] = (~seed) & 0xff; out[3] = 0;
+    for (let i = 0; i < plain.length; i++)
+      out[4 + i] = ((~plain[i]) + this.key[i % this.key.length] + seed) & 0xff;
+    this.ws.send(out);
+  }
+  feed(chunk) {
+    this.buf = concat(this.buf, chunk);
+    for (;;) {
+      if (this.buf.length < 4) return;
+      const plen = (~u16(this.buf, 0)) & 0xffff;
+      const seed = (~this.buf[2]) & 0xff;
+      if (this.buf.length < 4 + plen) return;
+      const encb = this.buf.subarray(4, 4 + plen);
+      this.buf = this.buf.slice(4 + plen);
+      const plain = new Uint8Array(plen);
+      for (let i = 0; i < plen; i++)
+        plain[i] = (~((encb[i] - this.key[i % this.key.length] - seed) & 0xff)) & 0xff;
+      if (plen >= 4) this.onPacket(u32(plain, 0), plain.subarray(4));
+    }
+  }
+}
+const helloBody = () => concat(fixedBytes("AglaiaClient", 12), new Uint8Array([2, 2, 3]));
+const acctBody = () => concat(fixedBytes(state.acct, 20), fixedBytes(state.pw, 10));
+
+// ---------- 狀態 ----------
+const state = {
+  acct: "", pw: "", login: null, game: null,
+  me: null,            // {id,name,x,y,hp,maxhp,mp,maxmp,level,money,exp}
+  entities: new Map(), // id -> {id,kind,name,x,y,hp,maxhp}
+  ground: new Map(),   // gid -> {id,x,y,item,amount}
+  inv: [], equip: [], skills: [], target: null,
+  dialogNpc: 0, dialogText: "", selectCount: 0, shop: null,
+  loadStage: 0, panel: "inv", floats: [], mapId: 13,
+};
+
+// ---------- 資產（缺失容忍：色塊/棋盤格代替）----------
+const assets = { mapImg: null, bodyImg: null, bodyFrame: null, map: null };
+function loadImg(src, fn) {
+  const img = new Image();
+  img.onload = () => fn(img);
+  img.onerror = () => {}; // 資產未產出：保持色塊
+  img.src = src;
+}
+loadImg("assets/loginbg.png", img => {
+  $("loginScreen").style.backgroundImage = `url(${img.src})`;
+});
+// 地圖尺寸表（blk 實測）；資產僅七城+map0 有圖，其餘色塊
+const MAP_DIMS = {"0": [37, 35, "UnKnown"], "1": [619, 663, "DragonMt"], "2": [663, 619, "HolySpiritMt"], "3": [537, 533, "Frontier"], "4": [531, 531, "KumuFortress"], "5": [532, 446, "BraveBridge"], "6": [531, 536, "StillPlain"], "7": [861, 400, "OrcPost"], "8": [647, 533, "OrcFortress"], "9": [663, 663, "DragonField"], "10": [663, 619, "ArminVillage"], "11": [685, 575, "AWForest"], "12": [531, 533, "AWGrassland"], "13": [531, 531, "WindShrine"], "14": [536, 534, "WKGrassland"], "15": [663, 707, "AEForest"], "16": [534, 531, "TimBridge"], "17": [663, 641, "Emita"], "18": [619, 621, "EIBridge"], "19": [534, 531, "Ikato"], "20": [531, 445, "IJGrassland"], "21": [641, 751, "Jalevia"], "22": [443, 575, "JFGrassland"], "23": [619, 619, "Farca"], "24": [575, 575, "DeathDesert"], "25": [531, 575, "PoisonSwamp"], "27": [575, 641, "RemainsCastle"], "28": [531, 576, "MistForest"], "29": [641, 641, "SealTemple"], "30": [619, 619, "MirrorLake"], "31": [222, 222, "PrisonA"], "32": [619, 619, "TofuIsland"], "33": [310, 310, "SantaVillage"]};
+function loadMapAssets(id) {
+  assets.mapImg = null; assets.map = null;
+  loadImg(`assets/map${id}.png`, img => {
+    if (state.mapId === id) assets.mapImg = img; });
+  fetch(`assets/map${id}.json`).then(r => r.ok ? r.json() : null)
+    .then(j => { if (j && state.mapId === id) assets.map = normalizeMap(j); })
+    .catch(() => {});
+}
+loadMapAssets(state.mapId);
+let itemNames = {};
+fetch("assets/shop_items.json").then(r => r.json())
+  .then(d => { itemNames = d; }).catch(() => {});
+loadImg("assets/body_female1.png", img => {
+  // sprite sheet 黑底無 alpha：近黑像素去背後裁首格當玩家圖
+  try {
+    const c = document.createElement("canvas");
+    c.width = img.width; c.height = img.height;
+    const g = c.getContext("2d");
+    g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height);
+    for (let i = 0; i < d.data.length; i += 4)
+      if (d.data[i] < 16 && d.data[i + 1] < 16 && d.data[i + 2] < 16)
+        d.data[i + 3] = 0;
+    g.putImageData(d, 0, 0);
+    assets.bodyImg = c;
+  } catch (e) { assets.bodyImg = img; }
+});
+fetch("assets/manifest.json").then(r => r.ok ? r.json() : null)
+  .then(j => { if (j) assets.bodyFrame = findFrame(j, "body_female1"); }).catch(() => {});
+
+function normalizeMap(j) {
+  // 容忍多種形狀：{width,height,...} / {w,h} / {cols,rows}，
+  // 格子在 grid/cells/tiles/data（2D 陣列或扁平陣列）
+  const m = { w: j.width || j.w || j.cols || 663,
+              h: j.height || j.h || j.rows || 619, grid: null };
+  const g = j.grid || j.cells || j.tiles || j.data;
+  if (Array.isArray(g) && g.length && j.encoding === "rle") {
+    // map10.json 形狀：cells 為 [值,連續格數,...] RLE 對，row-major
+    m.grid = [];
+    for (let i = 0; i + 1 < g.length; i += 2)
+      for (let n = 0; n < g[i + 1]; n++) m.grid.push(g[i]);
+  } else if (Array.isArray(g) && g.length) {
+    m.grid = Array.isArray(g[0]) ? g.flat() : g;
+    if (!j.width && !j.w && !j.cols && Array.isArray(g[0])) {
+      m.w = g[0].length; m.h = g.length;
+    }
+  }
+  return m;
+}
+function findFrame(node, name) {
+  // 在 manifest 裡找 body_female1 的單格尺寸（frameWidth 等欄位）
+  if (!node || typeof node !== "object") return null;
+  const s = JSON.stringify(node);
+  if (!s.includes(name)) return null;
+  const fw = node.frameWidth || node.frame_width || node.cellWidth || node.cell_w;
+  const fh = node.frameHeight || node.frame_height || node.cellHeight || node.cell_h;
+  if (fw && fh) return { w: fw, h: fh };
+  for (const v of Object.values(node)) {
+    const r = findFrame(v, name);
+    if (r) return r;
+  }
+  return null;
+}
+const mapW = () => (assets.map ? assets.map.w
+  : (MAP_DIMS[state.mapId] || [531])[0]);
+const mapH = () => (assets.map ? assets.map.h
+  : (MAP_DIMS[state.mapId] || [0, 531])[1]);
+const mapName = () => (MAP_DIMS[state.mapId] || [])[2] || "";
+
+// ---------- 登入（Login，key=LOGIN）：cmd5→6、cmd7→16 ----------
+$("loginBtn").onclick = () => {
+  state.acct = $("acct").value.trim(); state.pw = $("pw").value;
+  if (!state.acct) { $("loginErr").textContent = "請輸入帳號"; return; }
+  $("loginBtn").disabled = true; $("loginErr").textContent = "連線中…";
+  if (state.login) state.login.close();
+  state.login = new AoConn(LOGIN_HOST, LOGIN_PORT, "LOGIN", onLoginPacket, err => {
+    $("loginBtn").disabled = false;
+    if (err) $("loginErr").textContent = err;
+  });
+  state.login.onOpen(() => state.login.send(5, helloBody()));
+};
+$("pw").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
+
+function onLoginPacket(cmd, body) {
+  if (cmd === 6) { state.login.send(7, acctBody()); return; }
+  if (cmd === 16) { // 伺服器列表：u8 count + n×72B {name32,ip16,port u32,users u32,pad16}
+    const count = body[0], list = $("serverList");
+    list.innerHTML = "";
+    for (let i = 0; i < count; i++) {
+      const o = 1 + i * 72;
+      const name = cstr(body.subarray(o, o + 32));
+      const ip = cstr(body.subarray(o + 32, o + 48));
+      const port = u32(body, o + 48), users = u32(body, o + 52);
+      const row = document.createElement("div"); row.className = "row";
+      row.innerHTML = `<div><div></div><div class="meta"></div></div>`;
+      row.children[0].children[0].textContent = name || "AO-Aglaia";
+      row.children[0].children[1].textContent = `${ip}:${port}・線上 ${users} 人`;
+      const btn = document.createElement("button"); btn.textContent = "進入";
+      btn.onclick = () => enterGame(ip, port);
+      row.appendChild(btn); list.appendChild(row);
+    }
+    if (!count) $("serverErr").textContent = "伺服器列表為空";
+    show("serverScreen");
+    return;
+  }
+  const errs = { 15: "帳號或密碼錯誤", 17: "帳號已被封鎖", 18: "帳號暫時封鎖",
+                 23: "版本太舊" };
+  if (errs[cmd]) {
+    $("loginErr").textContent = errs[cmd];
+    $("loginBtn").disabled = false; show("loginScreen");
+  }
+}
+
+// ---------- Game（key=AGLAIA）：主動 cmd5、cmd5→6、cmd7、cmd33→30 ----------
+function enterGame(ip, port) {
+  if (state.login) { state.login.close(); state.login = null; }
+  $("serverErr").textContent = "連線遊戲伺服器中…";
+  state.game = new AoConn(ip, port, "AGLAIA", onGamePacket, err => {
+    if ($("gameScreen").classList.contains("on"))
+      sysChat("與伺服器連線中斷" + (err ? "：" + err : ""));
+    else { $("serverErr").textContent = err || "連線中斷"; show("serverScreen"); }
+  });
+}
+function onGamePacket(cmd, body) {
+  if (cmd === 5) { state.game.send(5, helloBody()); return; } // 主動 hello
+  if (cmd === 6) { state.game.send(7, acctBody()); state.game.send(33); return; }
+  if (cmd === 30) { renderChars(body); show("charScreen"); return; }
+  if (cmd === 21) { // 選角結果
+    if (body[0] !== 1) $("charErr").textContent = "選角失敗（空位？）";
+    return;
+  }
+  if (cmd === 38) { return; } // 刪角結果，隨後 cmd30 刷新
+  if (cmd === 51) { for (const [op, p] of parseInner(body)) onInner(op, p); return; }
+  const errs = { 15: "帳密驗證失敗", 23: "版本太舊" };
+  if (errs[cmd]) { $("charErr").textContent = errs[cmd]; show("charScreen"); }
+}
+function renderChars(body) { // 3×92B {name20,level u16,job u16,race,sex,pad66}
+  const list = $("charList"); list.innerHTML = "";
+  for (let slot = 0; slot < 3; slot++) {
+    const o = slot * 92, name = cstr(body.subarray(o, o + 20));
+    const row = document.createElement("div"); row.className = "row";
+    const info = document.createElement("div");
+    info.innerHTML = `<div></div><div class="meta"></div>`;
+    info.children[0].textContent = name || `（空位 ${slot + 1}）`;
+    info.children[1].textContent = name
+      ? `Lv.${u16(body, o + 20)}・職業 ${u16(body, o + 22)}` : "可在此創角";
+    row.appendChild(info);
+    if (name) {
+      const btn = document.createElement("button"); btn.textContent = "進入遊戲";
+      btn.onclick = () => {
+        state.loadStage = 0;
+        state.game.send(31, new Uint8Array([slot]));
+      };
+      const del = document.createElement("button"); del.textContent = "刪除";
+      del.onclick = () => state.game.send(34, new Uint8Array([slot]));
+      row.append(btn, del);
+    }
+    list.appendChild(row);
+  }
+}
+$("createBtn").onclick = () => {
+  const name = $("newName").value.trim();
+  if (!name) { $("charErr").textContent = "請輸入角色名稱"; return; }
+  state.game.send(32, fixedBytes(name, 20)); // 回 cmd30 刷新
+};
+
+// ---------- cmd51 內層 record（長度表同 e2e INNER_LEN/parse_inner）----------
+const INNER_LEN = { 210:196, 211:136, 212:60, 213:32, 214:52, 223:12, 224:8,
+                    232:16, 236:20, 244:8, 245:16, 249:8, 251:8, 280:32,
+                    290:4, 303:20, 320:4 };
+function parseInner(body) {
+  const recs = []; let off = 0;
+  while (off + 4 <= body.length) {
+    const op = u32(body, off); let total;
+    if (op === 220) total = 4 + 24 + u16(body, off + 26); // 聊天 24+len
+    else if ([215, 221, 222, 246, 254, 281].includes(op))
+      total = 8 + u32(body, off + 4) * { 215:2, 221:8, 222:12, 246:8, 254:8, 281:2 }[op];
+    else if (op === 265 || op === 266) total = 8 + u16(body, off + 4) * 12;
+    else if (op === 291 || op === 292) total = 8 + u16(body, off + 4) * 20;
+    else if (op === 304) total = 12 + u16(body, off + 10);
+    else if (INNER_LEN[op]) total = INNER_LEN[op];
+    else { console.warn("未知內層 op", op); break; } // 無法 resync，中止本包
+    if (off + total > body.length) break;
+    recs.push([op, body.subarray(off + 4, off + total)]);
+    off += total;
+  }
+  return recs;
+}
+function innerSend(op, body) { // cmd50 內層
+  const head = new Uint8Array(4);
+  new DataView(head.buffer).setUint32(0, op, true);
+  state.game.send(50, concat(head, body || new Uint8Array(0)));
+}
+
+function onInner(op, p) {
+  switch (op) {
+    case 210: { // addmain：id,race,name16,sex…,money@24,hp@48,maxhp@50,level@66,x@68,y@70
+      state.me = { id: u16(p, 0), name: cstr(p.subarray(4, 20)),
+        hp: u16(p, 48), maxhp: u16(p, 50), mp: 0, maxmp: 100,
+        level: p[66] || 1, money: u32(p, 24), exp: 0,
+        x: u16(p, 68), y: u16(p, 70) };
+      show("gameScreen"); renderMe();
+      sysChat(`歡迎來到 AO，${state.me.name}！載入中…`);
+      state.loadStage = 1; state.game.send(43); // →211
+      break;
+    }
+    case 211: // addmainsimple：id,?,x@4,y@6,?,level@10
+      if (state.me) { state.me.x = u16(p, 4); state.me.y = u16(p, 6);
+                      state.me.level = p[10] || state.me.level; renderMe(); }
+      if (state.loadStage === 1) { state.loadStage = 2; state.game.send(42, new Uint8Array([2])); }
+      break;
+    case 246: // 技能摘要：u32 count + n×8B {id,0,level,pad5}
+      state.skills = [];
+      for (let i = 0; i < u32(p, 0); i++)
+        state.skills.push({ id: p[4 + i * 8], level: p[6 + i * 8] });
+      renderPanel();
+      if (state.loadStage === 2) { state.loadStage = 3; state.game.send(42, new Uint8Array([3])); }
+      break;
+    case 265: case 266: { // 裝備/背包：u16 count,flag + n×12B {格,item,數量 u32,0}
+      const rows = [];
+      for (let i = 0; i < u16(p, 0); i++) {
+        const o = 4 + i * 12;
+        rows.push({ idx: u16(p, o), item: u16(p, o + 2), amount: u32(p, o + 4) });
+      }
+      if (op === 265) state.equip = rows; else state.inv = rows;
+      renderPanel();
+      if (op === 265 && state.loadStage === 3) {
+        state.loadStage = 4; state.game.send(42, new Uint8Array([4]));
+      } else if (op === 266 && state.loadStage === 4) {
+        state.loadStage = 5; state.game.send(44); // LOADCOMPLETE → AOI
+        sysChat(`進入世界（地圖 ${state.mapId} ${mapName()}）。點格子移動、點怪物攻擊。`);
+      }
+      break;
+    }
+    case 212: // 其他玩家：id,0,race,name16@4,x@20,y@22,level@32,hp@40,maxhp@42
+      state.entities.set(u16(p, 0), { id: u16(p, 0), kind: "player",
+        name: cstr(p.subarray(4, 20)), x: u16(p, 20), y: u16(p, 22),
+        level: u16(p, 32), hp: u16(p, 40), maxhp: u16(p, 42) });
+      break;
+    case 213: // NPC：id,0,name16@4,x@20,y@22,dir,def_id@26
+      state.entities.set(u16(p, 0), { id: u16(p, 0), kind: "npc",
+        name: cstr(p.subarray(4, 20)), x: u16(p, 20), y: u16(p, 22) });
+      break;
+    case 214: // 怪物：id,?,?,?,name16@8,x@24,y@26,…,def_id@36,hp@40,maxhp@42
+      state.entities.set(u16(p, 0), { id: u16(p, 0), kind: "monster",
+        name: cstr(p.subarray(8, 24)), x: u16(p, 24), y: u16(p, 26),
+        hp: u16(p, 40), maxhp: u16(p, 42) });
+      break;
+    case 215: // 實體刪除：u32 count + n×u16
+      for (let i = 0; i < u32(p, 0); i++) state.entities.delete(u16(p, 4 + i * 2));
+      break;
+    case 220: { // 聊天：頻道,pad3,name16@4,id@20,len@22,本文@24
+      const name = cstr(p.subarray(4, 20)), id = u16(p, 20);
+      const text = dec.decode(p.subarray(24, 24 + u16(p, 22)));
+      chatLine(name, text, id >= 2000 && id < 3000 ? "npc" : "");
+      break;
+    }
+    case 221: // 移動：u32 count + n×{id,時間,x,y}
+      for (let i = 0; i < u32(p, 0); i++) {
+        const o = 4 + i * 8, id = u16(p, o), x = u16(p, o + 4), y = u16(p, o + 6);
+        if (state.me && id === state.me.id) { state.me.x = x; state.me.y = y; renderMe(); }
+        const e = state.entities.get(id);
+        if (e) { e.x = x; e.y = y; }
+      }
+      break;
+    case 223: // 傳送/重生：id,x,y,0
+      if (state.me && u16(p, 0) === state.me.id) {
+        state.me.x = u16(p, 2); state.me.y = u16(p, 4); renderMe();
+        sysChat("你已回到出生點。");
+      }
+      break;
+    case 224: { // 換圖：+0 u32 新 map id【推斷 www 形狀】
+      state.mapId = u32(p, 0);
+      state.entities.clear(); state.ground.clear();
+      state.target = null;
+      loadMapAssets(state.mapId);
+      sysChat(`地圖 ${state.mapId} ${mapName()} 載入中…`);
+      if (state.me) { // 換圖重走載入；初次進圖由 210 接續
+        state.loadStage = 1; state.game.send(43);
+      }
+      break;
+    }
+    case 232: { // 傷害數字：value,0,target,attacker,0,0
+      const target = u16(p, 4);
+      const e = state.entities.get(target);
+      const at = (state.me && target === state.me.id) ? state.me : e;
+      if (at) state.floats.push({ x: at.x, y: at.y, text: "-" + u16(p, 0),
+                                  t: performance.now() });
+      break;
+    }
+    case 236: break; // 技能施放（視覺效果未做）
+    case 244: // 升級：level,exp
+      if (state.me) { state.me.level = u16(p, 0); state.me.exp = u16(p, 2); renderMe(); }
+      sysChat("升級了！");
+      break;
+    case 245: // 主角數值：hp,maxhp,…,mp@8,maxmp@10
+      if (state.me) { state.me.hp = u16(p, 0); state.me.maxhp = u16(p, 2);
+                      state.me.mp = u16(p, 8); state.me.maxmp = u16(p, 10); renderMe(); }
+      break;
+    case 249: if (state.me) { state.me.exp = u32(p, 0); renderMe(); } break;
+    case 251: if (state.me) { state.me.money = u32(p, 0); renderMe(); } break;
+    case 254: // HP 批次：u32 count + n×{id,hp,maxhp,0}
+      for (let i = 0; i < u32(p, 0); i++) {
+        const o = 4 + i * 8, id = u16(p, o);
+        if (state.me && id === state.me.id) {
+          state.me.hp = u16(p, o + 2); state.me.maxhp = u16(p, o + 4); renderMe();
+        }
+        const e = state.entities.get(id);
+        if (e) { e.hp = u16(p, o + 2); e.maxhp = u16(p, o + 4); }
+      }
+      break;
+    case 280: // 地面物品：gid,旗標,x,y,item,amount,…
+      state.ground.set(u16(p, 0), { id: u16(p, 0), x: u16(p, 4), y: u16(p, 6),
+                                    item: u16(p, 8), amount: u16(p, 10) });
+      sysChat(`地面掉落物品 #${u16(p, 8)} ×${u16(p, 10)}（點它拾取）`);
+      break;
+    case 290: // 開商店選項 UI：買/賣/離開（op105 選項 1/2/5）
+      state.shop = { npc: state.dialogNpc, mode: 0, rows: [] };
+      renderDialog();
+      break;
+    case 291: case 292: { // 買/賣清單：count + n×20B
+      const rows = [];
+      for (let i = 0; i < u16(p, 0); i++) {
+        const o = 4 + i * 20;
+        rows.push({ item: u16(p, o + 4), amount: p[o + 1],
+                    a: u32(p, o + 12), sell: u32(p, o + 16) });
+      }
+      state.shop = { npc: state.dialogNpc,
+                     mode: op === 291 ? 1 : 2, rows };
+      renderDialog();
+      break;
+    }
+    case 303: // SELECT 選項數（本文在前一筆 304）
+      state.selectCount = u16(p, 4);
+      renderDialog();
+      break;
+    case 304: { // NPC 對話：npc,0,0,len,本文
+      state.dialogNpc = u16(p, 0);
+      const text = dec.decode(p.subarray(8, 8 + u16(p, 6)));
+      state.dialogText = state.dialogText
+        ? state.dialogText + "\n" + text : text;
+      const e = state.entities.get(state.dialogNpc);
+      chatLine(e ? e.name : "NPC", text, "npc");
+      renderDialog();
+      break;
+    }
+    case 320: // 關閉對話/商店 UI
+      state.dialogNpc = 0; state.dialogText = "";
+      state.selectCount = 0; state.shop = null;
+      renderDialog();
+      break;
+    case 281: // 地面物品刪除：u32 count + n×u16
+      for (let i = 0; i < u32(p, 0); i++) state.ground.delete(u16(p, 4 + i * 2));
+      break;
+  }
+}
+
+// ---------- UI：主角/面板/聊天 ----------
+function renderMe() {
+  const me = state.me; if (!me) return;
+  $("meName").textContent = me.name;
+  $("meMeta").textContent =
+    `Lv.${me.level}・地圖${state.mapId} (${me.x},${me.y})・金錢 ${me.money}・經驗 ${me.exp}`;
+  $("hpFill").style.width = (me.maxhp ? 100 * me.hp / me.maxhp : 0) + "%";
+  $("hpText").textContent = `HP ${me.hp}/${me.maxhp}`;
+  $("mpFill").style.width = (me.maxmp ? 100 * me.mp / me.maxmp : 0) + "%";
+  $("mpText").textContent = `MP ${me.mp}/${me.maxmp}`;
+  $("status").textContent =
+    `實體 ${state.entities.size}・地面物品 ${state.ground.size}`;
+}
+function sendOption(opt) {
+  innerSend(105, concat(packU16(state.me.id, state.dialogNpc),
+                        new Uint8Array([opt, 0, 0, 0])));
+}
+function renderDialog() {
+  const el = $("dialog");
+  if (!state.dialogNpc && !state.shop) { el.style.display = "none"; return; }
+  el.style.display = "block"; el.innerHTML = "";
+  const t = document.createElement("div");
+  t.textContent = state.dialogText;
+  el.appendChild(t);
+  const btn = (label, fn) => {
+    const b = document.createElement("button");
+    b.textContent = label; b.onclick = fn;
+    b.style.margin = "4px 4px 0 0"; el.appendChild(b);
+  };
+  if (state.selectCount > 0) {
+    for (let i = 1; i <= state.selectCount; i++)
+      btn("選項 " + i, () => {
+        state.selectCount = 0; state.dialogText = ""; sendOption(i);
+      });
+  }
+  if (state.shop && state.shop.mode === 0) {
+    btn("買東西", () => sendOption(1));
+    btn("賣東西", () => sendOption(2));
+    btn("離開", () => sendOption(5));
+  } else if (state.shop && state.shop.mode === 1) {
+    state.shop.rows.forEach((r, i) => {
+      const d = document.createElement("div");
+      d.textContent = `${itemNames[r.item] || "物品 #" + r.item}` +
+        ` 買價 ${r.a} 賣價 ${r.sell} `;
+      const b = document.createElement("button");
+      b.textContent = "買 1";
+      b.onclick = () => { // op106 位置序 entries 補齊整張清單
+        const parts = [packU16(state.shop.npc, state.shop.rows.length)];
+        state.shop.rows.forEach((row, j) =>
+          parts.push(packU16(row.item, j === i ? 1 : 0)));
+        innerSend(106, concat(...parts));
+      };
+      d.appendChild(b); el.appendChild(d);
+    });
+    btn("改賣東西", () => sendOption(2));
+    btn("離開", () => sendOption(5));
+  } else if (state.shop && state.shop.mode === 2) {
+    for (const r of state.shop.rows) {
+      const d = document.createElement("div");
+      d.textContent = `${itemNames[r.item] || "物品 #" + r.item}` +
+        ` ×${r.amount} 賣價 ${r.sell} `;
+      const b = document.createElement("button");
+      b.textContent = "賣 1";
+      b.onclick = () => innerSend(107, concat(
+        packU16(state.shop.npc, 1), packU16(r.a, 1))); // a=背包格
+      d.appendChild(b); el.appendChild(d);
+    }
+    btn("改買東西", () => sendOption(1));
+    btn("離開", () => sendOption(5));
+  }
+}
+function renderPanel() {
+  const el = $("panel"); el.innerHTML = "";
+  const add = (text, onclick) => {
+    const d = document.createElement("div"); d.className = "item";
+    d.textContent = text; if (onclick) d.onclick = onclick;
+    el.appendChild(d);
+  };
+  if (state.panel === "inv") {
+    if (!state.inv.length) add("背包是空的");
+    for (const r of state.inv)
+      add(`格 ${r.idx}：物品 #${r.item} ×${r.amount}（點一下使用）`,
+          () => innerSend(108, packU16(state.me.id, r.idx)));
+  } else if (state.panel === "equip") {
+    if (!state.equip.length) add("尚未裝備任何物品");
+    for (const r of state.equip)
+      add(`部位 ${r.idx}：物品 #${r.item} ×${r.amount}`);
+  } else {
+    if (!state.skills.length) add("尚未學會技能");
+    for (const s of state.skills)
+      add(`技能 #${s.id} Lv.${s.level}（點一下對目標施放）`, () => {
+        if (!state.target) { sysChat("先點一隻怪物選取目標。"); return; }
+        // 112：me,0,0,skillId(u8),target,x,y,0（形狀同 e2e）
+        innerSend(112, concat(packU16(state.me.id, 0),
+          new Uint8Array([0, s.id & 0xff]),
+          packU16(state.target, state.me.x, state.me.y, 0)));
+      });
+  }
+  if (!el.children.length) el.innerHTML = '<div class="empty">（無資料）</div>';
+}
+for (const b of document.querySelectorAll(".tabs button"))
+  b.onclick = () => { state.panel = b.dataset.panel; renderPanel(); };
+
+function chatLine(name, text, cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = `${name}：${text}`;
+  $("chatLog").appendChild(d);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+function sysChat(text) {
+  const d = document.createElement("div"); d.className = "sys";
+  d.textContent = text;
+  $("chatLog").appendChild(d);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+function sendChat() {
+  const text = $("chatInput").value.trim();
+  if (!text || !state.me) return;
+  const bytes = enc.encode(text);
+  innerSend(100, concat(packU16(state.me.id, bytes.length), bytes));
+  $("chatInput").value = "";
+}
+$("chatBtn").onclick = sendChat;
+$("chatInput").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
+
+// ---------- 地圖 canvas（視野跟隨玩家）----------
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const CELL = 36, VIEW_W = canvas.width / CELL, VIEW_H = canvas.height / CELL;
+function cam() {
+  const me = state.me || { x: 100, y: 100 };
+  return { x: me.x - VIEW_W / 2, y: me.y - VIEW_H / 2 };
+}
+function draw() {
+  requestAnimationFrame(draw);
+  if (!$("gameScreen").classList.contains("on") || !state.me) return;
+  const c = cam(), me = state.me;
+  // 背景：map<id>.png 整圖對應 mapW×mapH 格，裁視野；缺失棋盤色塊
+  if (assets.mapImg) {
+    const img = assets.mapImg;
+    ctx.drawImage(img,
+      c.x / mapW() * img.width, c.y / mapH() * img.height,
+      VIEW_W / mapW() * img.width, VIEW_H / mapH() * img.height,
+      0, 0, canvas.width, canvas.height);
+  } else {
+    for (let gy = 0; gy < VIEW_H; gy++) for (let gx = 0; gx < VIEW_W; gx++) {
+      const wx = Math.floor(c.x) + gx, wy = Math.floor(c.y) + gy;
+      ctx.fillStyle = (wx < 0 || wy < 0 || wx >= mapW() || wy >= mapH())
+        ? "#22252c" : ((wx + wy) % 2 ? "#42532f" : "#3a4a2f");
+      ctx.fillRect(gx * CELL, gy * CELL, CELL, CELL);
+    }
+  }
+  // blk 格子：1=可走、2=阻擋、0=邊界（NPC 座標統計實測）；
+  // 阻擋/邊界疊暗色
+  const grid = assets.map && assets.map.grid;
+  if (grid && grid.length >= mapW() * mapH()) {
+    ctx.fillStyle = "rgba(20,20,30,.55)";
+    for (let gy = 0; gy < VIEW_H; gy++) for (let gx = 0; gx < VIEW_W; gx++) {
+      const wx = Math.floor(c.x) + gx, wy = Math.floor(c.y) + gy;
+      if (wx >= 0 && wy >= 0 && wx < mapW() && wy < mapH()
+          && grid[wy * mapW() + wx] !== 1)
+        ctx.fillRect(gx * CELL, gy * CELL, CELL, CELL);
+    }
+  }
+  ctx.strokeStyle = "rgba(0,0,0,.18)";
+  for (let gx = 0; gx <= VIEW_W; gx++) {
+    ctx.beginPath(); ctx.moveTo(gx * CELL, 0); ctx.lineTo(gx * CELL, canvas.height); ctx.stroke();
+  }
+  for (let gy = 0; gy <= VIEW_H; gy++) {
+    ctx.beginPath(); ctx.moveTo(0, gy * CELL); ctx.lineTo(canvas.width, gy * CELL); ctx.stroke();
+  }
+  const px = x => (x - c.x) * CELL + CELL / 2;
+  const py = y => (y - c.y) * CELL + CELL / 2;
+  // 地面物品
+  for (const g of state.ground.values()) {
+    ctx.fillStyle = "#e8c97a";
+    ctx.fillRect(px(g.x) - 5, py(g.y) - 5, 10, 10);
+    label(`#${g.item}`, px(g.x), py(g.y) - 12, "#e8c97a");
+  }
+  // 實體：名稱 + 色點（NPC 綠/怪物紅/玩家藍）
+  const colors = { npc: "#5ac86e", monster: "#e05a4a", player: "#5a8ae0" };
+  for (const e of state.entities.values()) {
+    ctx.fillStyle = colors[e.kind] || "#ccc";
+    ctx.beginPath(); ctx.arc(px(e.x), py(e.y), 11, 0, Math.PI * 2); ctx.fill();
+    if (state.target === e.id) {
+      ctx.strokeStyle = "#ffd76e"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(px(e.x), py(e.y), 15, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+    label(e.name, px(e.x), py(e.y) - 18, "#fff");
+    if (e.maxhp) hpBar(px(e.x), py(e.y) + 14, e.hp, e.maxhp);
+  }
+  // 玩家：body_female1.png 裁一格，缺失用金色點
+  if (assets.bodyImg) {
+    const img = assets.bodyImg;
+    // manifest 未標格尺寸時，body_female1 首格實測約 32×64【推斷】
+    const fw = assets.bodyFrame ? assets.bodyFrame.w : 32;
+    const fh = assets.bodyFrame ? assets.bodyFrame.h : 64;
+    ctx.drawImage(img, 0, 0, fw, fh, px(me.x) - 16, py(me.y) - 36, 32, 64);
+  } else {
+    ctx.fillStyle = "#ffd76e";
+    ctx.beginPath(); ctx.arc(px(me.x), py(me.y), 12, 0, Math.PI * 2); ctx.fill();
+  }
+  label(me.name, px(me.x), py(me.y) - 42, "#ffd76e");
+  hpBar(px(me.x), py(me.y) + 16, me.hp, me.maxhp);
+  // 傷害數字
+  const now = performance.now();
+  state.floats = state.floats.filter(f => now - f.t < 1200);
+  for (const f of state.floats)
+    label(f.text, px(f.x), py(f.y) - 30 - (now - f.t) / 40, "#ff8a7a", 16);
+}
+function label(text, x, y, color, size) {
+  ctx.font = `bold ${size || 13}px "Noto Sans TC",sans-serif`;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "rgba(0,0,0,.65)";
+  ctx.fillText(text, x + 1, y + 1);
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+function hpBar(x, y, hp, maxhp) {
+  if (!maxhp) return;
+  ctx.fillStyle = "#101216"; ctx.fillRect(x - 16, y, 32, 5);
+  ctx.fillStyle = "#b03a2e";
+  ctx.fillRect(x - 15, y + 1, 30 * Math.max(0, hp) / maxhp, 3);
+}
+requestAnimationFrame(draw);
+
+// 點格：怪物攻擊 / NPC 對話 / 地面物品拾取 / 其餘移動
+canvas.addEventListener("click", ev => {
+  if (!state.me) return;
+  const r = canvas.getBoundingClientRect(), c = cam();
+  const wx = Math.floor(c.x + (ev.clientX - r.left) / r.width * VIEW_W);
+  const wy = Math.floor(c.y + (ev.clientY - r.top) / r.height * VIEW_H);
+  for (const e of state.entities.values()) {
+    if (e.x === wx && e.y === wy) {
+      state.target = e.id;
+      $("targetInfo").textContent =
+        `目標：${e.name}（${e.kind === "monster" ? "怪物" : e.kind === "npc" ? "NPC" : "玩家"}）` +
+        (e.maxhp ? ` HP ${e.hp}/${e.maxhp}` : "");
+      if (e.kind === "monster") innerSend(102, packU16(state.me.id, e.id));
+      else if (e.kind === "npc") {
+        state.dialogText = ""; state.selectCount = 0; state.shop = null;
+        innerSend(104, packU16(state.me.id, e.id));
+      }
+      return;
+    }
+  }
+  for (const g of state.ground.values())
+    if (g.x === wx && g.y === wy) { innerSend(103, packU16(state.me.id, g.id)); return; }
+  moveTo(wx, wy);
+});
+function moveTo(x, y) {
+  x = Math.max(0, Math.min(mapW() - 1, x));
+  y = Math.max(0, Math.min(mapH() - 1, y));
+  state.me.x = x; state.me.y = y; renderMe(); // 樂觀更新，221 廣播校正
+  innerSend(101, packU16(state.me.id, x, y, 0));
+}
+document.addEventListener("keydown", ev => {
+  if (!state.me || !$("gameScreen").classList.contains("on")) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  const k = ev.key.toLowerCase();
+  const d = { arrowup: [0, -1], w: [0, -1], arrowdown: [0, 1], s: [0, 1],
+              arrowleft: [-1, 0], a: [-1, 0], arrowright: [1, 0], d: [1, 0] }[k];
+  if (d) { ev.preventDefault(); moveTo(state.me.x + d[0], state.me.y + d[1]); }
+});
+</script>
+</body>
+</html>

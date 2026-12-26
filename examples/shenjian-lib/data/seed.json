@@ -1,0 +1,610 @@
+{
+ "spawn": {
+  "map": 1,
+  "map_name": "楊柳野店",
+  "x": 100,
+  "y": 100
+ },
+ "maps": [
+  {
+   "id": 0,
+   "name": "虛無",
+   "name_big5_hex": "b5eab54c"
+  },
+  {
+   "id": 1,
+   "name": "楊柳野店",
+   "name_big5_hex": "b7a8ac68b3a5a9b1"
+  },
+  {
+   "id": 2,
+   "name": "水蓮村莊",
+   "name_big5_hex": "a4f4bdaca7f8b2f8"
+  },
+  {
+   "id": 3,
+   "name": "月老廟",
+   "name_big5_hex": "a4eba6d1bc71"
+  },
+  {
+   "id": 4,
+   "name": "神劍山莊",
+   "name_big5_hex": "afabbc43a473b2f8"
+  },
+  {
+   "id": 5,
+   "name": "山腳村落",
+   "name_big5_hex": "a473b87da7f8b8a8"
+  },
+  {
+   "id": 6,
+   "name": "京城",
+   "name_big5_hex": "a8caabb0"
+  },
+  {
+   "id": 7,
+   "name": "京城運河",
+   "name_big5_hex": "a8caabb0b942aa65"
+  },
+  {
+   "id": 8,
+   "name": "天湖劍塚",
+   "name_big5_hex": "a4d1b4f2bc43b6ef"
+  },
+  {
+   "id": 9,
+   "name": "天湖森",
+   "name_big5_hex": "a4d1b4f2b4cb"
+  },
+  {
+   "id": 10,
+   "name": "天靈神木",
+   "name_big5_hex": "a4d1c646afaba4ec"
+  },
+  {
+   "id": 11,
+   "name": "靈山靜森",
+   "name_big5_hex": "c646a473c052b4cb"
+  },
+  {
+   "id": 12,
+   "name": "靈山高地",
+   "name_big5_hex": "c646a473b0aaa661"
+  },
+  {
+   "id": 13,
+   "name": "無名荒地",
+   "name_big5_hex": "b54ca657afeea661"
+  },
+  {
+   "id": 14,
+   "name": "無名山寨",
+   "name_big5_hex": "b54ca657a473b9eb"
+  },
+  {
+   "id": 15,
+   "name": "龍門客棧",
+   "name_big5_hex": "c073aaf9abc8b4cc"
+  },
+  {
+   "id": 16,
+   "name": "浪人城",
+   "name_big5_hex": "aef6a448abb0"
+  },
+  {
+   "id": 17,
+   "name": "鍾馗地牢",
+   "name_big5_hex": "c1e9d850a661a863"
+  },
+  {
+   "id": 18,
+   "name": "白骨石牢",
+   "name_big5_hex": "a5d5b0a9a5dba863"
+  },
+  {
+   "id": 19,
+   "name": "南方地下水路",
+   "name_big5_hex": "ab6ea4e8a661a455a4f4b8f4"
+  },
+  {
+   "id": 20,
+   "name": "南方龍穴",
+   "name_big5_hex": "ab6ea4e8c073a5de"
+  },
+  {
+   "id": 21,
+   "name": "北方龍穴",
+   "name_big5_hex": "a55fa4e8c073a5de"
+  },
+  {
+   "id": 22,
+   "name": "北方地下水路",
+   "name_big5_hex": "a55fa4e8a661a455a4f4b8f4"
+  },
+  {
+   "id": 23,
+   "name": "皇陵",
+   "name_big5_hex": "acd3b3ae"
+  },
+  {
+   "id": 24,
+   "name": "廢棄軍營",
+   "name_big5_hex": "bc6fb1f3ad78c0e7"
+  },
+  {
+   "id": 25,
+   "name": "風雲塔第一層",
+   "name_big5_hex": "adb7b6b3b6f0b2c4a440bc68"
+  },
+  {
+   "id": 26,
+   "name": "風雲塔第二層",
+   "name_big5_hex": "adb7b6b3b6f0b2c4a447bc68"
+  },
+  {
+   "id": 27,
+   "name": "風雲塔第三層",
+   "name_big5_hex": "adb7b6b3b6f0b2c4a454bc68"
+  },
+  {
+   "id": 28,
+   "name": "風雲塔第四層",
+   "name_big5_hex": "adb7b6b3b6f0b2c4a57cbc68"
+  },
+  {
+   "id": 29,
+   "name": "風雲塔第五層",
+   "name_big5_hex": "adb7b6b3b6f0b2c4a4adbc68"
+  },
+  {
+   "id": 30,
+   "name": "鬼門關",
+   "name_big5_hex": "b0adaaf9c3f6"
+  },
+  {
+   "id": 31,
+   "name": "鬼門關地下一層",
+   "name_big5_hex": "b0adaaf9c3f6a661a455a440bc68"
+  },
+  {
+   "id": 32,
+   "name": "鬼門關地下二層",
+   "name_big5_hex": "b0adaaf9c3f6a661a455a447bc68"
+  },
+  {
+   "id": 33,
+   "name": "鬼門關地下三層",
+   "name_big5_hex": "b0adaaf9c3f6a661a455a454bc68"
+  },
+  {
+   "id": 34,
+   "name": "鬼門關地下四層",
+   "name_big5_hex": "b0adaaf9c3f6a661a455a57cbc68"
+  },
+  {
+   "id": 35,
+   "name": "風雲比武台",
+   "name_big5_hex": "adb7b6b3a4f1aa5aa578"
+  },
+  {
+   "id": 36,
+   "name": "錢莊",
+   "name_big5_hex": "bffab2f8"
+  },
+  {
+   "id": 37,
+   "name": "酒館",
+   "name_big5_hex": "b073c05d"
+  },
+  {
+   "id": 38,
+   "name": "陣營大廳",
+   "name_big5_hex": "b07dc0e7a46ac655"
+  },
+  {
+   "id": 39,
+   "name": "澄島",
+   "name_big5_hex": "bce1ae71"
+  },
+  {
+   "id": 40,
+   "name": "月湖",
+   "name_big5_hex": "a4ebb4f2"
+  },
+  {
+   "id": 41,
+   "name": "京城密道",
+   "name_big5_hex": "a8caabb0b14bb944"
+  },
+  {
+   "id": 42,
+   "name": "浪人密道",
+   "name_big5_hex": "aef6a448b14bb944"
+  },
+  {
+   "id": 43,
+   "name": "無名荒地(夜)",
+   "name_big5_hex": "b54ca657afeea66128a95d29"
+  },
+  {
+   "id": 44,
+   "name": "京城運河(夜)",
+   "name_big5_hex": "a8caabb0b942aa6528a95d29"
+  },
+  {
+   "id": 45,
+   "name": "楊柳野店(夜)",
+   "name_big5_hex": "b7a8ac68b3a5a9b128a95d29"
+  },
+  {
+   "id": 46,
+   "name": "水蓮村莊(夜)",
+   "name_big5_hex": "a4f4bdaca7f8b2f828a95d29"
+  },
+  {
+   "id": 47,
+   "name": "月老廟(夜)",
+   "name_big5_hex": "a4eba6d1bc7128a95d29"
+  },
+  {
+   "id": 48,
+   "name": "天湖森(北)",
+   "name_big5_hex": "a4d1b4f2b4cb28a55f29"
+  },
+  {
+   "id": 49,
+   "name": "天靈神木(北)",
+   "name_big5_hex": "a4d1c646afaba4ec28a55f29"
+  },
+  {
+   "id": 50,
+   "name": "靈山靜森(北)",
+   "name_big5_hex": "c646a473c052b4cb28a55f29"
+  },
+  {
+   "id": 51,
+   "name": "廢棄軍營(上層)",
+   "name_big5_hex": "bc6fb1f3ad78c0e728a457bc6829"
+  },
+  {
+   "id": 52,
+   "name": "皇陵(上層)",
+   "name_big5_hex": "acd3b3ae28a457bc6829"
+  },
+  {
+   "id": 53,
+   "name": "南方龍穴(西)",
+   "name_big5_hex": "ab6ea4e8c073a5de28a6e829"
+  },
+  {
+   "id": 54,
+   "name": "北方龍穴(東)",
+   "name_big5_hex": "a55fa4e8c073a5de28aa4629"
+  },
+  {
+   "id": 55,
+   "name": "京城(夜)",
+   "name_big5_hex": "a8caabb028a95d29"
+  },
+  {
+   "id": 56,
+   "name": "無名山寨(夜)",
+   "name_big5_hex": "b54ca657a473b9eb28a95d29"
+  },
+  {
+   "id": 57,
+   "name": "道館一階",
+   "name_big5_hex": "b944c05da440b6a5"
+  },
+  {
+   "id": 58,
+   "name": "道館二階",
+   "name_big5_hex": "b944c05da447b6a5"
+  },
+  {
+   "id": 59,
+   "name": "道館三階",
+   "name_big5_hex": "b944c05da454b6a5"
+  },
+  {
+   "id": 60,
+   "name": "城主大廳",
+   "name_big5_hex": "abb0a544a46ac655"
+  },
+  {
+   "id": 61,
+   "name": "封印塔一層",
+   "name_big5_hex": "abcaa64cb6f0a440bc68"
+  },
+  {
+   "id": 62,
+   "name": "百毒蛇穴",
+   "name_big5_hex": "a6caac72b344a5de"
+  },
+  {
+   "id": 63,
+   "name": "天外地穴",
+   "name_big5_hex": "a4d1a57ea661a5de"
+  },
+  {
+   "id": 64,
+   "name": "下天玄界",
+   "name_big5_hex": "a455a4d1a5c8acc9"
+  },
+  {
+   "id": 65,
+   "name": "上天玄界",
+   "name_big5_hex": "a457a4d1a5c8acc9"
+  },
+  {
+   "id": 66,
+   "name": "武神殿",
+   "name_big5_hex": "aa5aafabb7b5"
+  },
+  {
+   "id": 67,
+   "name": "巨劍台",
+   "name_big5_hex": "a5a8bc43a578"
+  },
+  {
+   "id": 68,
+   "name": "月橋",
+   "name_big5_hex": "a4ebbef4"
+  },
+  {
+   "id": 69,
+   "name": "月影村",
+   "name_big5_hex": "a4ebbc76a7f8"
+  },
+  {
+   "id": 70,
+   "name": "皇家陵寢",
+   "name_big5_hex": "acd3ae61b3aeb9ec"
+  },
+  {
+   "id": 71,
+   "name": "仙道",
+   "name_big5_hex": "a550b944"
+  },
+  {
+   "id": 72,
+   "name": "虛無聖域",
+   "name_big5_hex": "b5eab54cb874b0ec"
+  },
+  {
+   "id": 73,
+   "name": "幽舫",
+   "name_big5_hex": "abd5afe9"
+  },
+  {
+   "id": 74,
+   "name": "桃花林",
+   "name_big5_hex": "aee7aae1aa4c"
+  }
+ ],
+ "npcs": [
+  {
+   "id": 2001,
+   "name": "新手指導",
+   "name_big5_hex": "b773a4e2abfcbec9",
+   "x": 102,
+   "y": 100,
+   "def_id": 1
+  },
+  {
+   "id": 2002,
+   "name": "武器店老闆娘",
+   "name_big5_hex": "aa5abeb9a9b1a6d1c1f3ae51",
+   "x": 105,
+   "y": 102,
+   "def_id": 2
+  },
+  {
+   "id": 2003,
+   "name": "算命師",
+   "name_big5_hex": "bae2a952ae76",
+   "x": 98,
+   "y": 103,
+   "def_id": 3
+  },
+  {
+   "id": 2004,
+   "name": "陣營總管",
+   "name_big5_hex": "b07dc0e7c160bade",
+   "x": 103,
+   "y": 106,
+   "def_id": 4
+  }
+ ],
+ "monsters": [
+  {
+   "id": 3001,
+   "name": "野兔",
+   "name_big5_hex": "b3a5a8df",
+   "x": 110,
+   "y": 105,
+   "def_id": 1,
+   "hp": 30,
+   "exp": 20,
+   "drop_item": 7,
+   "atk": 3
+  },
+  {
+   "id": 3002,
+   "name": "山豬",
+   "name_big5_hex": "a473bdde",
+   "x": 115,
+   "y": 108,
+   "def_id": 2,
+   "hp": 60,
+   "exp": 50,
+   "drop_item": 9,
+   "atk": 3
+  }
+ ],
+ "items_sample": [
+  {
+   "id": 2,
+   "name": "野味肉"
+  },
+  {
+   "id": 3,
+   "name": "麵粉"
+  },
+  {
+   "id": 4,
+   "name": "野蛋"
+  },
+  {
+   "id": 5,
+   "name": "野果"
+  },
+  {
+   "id": 6,
+   "name": "野雞肉"
+  },
+  {
+   "id": 7,
+   "name": "野兔肉"
+  },
+  {
+   "id": 8,
+   "name": "狐狸肉"
+  },
+  {
+   "id": 9,
+   "name": "山豬肉"
+  },
+  {
+   "id": 10,
+   "name": "鹽巴"
+  },
+  {
+   "id": 11,
+   "name": "糖"
+  },
+  {
+   "id": 12,
+   "name": "辣椒"
+  },
+  {
+   "id": 13,
+   "name": "薄酒"
+  },
+  {
+   "id": 14,
+   "name": "鮮魚"
+  },
+  {
+   "id": 15,
+   "name": "鮮蝦"
+  },
+  {
+   "id": 16,
+   "name": "鮮貝"
+  },
+  {
+   "id": 17,
+   "name": "螃蟹"
+  },
+  {
+   "id": 18,
+   "name": "青菜"
+  },
+  {
+   "id": 19,
+   "name": "稻米"
+  },
+  {
+   "id": 20,
+   "name": "蓮子"
+  },
+  {
+   "id": 21,
+   "name": "香菇"
+  }
+ ],
+ "skills_sample": [
+  {
+   "id": 1,
+   "name": "刀劍武學"
+  },
+  {
+   "id": 2,
+   "name": "拳掌武學"
+  },
+  {
+   "id": 3,
+   "name": "暗器武學"
+  },
+  {
+   "id": 4,
+   "name": "內功心法"
+  },
+  {
+   "id": 5,
+   "name": "運行控氣"
+  },
+  {
+   "id": 6,
+   "name": "迴避閃躲"
+  },
+  {
+   "id": 7,
+   "name": "輕功步法"
+  },
+  {
+   "id": 8,
+   "name": "忍者學"
+  },
+  {
+   "id": 9,
+   "name": "醫學"
+  },
+  {
+   "id": 10,
+   "name": "藥學"
+  },
+  {
+   "id": 11,
+   "name": "毒學"
+  },
+  {
+   "id": 12,
+   "name": "經脈學"
+  },
+  {
+   "id": 13,
+   "name": "人體學"
+  },
+  {
+   "id": 14,
+   "name": "買賣商學"
+  },
+  {
+   "id": 15,
+   "name": "領導才華"
+  },
+  {
+   "id": 16,
+   "name": "紫微天象"
+  },
+  {
+   "id": 17,
+   "name": "藝技"
+  },
+  {
+   "id": 18,
+   "name": "心眼"
+  },
+  {
+   "id": 19,
+   "name": "劍氣"
+  },
+  {
+   "id": 20,
+   "name": "自刺"
+  }
+ ],
+ "note": "NPC/怪物座標與名稱為種子【推斷】；地圖名/物品/技能名來自 client 萃取。NPC 座標與怪物數值不在 client。"
+}

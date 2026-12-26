@@ -1,0 +1,17 @@
+# 神劍重寫骨架（NeolithSharp driver + LPC，ao-lib 平移）。
+# 啟動（在 shenjian-lib 目錄）：
+#   dotnet <NeolithSharp>/neolith-sharp.dll -f config.shenjian
+# Login :11042  Game :2011（Game port 推斷，見 ../神劍封包表.md）
+name : GodSword
+mud ip : 0.0.0.0
+port number : 0
+mudlib directory : .
+master file : /adm/obj/master
+simulated efun file : /adm/simul_efun
+log directory : /log
+include directories : /include
+global include file : <globals.h>
+default fail message : What?
+maximum evaluation cost : 3000000
+maximum call depth : 100
+heartbeat interval : 1

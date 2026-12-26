@@ -1,0 +1,4 @@
+// telnet 連線物件佔位：神劍走 binary 協定（port 11042/2011），
+// config 未開 telnet port，本檔僅滿足 master connect() 形狀。
+
+void logon() { }
