@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Driver core library: shared by the console host and the Android host.
+       The legacy csc build (build_cs.sh) compiles this directory directly
+       as an exe including Driver/Entry.cs; the SDK build excludes the
+       entry point and lets each host provide its own. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>NeolithSharp.Core</AssemblyName>
+    <RootNamespace>NeolithSharp</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>CS0162;CS8509;CS0168;CS0219</NoWarn>
+  </PropertyGroup>
+
+  <!-- Match the global usings the legacy csc build injects. -->
+  <ItemGroup>
+    <Using Include="System.Text" />
+    <Using Include="System.Threading" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="Driver/Entry.cs" />
+    <Compile Remove="Program.cs" />
+  </ItemGroup>
+
+</Project>
