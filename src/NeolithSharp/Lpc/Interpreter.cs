@@ -401,9 +401,17 @@ public sealed class Interpreter
     }
 
     public LpcObjectInstance CurrentObjectOverride;
+    // Forced override (function-pointer efun dispatch) wins over the top
+    // frame; the driver's command-dispatch override only supplies a current
+    // object while no LPC frame is running, so this_object()/save_object()
+    // inside call_other still see the callee, not the commanding player.
+    public bool CurrentObjectOverrideForced;
     public bool MasterExecuting;
     public bool IsExecuting(LpcObjectInstance o) => _frames.Any(f => f.Object == o) || (MasterExecuting && o == Objects.MasterObject);
-    public LpcObjectInstance CurrentObject => CurrentObjectOverride ?? (_frames.Count > 0 ? _frames[^1].Object : null);
+    public LpcObjectInstance CurrentObject =>
+        CurrentObjectOverrideForced && CurrentObjectOverride != null ? CurrentObjectOverride
+        : _frames.Count > 0 ? _frames[^1].Object
+        : CurrentObjectOverride;
     public string CurrentVerb;
     public string NextOrigin;
     public string OriginOverride;
@@ -510,10 +518,12 @@ public sealed class Interpreter
         {
             var prev = OriginOverride;
             var prevObj = CurrentObjectOverride;
+            bool prevForced = CurrentObjectOverrideForced;
             OriginOverride = "function pointer";
             CurrentObjectOverride = target;
+            CurrentObjectOverrideForced = true;
             try { return efun(this, allArgs); }
-            finally { OriginOverride = prev; CurrentObjectOverride = prevObj; }
+            finally { OriginOverride = prev; CurrentObjectOverride = prevObj; CurrentObjectOverrideForced = prevForced; }
         }
         var simul = Simul.Resolve(fn.Name);
         if (simul != null) return CallFunction(simul, fn.Name, allArgs);

@@ -163,6 +163,7 @@ public sealed partial class EventLoop
             LoopProfiler.Record("flush", flushStart);
         }
         LoopProfiler.Record("tick", tickStart);
+        HealthMonitor.Beat();
         if (ShutdownRequested) Running = false;
     }
 

@@ -66,6 +66,18 @@ public sealed class Config
     /// <summary>FluffOS "websocket http dir": static dir served on the
     /// websocket external port for plain HTTP GETs (relative to mudlib).</summary>
     public string WebsocketHttpDir = "";
+    /// <summary>健康探針間隔秒數（0 停用探針與 watchdog）。</summary>
+    public int HealthProbeInterval = 5;
+    /// <summary>主迴圈無心跳達此秒數算硬故障一擊（0 停用硬故障判定，
+    /// 只記軟故障）。預設 600 對齊 xd runboot 軟故障升級形狀，
+    /// 長 preload（dhzg/RO 整樹）不在 server 迴圈內，不受影響。</summary>
+    public int WatchdogStallSeconds = 600;
+    /// <summary>連續硬故障擊數達此值觸發安全停機屏障。</summary>
+    public int WatchdogStrikes = 3;
+    /// <summary>屏障觸發後等主迴圈乾淨停機的寬限秒數，逾時 exit 70。</summary>
+    public int WatchdogGraceSeconds = 30;
+    /// <summary>開機自檢報告（master/simul/efun/preload/port 等）。</summary>
+    public bool BootSelfCheck = true;
 
     /// <summary>Read an LPC source/include file honouring SourceCharset.</summary>
     public string ReadSource(string path)
@@ -225,6 +237,11 @@ public sealed class Config
             case "compat efuns": CompatEfuns = value; break;
             case "predefined macros": PredefinedMacros = value; break;
             case "websocket http dir": WebsocketHttpDir = value; break;
+            case "health probe interval": int.TryParse(value, out HealthProbeInterval); break;
+            case "watchdog stall seconds": int.TryParse(value, out WatchdogStallSeconds); break;
+            case "watchdog strikes": int.TryParse(value, out WatchdogStrikes); break;
+            case "watchdog grace seconds": int.TryParse(value, out WatchdogGraceSeconds); break;
+            case "boot self check": BootSelfCheck = value != "0"; break;
             case "maximum objects": int.TryParse(value, out MaxObjects); break;
             case "sane explode string": SaneExplodeString = value != "0"; break;
             case "reversible explode string": ReversibleExplodeString = value != "0"; break;

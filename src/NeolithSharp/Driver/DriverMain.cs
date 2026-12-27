@@ -184,6 +184,28 @@ public sealed class MudDriver
         Objects.Loop = Loop;
         Interp.ShutdownCallback = code => { ShutdownCode = code; ShutDown = true; Loop.ShutdownRequested = true; };
         Objects.ShutdownHook = reason => { ShutDown = true; Loop.ShutdownRequested = true; };
+        // NEOLITH_WATCHDOG=1: periodic LPC stack dump for slow-boot /
+        // infinite-loop diagnosis (read-only snapshot from a side thread).
+        if (Environment.GetEnvironmentVariable("NEOLITH_WATCHDOG") == "1")
+        {
+            var interp = Interp;
+            var th = new System.Threading.Thread(() =>
+            {
+                while (true)
+                {
+                    System.Threading.Thread.Sleep(15000);
+                    try
+                    {
+                        var frames = interp.Frames.ToArray();
+                        Console.Error.WriteLine("[watchdog] eval=" + interp.EvalCost + " frames=" + frames.Length + " " +
+                            string.Join(" <- ", frames.Reverse().Take(12).Select(f =>
+                                f.Object.ObjectName + "::" + f.Function.Name + "@pc" + f.Pc)));
+                    }
+                    catch (Exception e) { Console.Error.WriteLine("[watchdog] " + e.Message); }
+                }
+            }) { IsBackground = true, Name = "neolith-watchdog" };
+            th.Start();
+        }
         ErrorLogPath = Path.Combine(config.MudlibFile(config.LogDirectory), "debug.log");
         try { Directory.CreateDirectory(Path.GetDirectoryName(ErrorLogPath)!); } catch { }
         RegisterEfuns();
@@ -212,6 +234,7 @@ public sealed class MudDriver
         WorkerEfuns.Register(Efuns);
         StoreEfuns.Register(Efuns);
         ProfilerEfuns.Register(Efuns);
+        HealthEfuns.Register(Efuns);
         // Legacy commercial-lib compat efuns are opt-in per mudlib
         // (config "compat efuns : dhzg") so the stock FluffOS efun
         // surface is unchanged for everyone else.
@@ -232,8 +255,11 @@ public sealed class MudDriver
 
     // ---- boot ----
 
+    public int PreloadCount;
+
     public int Boot()
     {
+        HealthMonitor.Reset();
         BootCount++;
         Loop.StartMillis = StartMillis;
         Objects.MaxObjects = Config.MaxObjects;
@@ -252,9 +278,43 @@ public sealed class MudDriver
         var preloadList = ApplyMaster("epilog", LpcValue.Zero);
         if (preloadList is LpcArray preloads)
             foreach (var item in preloads.Items)
-                if (item is LpcString ps) ApplyMaster("preload", ps);
-        // Register all objects for heart_beat/reset as configured.
+                if (item is LpcString ps) { ApplyMaster("preload", ps); PreloadCount++; }
+        RunBootSelfCheck();
         return 0;
+    }
+
+    /// <summary>
+    /// 開機自檢（借 xd TestUnit 啟動即跑形狀）：master/simul/efun 表/
+    /// preload/物件數/port 設定逐項報告，結果存 HealthMonitor 供
+    /// mmorpg_health() 讀取。自檢只報告不擋開機（master 缺失已在
+    /// Boot 前段擲錯）；config "boot self check : 0" 可關閉輸出，
+    /// 結果仍記錄。
+    /// </summary>
+    void RunBootSelfCheck()
+    {
+        var sc = HealthMonitor.SelfCheck;
+        sc["master"] = Objects.MasterObject != null && !Objects.MasterObject.Destructed
+            ? "ok " + Config.MasterFile : "missing";
+        sc["simul_efun"] = Objects.SimulObject != null
+            ? "ok " + Config.SimulEfunFile : "none";
+        sc["efuns"] = Efuns.Count.ToString();
+        sc["preload"] = PreloadCount.ToString();
+        sc["objects"] = Objects.AllObjects.Count().ToString();
+        var ports = Config.ExternalPorts().Select(p => p.Kind + ":" + p.Port).ToArray();
+        sc["ports"] = ports.Length > 0 ? string.Join(",", ports) : "none";
+        sc["charset"] = Config.SourceCharset;
+        sc["compat"] = string.IsNullOrEmpty(Config.CompatEfuns) ? "none" : Config.CompatEfuns;
+        sc["watchdog"] = Config.HealthProbeInterval > 0
+            ? "probe " + Config.HealthProbeInterval + "s stall " + Config.WatchdogStallSeconds
+              + "s strikes " + Config.WatchdogStrikes
+            : "off";
+        HealthMonitor.State = "booted";
+        if (!Config.BootSelfCheck) return;
+        Console.Error.WriteLine("[自檢] " + Config.MudName + " master=" + sc["master"]
+            + " simul=" + sc["simul_efun"] + " efuns=" + sc["efuns"]
+            + " preload=" + sc["preload"] + " objects=" + sc["objects"]
+            + " ports=" + sc["ports"] + " charset=" + sc["charset"]
+            + " compat=" + sc["compat"] + " watchdog=" + sc["watchdog"]);
     }
 
     /// <summary>Call a master apply if defined; returns its value or 0.</summary>
@@ -322,8 +382,10 @@ public sealed class MudDriver
         try { Console.CancelKeyPress += (s, e) => { ShutDown = true; Loop.ShutdownRequested = true; }; }
         catch (PlatformNotSupportedException) { }
         catch (IOException) { }
+        HealthMonitor.StartProbe(Config, Log, DriverMain.RequestShutdown);
         while (!ShutDown)
         {
+            HealthMonitor.Beat();
             foreach (var (listener, kind) in listeners)
             {
                 try
@@ -348,7 +410,11 @@ public sealed class MudDriver
             Thread.Sleep(10);
         }
         foreach (var (listener, _) in listeners) listener.Stop();
+        // 安全停機屏障：先給 master 存檔機會（shutdown apply，
+        // 未定義的 lib 直接跳過），再關連線。watchdog 觸發時同路徑。
+        try { ApplyMaster("shutdown", new LpcInt(ShutdownCode)); } catch { }
         foreach (var session in Sessions.ToArray()) session.Close();
+        HealthMonitor.State = "stopped";
         return ShutdownCode;
     }
 

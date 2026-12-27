@@ -62,6 +62,8 @@ public sealed class VariableDef
     public string Name = "";
     public int Type;
     public bool NoSave;
+    // Declared class type ("class Health HP") for save/restore coercion.
+    public string ClassName;
 }
 
 /// <summary>

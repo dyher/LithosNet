@@ -118,6 +118,8 @@ public sealed class ObjectManager
             throw new LpcRuntimeException("Out of memory: max objects (" + MaxObjects + ") reached");
         var program = CompileProgram(name, sourcePath);
         string cloneName = name + "#" + (_cloneCounter++);
+        if (DebugObjects && _cloneCounter % 500 == 0)
+            Console.Error.WriteLine("[objects] clones=" + _cloneCounter + " all=" + _all.Count + " programs=" + _programs.Count + " last=" + cloneName);
         var obj = CreateInstance(cloneName, program, isClone: true);
         _all.Add(obj);
         if (FindFunction(obj, "__INIT") != null) Interp.CallFunctionSafe(obj, "__INIT");
@@ -127,6 +129,9 @@ public sealed class ObjectManager
     }
 
     int _cloneCounter = 1;
+    // NEOLITH_DEBUG_OBJECTS=1: progress lines for slow-boot diagnosis.
+    static readonly bool DebugObjects = Environment.GetEnvironmentVariable("NEOLITH_DEBUG_OBJECTS") == "1";
+    int _compileCount;
 
     // Virtual objects: no source file, master compile_object() supplies a
     // base object whose program the virtual instance runs.
@@ -136,7 +141,7 @@ public sealed class ObjectManager
         if (FindFunction(MasterObject, "compile_object") == null) return null;
         LpcValue r;
         try { r = Interp.CallFunction(MasterObject, "compile_object", new LpcValue[] { new LpcString(name) }); }
-        catch { return null; }
+        catch (Exception e) { if (DebugObjects) Console.Error.WriteLine("[virtual] "+name+": "+e.Message); return null; }
         var baseObj = ObjectFromValue(r);
         if (baseObj == null) return null;
         string objName = isClone ? name + "#" + (_cloneCounter++) : name;
@@ -208,6 +213,10 @@ public sealed class ObjectManager
     {
         if (string.IsNullOrEmpty(name)) throw new LpcRuntimeException("Empty object name");
         if (name.StartsWith('/')) return Util.CanonicalPath(name);
+        // dhzg (GSE) lib: bare paths like "npc/std/pet" / "item/08/0015" are
+        // mudlib-root relative (~850 call sites), not caller-directory relative.
+        if (Config.CompatEfuns.Contains("dhzg") && !name.StartsWith("./") && !name.StartsWith("../"))
+            return Util.CanonicalPath("/" + name);
         string dir = caller != null ? Util.DirName(caller.ObjectName) : "/";
         return Util.CanonicalPath(dir + name);
     }
@@ -231,6 +240,8 @@ public sealed class ObjectManager
         string source;
         try { source = Config.ReadSource(sourcePath); }
         catch (Exception e) { throw new LpcRuntimeException("Cannot read " + sourcePath + ": " + e.Message); }
+        if (DebugObjects && ++_compileCount % 200 == 0)
+            Console.Error.WriteLine("[objects] compiles=" + _compileCount + " last=" + name);
         var program = _pre.CompileFile(name, source, sourcePath);
         _programs[name] = program;
         program.RefCount = 1;

@@ -286,7 +286,7 @@ public sealed class PreprocessorFactory
     {
         int baseVar = child.Variables.Length;
         var vars = child.Variables.ToList();
-        foreach (var v in parent.Variables) vars.Add(new VariableDef { Name = v.Name, Type = v.Type, NoSave = v.NoSave });
+        foreach (var v in parent.Variables) vars.Add(new VariableDef { Name = v.Name, Type = v.Type, NoSave = v.NoSave, ClassName = v.ClassName });
         child.Variables = vars.ToArray();
 
         // Merge the parent constant pool: map each parent constant to its index in

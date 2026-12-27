@@ -167,7 +167,8 @@ public sealed class Compiler
         Program.Strings = _strings.ToArray();
         Program.Constants = _constants.ToArray();
         Program.Functions = _functions.Select(ToDef).ToArray();
-        Program.Variables = _parsed.Globals.Select(g => new VariableDef { Name = g.Name, Type = 0, NoSave = g.IsNosave || g.IsStatic }).ToArray();
+        Program.Variables = _parsed.Globals.Select(g => new VariableDef { Name = g.Name, Type = 0, NoSave = g.IsNosave || g.IsStatic,
+            ClassName = g.Type != null && g.Type.StartsWith("class ") ? g.Type.Substring(6).Trim() : null }).ToArray();
         Program.ClassNames = _classes.Select((c, i) => "class" + i).ToArray();
         return _functions;
     }

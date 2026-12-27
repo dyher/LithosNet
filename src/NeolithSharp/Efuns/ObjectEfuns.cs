@@ -499,7 +499,8 @@ public static class ObjectEfuns
                 else if (act.Flag == 1)
                 {
                     match = verb.StartsWith(act.Verb);
-                    callArg = !match ? "" : act.Verb.Length == 0 ? arg : verb.Substring(act.Verb.Length) + (arg.Length > 0 ? " " + arg : "");
+                    callArg = !match ? "" : act.Verb.Length == 0 ? arg
+                        : (verb.Substring(act.Verb.Length) + (arg.Length > 0 ? " " + arg : "")).TrimStart();
                 }
                 else
                 {

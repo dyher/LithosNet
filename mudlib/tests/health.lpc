@@ -1,0 +1,26 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 健康探針/watchdog/開機自檢的 efun 面（探針執行緒與停機屏障
+// 只在 server 模式啟動，測試模式驗讀取形狀與自檢結果）。
+
+void do_tests() {
+    mapping h = mmorpg_health();
+    ASSERT_EQ(1, mapp(h));
+    ASSERT_EQ(1, stringp(h["state"]));
+    ASSERT_EQ(1, intp(h["uptime_sec"]) && h["uptime_sec"] >= 0);
+    ASSERT_EQ(1, intp(h["loop_age_ms"]) && h["loop_age_ms"] >= 0);
+    ASSERT_EQ(1, intp(h["probe_count"]));
+    ASSERT_EQ(1, intp(h["soft_stalls"]));
+    ASSERT_EQ(1, intp(h["strikes"]));
+    ASSERT_EQ(0, h["barrier"]);
+    // 開機自檢結果齊全
+    mapping sc = h["self_check"];
+    ASSERT_EQ(1, mapp(sc));
+    ASSERT_EQ(1, stringp(sc["master"]));
+    ASSERT_EQ(1, stringp(sc["simul_efun"]));
+    ASSERT_EQ(1, to_int(sc["efuns"]) > 500);
+    ASSERT_EQ(1, stringp(sc["preload"]));
+    ASSERT_EQ(1, stringp(sc["ports"]));
+    ASSERT_EQ(1, stringp(sc["watchdog"]));
+}

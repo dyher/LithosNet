@@ -291,7 +291,7 @@ public static class FileEfuns
         {
             var def = obj.Program.Variables[v];
             if (def.NoSave || obj.Program.Variables.Skip(v + 1).Any(x => x.Name == def.Name)) continue;
-            if (saved.TryGetValue(def.Name, out var val)) obj.Variables[v] = val;
+            if (saved.TryGetValue(def.Name, out var val)) obj.Variables[v] = LpcSerialize.CoerceForClass(def.ClassName, val);
             else if (!keepMissing) obj.Variables[v] = LpcValue.Zero;
         }
         return new LpcInt(1);
@@ -314,7 +314,7 @@ public static class FileEfuns
         {
             var def = obj.Program.Variables[v];
             if (def.NoSave || obj.Program.Variables.Skip(v + 1).Any(x => x.Name == def.Name)) continue;
-            if (saved.TryGetValue(def.Name, out var val)) obj.Variables[v] = val;
+            if (saved.TryGetValue(def.Name, out var val)) obj.Variables[v] = LpcSerialize.CoerceForClass(def.ClassName, val);
             else if (!keepMissing) obj.Variables[v] = LpcValue.Zero;
         }
         return new LpcInt(1);

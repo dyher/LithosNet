@@ -13,6 +13,17 @@ public static class LpcSerialize
 {
     const int MaxDepth = 100;
 
+    /// <summary>Rebuild a class instance for a variable declared
+    /// "class X name": restored (/.../) values carry no class name, and
+    /// legacy saves wrote classes as plain arrays.</summary>
+    public static LpcValue CoerceForClass(string className, LpcValue val)
+    {
+        if (className == null) return val;
+        if (val is LpcClass c && c.Name.Length == 0) return new LpcClass(className, c.Fields);
+        if (val is LpcArray a) return new LpcClass(className, a.Items);
+        return val;
+    }
+
     public static string Serialize(LpcValue v)
     {
         var sb = new StringBuilder();
@@ -40,9 +51,11 @@ public static class LpcSerialize
                 break;
             case LpcBuffer b: WriteString(sb, b.Bytes); break;
             case LpcClass c:
-                sb.Append("({");
+                // FluffOS class literal (/f1,f2,/) -- distinct from array
+                // so restore can rebuild the class instance.
+                sb.Append("(/");
                 foreach (var field in c.Fields) { Write(sb, field, depth + 1); sb.Append(','); }
-                sb.Append("})");
+                sb.Append("/)");
                 break;
             default: sb.Append('0'); break;
         }
