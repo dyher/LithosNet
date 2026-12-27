@@ -41,6 +41,7 @@ public static class CompatEfuns
     static readonly Dictionary<LpcObjectInstance, SceneEntry> Scene = new();
     static readonly Dictionary<string, string> SaveIds = new(StringComparer.Ordinal);
     static readonly HashSet<long> Blocks = new();
+    static readonly Dictionary<long, LpcObjectInstance> MapObjects = new();
     static long _nextOid = 1;
     static readonly object Lock = new();
 
@@ -91,6 +92,40 @@ public static class CompatEfuns
     // Estimated wire length from a send_user format string:
     // %c=1 %w=2 %d=4 %s=arg length %%=1, other %x=1. A guess for
     // measurement only -- the real framing is unknown (see header).
+    // Encode send_user format: %c byte, %w u16 LE, %d u32 LE,
+    // %s GBK bytes + NUL. Framing unknown: raw payload (documented).
+    static byte[] EncodePacket(string fmt, LpcValue[] a, int argStart)
+    {
+        var buf = new List<byte>(); int ai = argStart;
+        for (int k = 0; k < fmt.Length; k++)
+        {
+            if (fmt[k] != '%' || k + 1 >= fmt.Length) { buf.Add((byte)fmt[k]); continue; }
+            char c = fmt[++k];
+            var v = ai < a.Length ? a[ai] : LpcValue.Zero; ai++;
+            switch (c)
+            {
+                case 'c': buf.Add((byte)Values.ToLong(v)); break;
+                case 'w': buf.AddRange(BitConverter.GetBytes((ushort)Values.ToLong(v))); break;
+                case 'd': buf.AddRange(BitConverter.GetBytes((uint)Values.ToLong(v))); break;
+                case 's': buf.AddRange(CharsetTables.Encode(Values.ToText(v), "gbk")); buf.Add(0); break;
+                case '%': buf.Add((byte)'%'); ai--; break;
+                default: buf.Add((byte)Values.ToLong(v)); break;
+            }
+        }
+        return buf.ToArray();
+    }
+    static int SendToTargets(LpcValue target, byte[] payload)
+    {
+        int sent = 0;
+        void One(LpcValue v)
+        {
+            if (v is LpcObject o && o.Runtime is LpcObjectInstance inst && inst.Session != null)
+            { inst.Session.SendBytes(payload); sent++; }
+        }
+        if (target is LpcArray arr) foreach (var v in arr.Items) One(v);
+        else One(target);
+        return sent;
+    }
     static long EstimateBytes(string fmt, LpcValue[] a, int argStart)
     {
         long n = 0; int ai = argStart;
@@ -263,17 +298,20 @@ public static class CompatEfuns
         t.Add("send_user", (i, a) =>
         {
             string fmt = a.Length > 1 ? Values.ToText(a[1]) : "";
-            long bytes = EstimateBytes(fmt, a, 2);
-            lock (Lock) { _sendUser++; _sendBytes += bytes; }
+            byte[] payload = EncodePacket(fmt, a, 2);
+            int sent = SendToTargets(a.Length > 0 ? a[0] : LpcValue.Zero, payload);
+            lock (Lock) { _sendUser++; _sendBytes += payload.Length; }
             Record("send_user", "targets=" + (a.Length > 0 ? TargetCount(a[0]) : 0)
-                + " fmt=" + fmt + " est_bytes=" + bytes);
-            return new LpcInt(bytes);
+                + " fmt=" + fmt + " bytes=" + payload.Length + " sent=" + sent);
+            return new LpcInt(payload.Length);
         });
         t.Add("write_user", (i, a) =>
         {
+            string fmt = a.Length > 1 ? Values.ToText(a[1]) : "";
+            byte[] payload = EncodePacket(fmt, a, 2);
+            int sent = SendToTargets(a.Length > 0 ? a[0] : LpcValue.Zero, payload);
             lock (Lock) _writeUser++;
-            Record("write_user", "targets=" + (a.Length > 0 ? TargetCount(a[0]) : 0)
-                + " fmt=" + (a.Length > 1 ? Values.ToText(a[1]) : ""));
+            Record("write_user", "fmt=" + fmt + " bytes=" + payload.Length + " sent=" + sent);
             return new LpcInt(1);
         });
         t.Add("notify", (i, a) =>
@@ -313,6 +351,10 @@ public static class CompatEfuns
         // Unknown semantics: return 0 rather than inventing data.
         t.Add("get_char_picid", (i, a) => LpcValue.Zero);
         t.Add("get_effect", (i, a) => LpcValue.Zero);
+        t.Add("set_effect", (i, a) => new LpcInt(1));
+        // Map bounds: .blk not loaded, generous default (推斷).
+        t.Add("get_map_max_x", (i, a) => new LpcInt(1000));
+        t.Add("get_map_max_y", (i, a) => new LpcInt(1000));
         t.Add("is_god", (i, a) => LpcValue.Zero);
 
         // ---- high-frequency shapes from whole-tree measurement ----
@@ -361,6 +403,91 @@ public static class CompatEfuns
             if (e != null && a.Length > 0) e.Y = (int)Values.ToLong(a[^1]); return new LpcInt(e?.Y ?? 0); });
         t.Add("set_z", (i, a) => { var e = Entry(ObjOf(i, a, 0));
             if (e != null && a.Length > 0) e.Z = (int)Values.ToLong(a[^1]); return new LpcInt(e?.Z ?? 0); });
+        // ---- dhzg boot/login shapes (2026-12-27, call-site inferred) ----
+        // Machine whitelist gate: original driver returned a CPU model
+        // string checked against a hardcoded list in master; returning
+        // the list's first entry is the documented 放行 (see dhzg 評估).
+        t.Add("get_machine_model_number", (i, a) =>
+            new LpcString("广州网游数码科技有限公司  版权所有"));
+        // set_map_object(map_obj, z) / get_map_object(z) -> map_obj
+        t.Add("set_map_object", (i, a) =>
+        {
+            var obj = ObjOf(i, a, 0);
+            if (obj != null && a.Length > 1)
+                lock (Lock) MapObjects[Values.ToLong(a[1])] = obj;
+            return new LpcInt(1);
+        });
+        t.Add("get_map_object", (i, a) =>
+        {
+            if (a.Length > 0)
+                lock (Lock)
+                    if (MapObjects.TryGetValue(Values.ToLong(a[0]), out var m) && !m.Destructed)
+                        return m.Value;
+            return LpcValue.Zero;
+        });
+        // get_valid_xy(z, x, y, block_mask) -> packed int x*1000+y or 0
+        // (call sites: p/1000, p%1000). .blk not loaded: set_block only.
+        t.Add("get_valid_xy", (i, a) =>
+        {
+            if (a.Length < 3) return LpcValue.Zero;
+            int z = (int)Values.ToLong(a[0]), x = (int)Values.ToLong(a[1]),
+                y = (int)Values.ToLong(a[2]);
+            lock (Lock)
+                if (Blocks.Contains(BlockKey(z, x, y))) return LpcValue.Zero;
+            return new LpcInt((long)x * 1000 + y);
+        });
+        t.Add("get_xy_point", (i, a) => new LpcInt(100 * 1000 + 100));
+        t.Add("sizeof_xy_point", (i, a) => LpcValue.Zero);
+        // effect dbase: per-object mapping bag.
+        t.Add("get_effect_dbase", (i, a) =>
+        {
+            var obj = ObjOf(i, a, 0);
+            if (obj != null && obj.Properties.TryGetValue("compat_effect_dbase", out var v))
+                return v;
+            return new LpcMapping();
+        });
+        t.Add("set_effect_dbase", (i, a) =>
+        {
+            var obj = ObjOf(i, a, 0);
+            if (obj != null && a.Length > 1)
+                obj.Properties["compat_effect_dbase"] = a[1];
+            return new LpcInt(1);
+        });
+        // Multi-stage heart timers: accept and report success; the
+        // lib also calls heart_beat() directly, scheduling is TODO.
+        foreach (var n in new[] { "set_heart_timer", "set_heart_timer_2",
+            "set_heart_count_2", "set_heart_state", "set_heart_loop" })
+            t.Add(n, (i, a) => new LpcInt(a.Length > 1 ? Values.ToLong(a[^1]) : 1));
+        // Account backend: external PHP service is gone. Local stub:
+        // passwd_decrypt returns the code unchanged (plaintext shape),
+        // db_user_authentic records only; login chain wiring is in lib.
+        t.Add("passwd_decrypt", (i, a) => a.Length > 1 ? a[1] : LpcValue.Zero);
+        t.Add("db_user_authentic", (i, a) => { Record("db_user_authentic", "local stub"); return new LpcInt(1); });
+        t.Add("db_user_clear", (i, a) => new LpcInt(1));
+        t.Add("db_user_restore", (i, a) => LpcValue.Zero);
+        t.Add("db_user_save", (i, a) => new LpcInt(1));
+        t.Add("get_ip_name", (i, a) => new LpcString("127.0.0.1"));
+        // PHP auth response channel: local backend always ok shape
+        // (lib host_type 0 itself rewrites result to "ok:1:1:1").
+        t.Add("get_exchange_urs_string", (i, a) => new LpcString("ok:1:1:1"));
+        t.Add("strlwr", (i, a) => new LpcString(
+            (a.Length > 0 ? Values.ToText(a[0]) : "").ToLowerInvariant()));
+        t.Add("strupr", (i, a) => new LpcString(
+            (a.Length > 0 ? Values.ToText(a[0]) : "").ToUpperInvariant()));
+        t.Add("get_heart_timer", (i, a) => LpcValue.Zero);
+        t.Add("get_heart_count_2", (i, a) => new LpcInt(1));
+        foreach (var n in new[] { "get_heart_timer_2", "get_heart_state",
+            "get_heart_loop", "get_heart_count", "get_heart_beat",
+            "get_heart_idle", "get_heart_sec" })
+            t.Add(n, (i, a) => LpcValue.Zero);
+        foreach (var n in new[] { "set_heart_3min", "set_heart_beat_status",
+            "set_heart_count", "set_heart_idle", "set_heart_sec" })
+            t.Add(n, (i, a) => new LpcInt(1));
+        t.Add("get_file_name", (i, a) =>
+        {
+            var obj = ObjOf(i, a, 0);
+            return new LpcString(obj?.ObjectName ?? "");
+        });
         t.Add("log_file", (i, a) =>
         {
             // Append to mudlib /log/<name>; name is sanitised to a

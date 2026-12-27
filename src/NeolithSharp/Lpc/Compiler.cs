@@ -1109,14 +1109,6 @@ public sealed class Compiler
             Emit(Op.New, call.Args.Count);
             return;
         }
-        // A local variable holding a function can be called directly: f(args).
-        if (TryLocal(call.Name, out int fnSlot))
-        {
-            Emit(Op.PushLocal, fnSlot);
-            EmitCallArgs(call.Args);
-            Emit(Op.CallExpr, call.Args.Count);
-            return;
-        }
         if (_globalsIndex.TryGetValue(call.Name, out int fnGlobal) && !_functionIndex.ContainsKey(call.Name))
         {
             Emit(Op.PushGlobal, fnGlobal);
@@ -1143,6 +1135,16 @@ public sealed class Compiler
         {
             EmitCallArgs(call.Args);
             Emit(Op.CallEfun, StrConst(call.Name), call.Args.Count);
+            return;
+        }
+        // Local function variable f(args): after named functions/efuns,
+        // LPC keeps variable and function namespaces separate (dhzg:
+        // local int time; time() still calls the efun).
+        if (TryLocal(call.Name, out int fnSlot))
+        {
+            Emit(Op.PushLocal, fnSlot);
+            EmitCallArgs(call.Args);
+            Emit(Op.CallExpr, call.Args.Count);
             return;
         }
         // Possibly inherited: emit a deferred call resolved after inherit merging.

@@ -165,14 +165,18 @@ public sealed class Preprocessor
 
     static bool HasUnterminatedTemplate(string line)
     {
-        bool inStr = false, inTpl = false;
+        bool inStr = false, inTpl = false, inChar = false;
         for (int i = 0; i < line.Length; i++)
         {
             char c = line[i];
-            if (c == '\\') { i++; continue; }
+            if (c == '\\' && (inStr || inChar || inTpl)) { i++; continue; }
             if (inStr) { if (c == '"') inStr = false; continue; }
-            if (c == '"') { if (!inTpl) inStr = true; continue; }
-            if (c == '`') inTpl = !inTpl;
+            if (inChar) { if (c == '\'') inChar = false; continue; }
+            if (inTpl) { if (c == '`') inTpl = false; continue; }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
+            if (c == '`') inTpl = true;
+            else if (c == '/' && i + 1 < line.Length && line[i + 1] == '/') break;
         }
         return inTpl;
     }
