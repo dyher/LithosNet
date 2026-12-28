@@ -118,6 +118,15 @@ windows-latest runner 上 build win-x64、跑自帶測試、smoke 起 driver
 
 深入文件：`ARCHITECTURE.md`、`MMORPG.md`、`docs/協定對齊.md`、`docs/頁遊與roBrowser.md`、`docs/GUI與Android開服.md`。
 
+## 致謝／血統
+
+LithosNet 不是從零發明的，它站在兩個開源 driver 的肩膀上：
+
+- **[Neolith](https://github.com/taedlar/neolith)**（作者安息特尼爾 taedlar）：MudOS v22pre5 的 fork、ES2（Eastern Stories 2）的 driver。LithosNet 以 Neolith 為地基，用 C# 復刻其架構與語意，再往跨平台與 MMORPG 引擎層演進。名稱裡的 Lithos（石）也來自 Neolith。
+- **[FluffOS](https://github.com/fluffos/fluffos)**：持續維護的 MudOS 後繼 driver。LithosNet 全面對齊 FluffOS 的 LPC 語意與 efun 面，並以其官方 testsuite 作為驗收基準，讓既有 mudlib 與知識能直接沿用。
+
+沒有這兩個專案的開源，就沒有 LithosNet——復刻的前提，是前人願意把源碼攤開。謹此致謝，也希望這份地基能繼續傳下去。
+
 ## 參與與支援
 
 這是個人長期專案，成品放在這裡，有心的人歡迎 fork 改進、送 PR。Issue 會看，但**不保證回覆時效、不包售後、不提供一對一架站教學**——文件與範例已經盡量寫到照著做就能跑。提 bug 時附上 log、config 與重現步驟，會大幅提高被修好的機會。
