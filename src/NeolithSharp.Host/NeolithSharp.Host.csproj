@@ -11,6 +11,8 @@
     <AssemblyName>neolith-sharp</AssemblyName>
     <RootNamespace>NeolithSharp.Host</RootNamespace>
     <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- Windows 圖標（小電腦地球＋平台吉祥物）；非 Windows RID 不套用。 -->
+    <ApplicationIcon Condition="'$(RuntimeIdentifier)' != '' and $(RuntimeIdentifier.StartsWith('win')) and Exists('..\..\assets\icons\windows.ico')">..\..\assets\icons\windows.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

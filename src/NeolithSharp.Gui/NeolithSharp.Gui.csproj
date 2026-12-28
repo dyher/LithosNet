@@ -17,7 +17,13 @@
     <AssemblyName>neolith-sharp-gui</AssemblyName>
     <RootNamespace>NeolithSharp.Gui</RootNamespace>
     <InvariantGlobalization>false</InvariantGlobalization>
+    <ApplicationIcon Condition="Exists('..\..\assets\icons\windows.ico')">..\..\assets\icons\windows.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 托盤/視窗圖標以內嵌資源載入（single-file 也可用）。 -->
+    <EmbeddedResource Include="..\..\assets\icons\windows.ico" Link="windows.ico" LogicalName="windows.ico" Condition="Exists('..\..\assets\icons\windows.ico')" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\NeolithSharp\NeolithSharp.Core.csproj" />

@@ -78,6 +78,13 @@ for rid in linux-x64 linux-arm64 win-x64 win-arm64; do
   esac
   stage_mudlib "$stage"
   cp BUILD.md "$stage/" 2>/dev/null || true
+  # 平台圖標隨包（小電腦地球＋吉祥物）：Linux/macOS 用 png，Windows 用 ico。
+  mkdir -p "$stage/icons"
+  case "$rid" in
+    linux-*) cp assets/icons/linux-*.png assets/icons/main-*.png "$stage/icons/" ;;
+    win-*)   cp assets/icons/windows.ico assets/icons/windows-*.png assets/icons/main-*.png "$stage/icons/" ;;
+    *)       cp assets/icons/main-*.png "$stage/icons/" ;;
+  esac
   case "$rid" in
     win-*) (cd "$OUT/pkg" && python3 -c "
 import zipfile, os

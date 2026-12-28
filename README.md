@@ -6,6 +6,16 @@ LithosNet 以 Neolith 為地基、全面對齊 FluffOS 的 LPC 語意與 efun �
 
 > 初心很簡單：讓停服的老遊戲有機會活過來，也讓想做自己 MMORPG 的人，不必從引擎開始重寫。
 
+## 圖標
+
+主圖標是復古小電腦＋藍綠地球，致敬 MudOS／Fusion 那顆縮到狀態列的小地球：小電腦是 driver，地球是它承載的世界。各平台版在旁邊加上平台吉祥物，執行檔與打包隨平台帶對應圖標（`assets/icons/`，PNG 16–512 與 Windows `.ico` 多尺寸內嵌）。
+
+| 主圖標 | Windows | Linux | Android | macOS |
+|---|---|---|---|---|
+| ![主圖標](assets/icons/main-128.png) | ![Windows](assets/icons/windows-128.png) | ![Linux](assets/icons/linux-128.png) | ![Android](assets/icons/android-128.png) | ![macOS](assets/icons/macos-128.png) |
+
+> 平台吉祥物（企鵝、機器人、四色窗格、蘋果）為各平台商標，僅作平台標示用途，非官方認證或背書。
+
 ## 名稱與演進
 
 LithosNet 最早是手機 Linux 容器 + 人肉貼上測試做的 Neolith 1:1 復刻（P43、119 green）。本 repo 是它的繼承者：同一條路線、同一位作者，driver 已全面超越舊版，舊 LithosNet 就此棄置封存，名稱由新 driver 繼承。開發期間的內部代號為 NeolithSharp，文件與程式識別字中仍可見此名。

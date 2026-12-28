@@ -30,6 +30,8 @@
 
   <ItemGroup>
     <AndroidAsset Include="Assets\mudlib.zip" />
+    <!-- App 圖標：小電腦地球＋Android 機器人吉祥物（各密度 mipmap）。 -->
+    <AndroidResource Include="Resources\mipmap-*\icon.png" />
   </ItemGroup>
 
 </Project>

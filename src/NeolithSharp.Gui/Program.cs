@@ -54,7 +54,8 @@ sealed class MainForm : Form
 
         // 系統托盤（右下角狀態列）：縮小/關閉視窗收進托盤，
         // 選單可開啟視窗、重開、停止、結束。
-        _tray.Icon = SystemIcons.Application;
+        Icon = LoadAppIcon();
+        _tray.Icon = Icon;
         _tray.Text = "NeolithSharp Server（已停止）";
         _tray.Visible = true;
         var menu = new ContextMenuStrip();
@@ -322,6 +323,19 @@ sealed class MainForm : Form
         if (!DriverRunning) { StartDriver(); return; }
         _restartPending = true;
         StopDriver();
+    }
+
+    // 小電腦地球圖標（內嵌資源 windows.ico）；載入失敗退回系統圖標。
+    static Icon LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(MainForm).Assembly
+                .GetManifestResourceStream("windows.ico");
+            if (stream != null) return new Icon(stream);
+        }
+        catch { /* 圖標非關鍵路徑，退回預設 */ }
+        return SystemIcons.Application;
     }
 
     void ShowFromTray()
