@@ -54,7 +54,7 @@ void net_dead() { destruct(this_object()); }
 def build_lib(root):
     for d in ("adm/obj", "clone", "log", "include", "www"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
-    with open(os.path.join(root, "config.smoke"), "w") as f:
+    with open(os.path.join(root, "config.smoke"), "w", encoding="utf-8") as f:
         f.write(f"""name : WindowsSmoke
 mud ip : 127.0.0.1
 external_port_1 : websocket {WS_PORT}
@@ -67,11 +67,11 @@ include directories : /include
 maximum evaluation cost : 3000000
 heartbeat interval : 2
 """)
-    with open(os.path.join(root, "adm/obj/master.lpc"), "w") as f:
+    with open(os.path.join(root, "adm/obj/master.lpc"), "w", encoding="utf-8") as f:
         f.write(MASTER_LPC)
-    with open(os.path.join(root, "clone/user.lpc"), "w") as f:
+    with open(os.path.join(root, "clone/user.lpc"), "w", encoding="utf-8") as f:
         f.write(USER_LPC)
-    with open(os.path.join(root, "www/index.html"), "w") as f:
+    with open(os.path.join(root, "www/index.html"), "w", encoding="utf-8") as f:
         f.write("<html><body>smoke</body></html>")
 
 
@@ -150,6 +150,9 @@ def ws_check(proc):
 
 
 def main():
+    # Windows 主控台預設 cp1252，印中文斷言訊息會炸；強制 utf-8。
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     if len(sys.argv) < 2:
         print("usage: windows_smoke.py <neolith-sharp exe/dll 路徑>")
         return 2
