@@ -1,0 +1,56 @@
+# Windows 真機驗證：windows-latest runner 上 build win-x64、跑自帶測試、
+# smoke 起 driver 驗 telnet 登入 + WebSocket 8888 標記幀（connect(port) 分派）。
+# 免費額度：公開 repo 的標準 runner 不計費；私有 repo 每月有免費分鐘數，
+# Windows runner 以 2 倍分鐘計。單次約數分鐘。
+name: Windows Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "mudlib/tests/**"
+      - "tools/windows_smoke.py"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build win-x64 (self-contained single-file)
+        shell: pwsh
+        run: |
+          dotnet publish src/NeolithSharp.Host -c Release -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none `
+            -o dist/win-x64 --nologo
+          Get-ChildItem dist/win-x64
+
+      - name: Driver self tests
+        shell: pwsh
+        working-directory: mudlib
+        run: ..\dist\win-x64\neolith-sharp.exe --test tests
+
+      - name: Windows smoke (telnet + websocket marker)
+        shell: pwsh
+        run: python tools/windows_smoke.py dist/win-x64/neolith-sharp.exe
