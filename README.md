@@ -76,8 +76,13 @@ tools/build_all.sh --skip-android # 只編桌面
 
 ### 跑測試
 ```bash
-./neolith-sharp --test tests   # 自帶 LPC 測試
+./neolith-sharp --test tests   # 自帶 LPC 測試（mudlib 目錄下）
 ```
+
+Windows 真機驗證走 GitHub Actions（`.github/workflows/windows.yml`）：
+windows-latest runner 上 build win-x64、跑自帶測試、smoke 起 driver
+驗 telnet 登入與 WebSocket 8888 標記幀（`tools/windows_smoke.py`，
+含 `connect(port)` 依 port 分派表現模式）。
 
 ## 驗收數字（誠實版）
 
@@ -89,7 +94,7 @@ tools/build_all.sh --skip-android # 只編桌面
 ## 誠實保留
 
 - 真 RO client / 真 roBrowser + 真 GRF 的完整實機驗證仍在進行；協定以模擬 client e2e 全流程驗證為準，欄位佈局有推斷成分處已在文件標明。
-- Windows GUI、Windows/Linux arm64 未經實機驗證；APK 為 debug 簽名，正式分發請自備 keystore 重簽。
+- Windows x64 driver 由 CI 在 windows-latest 真機驗證（build＋自帶測試＋smoke）；Windows GUI、Windows/Linux arm64 仍未經實機驗證；APK 為 debug 簽名，正式分發請自備 keystore 重簽。
 - wss/TLS 需反向代理；GRF/SPR-ACT 等原廠資源需自備，本 repo 不附。
 - 公式多為 rAthena 形狀近似並逐項校準中；地圖為程式生成骨架地形，非原廠 GAT。
 - examples 內的遊戲資料與美術資產來源見 `NOTICE.md` 的權利聲明——它們不在本專案授權範圍內。

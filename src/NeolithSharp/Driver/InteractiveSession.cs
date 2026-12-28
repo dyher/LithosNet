@@ -28,7 +28,9 @@ public sealed class InteractiveSession
     public LpcValue[] InputToArgs;
     public bool InInput;
     public string Address;
-    public int Port;
+    public int Port;        // 遠端（client）port
+    public int LocalPort;   // 本地 external port（連入的監聽 port，master connect(port) 用）
+    public string Kind = ""; // external port 類型：telnet / websocket / binary 等（config 約定）
     public long ConnectMillis = Environment.TickCount64;
     public long LastActivity = Environment.TickCount64;
     public bool CharMode;
@@ -81,6 +83,9 @@ public sealed class InteractiveSession
         Objects = objects;
         Address = (socket?.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "local";
         Port = (socket?.RemoteEndPoint as IPEndPoint)?.Port ?? 0;
+        // 連入的本地 port 即 config external_port；DriverMain 會再以
+        // config 值覆寫確認（兩者應一致），console 模式為 0。
+        LocalPort = (socket?.LocalEndPoint as IPEndPoint)?.Port ?? 0;
     }
 
     public void Send(string text) => SendBytes(Encoding.UTF8.GetBytes(text ?? ""));

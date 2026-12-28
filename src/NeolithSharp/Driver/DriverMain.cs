@@ -361,7 +361,7 @@ public sealed class MudDriver
 
     public int RunServer()
     {
-        var listeners = new List<(TcpListener Listener, string Kind)>();
+        var listeners = new List<(TcpListener Listener, string Kind, int Port)>();
         try
         {
             foreach (var (kind, port, options) in Config.ExternalPorts())
@@ -369,7 +369,7 @@ public sealed class MudDriver
                 var ip = Config.MudIp == "0.0.0.0" || Config.MudIp.Length == 0 ? IPAddress.Any : IPAddress.Parse(Config.MudIp);
                 var listener = new TcpListener(ip, port);
                 listener.Start();
-                listeners.Add((listener, kind));
+                listeners.Add((listener, kind, port));
                 Console.Error.WriteLine("neolith-sharp: listening on " + ip + ":" + port + " (" + kind + ")");
             }
         }
@@ -386,7 +386,7 @@ public sealed class MudDriver
         while (!ShutDown)
         {
             HealthMonitor.Beat();
-            foreach (var (listener, kind) in listeners)
+            foreach (var (listener, kind, port) in listeners)
             {
                 try
                 {
@@ -394,7 +394,7 @@ public sealed class MudDriver
                     {
                         var socket = listener.AcceptSocket();
                         socket.NoDelay = true;
-                        AcceptConnection(socket, kind);
+                        AcceptConnection(socket, kind, port);
                     }
                 }
                 catch (SocketException) { }
@@ -409,7 +409,7 @@ public sealed class MudDriver
             if (Loop.ShutdownRequested) { ShutDown = true; ShutdownCode = Loop.ShutdownCode; break; }
             Thread.Sleep(10);
         }
-        foreach (var (listener, _) in listeners) listener.Stop();
+        foreach (var (listener, _, _) in listeners) listener.Stop();
         // 安全停機屏障：先給 master 存檔機會（shutdown apply，
         // 未定義的 lib 直接跳過），再關連線。watchdog 觸發時同路徑。
         try { ApplyMaster("shutdown", new LpcInt(ShutdownCode)); } catch { }
@@ -418,10 +418,14 @@ public sealed class MudDriver
         return ShutdownCode;
     }
 
-    void AcceptConnection(Socket socket, string kind = "telnet")
+    void AcceptConnection(Socket socket, string kind = "telnet", int port = 0)
     {
         var session = new InteractiveSession(socket, Loop, Objects);
         session.Interp = Interp;
+        // 連線建立即綁定表現層資訊：本地 external port + 類型，
+        // master connect(port) 據此 dispatch（單伺服多 port 不需 manager）。
+        if (port != 0) session.LocalPort = port;
+        session.Kind = kind;
         Sessions.Add(session);
         if (kind == "websocket")
         {
@@ -499,8 +503,11 @@ public sealed class MudDriver
     }
 
     /// <summary>
-    /// Create (clone) the user object for a new connection: master->connect()
-    /// if defined, else the mudlib default "/clone/user".
+    /// Create (clone) the user object for a new connection: master->connect(port)
+    /// if defined, else the mudlib default "/clone/user". port 是連入的
+    /// external port（FluffOS 語意），lib 據此分辨 telnet/websocket 等表現層；
+    /// console 模式傳 0。舊 lib connect() 無參或忽略參數皆相容
+    /// （Execute 只綁 ArgCount 個參數，多餘參數自然忽略）。
     /// </summary>
     LpcObjectInstance CreateUserObject(InteractiveSession session)
     {
@@ -509,7 +516,7 @@ public sealed class MudDriver
         {
             try
             {
-                var v = Interp.CallFunction(master, "connect");
+                var v = Interp.CallFunction(master, "connect", new LpcInt(session.LocalPort));
                 var obj = Objects.ObjectFromValue(v);
                 if (obj != null) return obj;
             }
