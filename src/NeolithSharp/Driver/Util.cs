@@ -7,6 +7,9 @@ public static class Util
     public static string CanonicalPath(string path)
     {
         if (string.IsNullOrEmpty(path)) return "/";
+        // Windows 目錄列舉與 Path API 回傳反斜線；LPC 路徑一律以 / 為分隔符，
+        // 進正規化前先統一，否則 \tests\foo 會被當成單一檔名（Windows CI 實抓）。
+        path = path.Replace('\\', '/');
         bool absolute = path.StartsWith('/');
         var parts = new List<string>();
         foreach (var p in path.Split('/'))
@@ -30,6 +33,7 @@ public static class Util
     public static string CanonicalPathKeepExt(string path)
     {
         if (string.IsNullOrEmpty(path)) return "/";
+        path = path.Replace('\\', '/');
         bool absolute = path.StartsWith('/');
         var parts = new List<string>();
         foreach (var p in path.Split('/'))

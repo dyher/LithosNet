@@ -734,7 +734,10 @@ public sealed class MudDriver
         var failures = new List<string>();
         foreach (var file in files)
         {
-            string rel = Util.CanonicalPath(file.Substring(Config.MudlibDirectory.Length)) ?? file;
+            // Windows 列舉回傳反斜線路徑；先轉 LPC 的 / 再正規化，
+            // 否則物件名變成 /\tests\foo 而找不到檔（Windows CI 首跑實抓）。
+            string rel = Util.CanonicalPath("/" + Path.GetRelativePath(Config.MudlibDirectory, file)
+                .Replace('\\', '/')) ?? file;
             LpcObjectInstance obj;
             try { obj = Objects.LoadObject(rel); }
             catch (Exception e)
