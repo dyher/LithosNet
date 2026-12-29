@@ -1,0 +1,105 @@
+// 三 port manager 分發（純 LPC，不改 driver）。
+//
+// 設計（使用者 2026-12-26 澄清）：利用 FluffOS 本來可開多
+// port 的設計，config 定義三 port，master/boot 依 port 角色
+// 分發到三 manager（login/char/map）做驗證與 token 權轉移，
+// 全部寫在 LPC。driver 只提供既有通用能力（mmorpg_listen
+// 等），不新增 efun、不綁遊戲；琪薇系兩 port（login/game）
+// 同形狀。
+//
+// config 形狀（config.mmorpg，未知 key driver 忽略，LPC 自讀）：
+//   service port login : 16900 /adm/daemons/login_d
+//   service port char  : 16121 /adm/daemons/char_d
+//   service port map   : 15121 /adm/daemons/map_d
+
+mapping services;   // role -> ([ "port":, "manager": ])
+mapping tokens;     // token -> ([ "scope":, "subject":, "expires": ])
+int token_seq;
+
+void create() {
+    services = ([]);
+    tokens = ([]);
+    token_seq = 0;
+}
+
+int load_config(string path) {
+    if (!path || path == "") path = "/config.mmorpg";
+    string data = read_file(path);
+    if (!data) return 0;
+    int n = 0;
+    foreach (string line in explode(data, "\n")) {
+        string role, rest;
+        if (sscanf(line, "service port %s : %s", role, rest) != 2)
+            continue;
+        int port; string manager;
+        if (sscanf(rest, "%d %s", port, manager) < 1) continue;
+        services[role] = ([ "port": port,
+                             "manager": manager ? manager : "" ]);
+        n++;
+    }
+    return n;
+}
+
+mapping query_services() { return services; }
+
+int query_port(string role, int dflt) {
+    return services[role] ? services[role]["port"] : dflt;
+}
+
+// 依 port 角色分發：回傳該角色 manager 物件。
+object dispatch(string role) {
+    if (!services[role] || services[role]["manager"] == "")
+        return 0;
+    return load_object(services[role]["manager"]);
+}
+
+// 依連線進的 port 反查角色（master 分發用）。
+string role_of_port(int port) {
+    foreach (string role in keys(services))
+        if (services[role]["port"] == port) return role;
+    return "";
+}
+
+// ---- token 權轉移（一次性、效期、scope）----
+// login manager 驗證後發、char/map manager 兌換 subject，
+// 兌換即失效、過期失效、scope 不符不消耗。
+string token_issue(string scope, string subject, int ttl_sec) {
+    if (ttl_sec <= 0) ttl_sec = 300;
+    token_seq++;
+    string tok = sprintf("%08x%08x%08x%08x",
+        random(2147483647), random(2147483647),
+        (time() ^ token_seq) & 2147483647, random(2147483647));
+    tokens[tok] = ([ "scope": scope, "subject": subject,
+                     "expires": time() + ttl_sec ]);
+    return tok;
+}
+
+string token_redeem(string tok, string scope) {
+    mapping e = tokens[tok];
+    if (!e) return 0;
+    if (e["expires"] <= time()) { map_delete(tokens, tok); return 0; }
+    if (scope && scope != "" && e["scope"] != scope) return 0;
+    map_delete(tokens, tok);
+    return e["subject"];
+}
+
+int token_revoke(string tok) {
+    if (!tokens[tok]) return 0;
+    map_delete(tokens, tok);
+    return 1;
+}
+
+// 依 subject 兌換（真 client 封包無 token 欄位時，manager
+// 內部移交憑證）：找 scope+subject 相符且未過期者，兌換即
+// 失效；找不到回 0。RO char->map 用 subject "account:char"。
+int token_redeem_subject(string scope, string subject) {
+    foreach (string tok in keys(tokens)) {
+        mapping e = tokens[tok];
+        if (e["expires"] <= time()) { map_delete(tokens, tok); continue; }
+        if (e["scope"] == scope && e["subject"] == subject) {
+            map_delete(tokens, tok);
+            return 1;
+        }
+    }
+    return 0;
+}

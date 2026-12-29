@@ -584,12 +584,22 @@ public static class TransportEfuns
         var parts = lines[0].Split(' ');
         string path = parts.Length > 1 ? parts[1] : "/";
         string key = null;
+        string protocol = null;
         foreach (var line in lines.Skip(1))
         {
             int colon = line.IndexOf(':');
-            if (colon > 0 && line[..colon].Trim().Equals(
-                    "Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+            if (colon <= 0) continue;
+            string name = line[..colon].Trim();
+            if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
                 key = line[(colon + 1)..].Trim();
+            else if (name.Equals("Sec-WebSocket-Protocol", StringComparison.OrdinalIgnoreCase))
+            {
+                // 客戶端有要求子協定時 101 必須回選一個，否則瀏覽器斷握手
+                string first = line[(colon + 1)..].Split(',')[0].Trim();
+                if (first.Length > 0 && first.All(ch =>
+                        char.IsLetterOrDigit(ch) || "!#$%&'*+-.^_`|~".Contains(ch)))
+                    protocol = first;
+            }
         }
         if (key == null)
         {
@@ -618,7 +628,9 @@ public static class TransportEfuns
             Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
         RawSend(c, Encoding.ASCII.GetBytes(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
-            "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"));
+            "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n" +
+            (protocol != null ? "Sec-WebSocket-Protocol: " + protocol + "\r\n" : "") +
+            "\r\n"));
         c.WsReady = true;
         if (!StartSession(i, c, l)) return 1;
         // bytes already buffered past the header are ws frames

@@ -149,7 +149,12 @@ void on_char_select(int conn, mapping packet) {
         return;
     }
     if (route["local"]) {
-        send_zonesvr(conn, ch["char_id"], ch["map"], map_port, "");
+        // char->map 權轉移：manager_d 一次性 token（300 秒，
+        // subject=account:char）。demo/www 封包有 token 欄位
+        // 帶過去；ro 真封包無欄位，map 以 subject 內部兌換。
+        string token = load_object("/adm/daemons/manager_d")
+            ->token_issue("map", account_id + ":" + ch["char_id"], 300);
+        send_zonesvr(conn, ch["char_id"], ch["map"], map_port, token);
         return;
     }
     object account_d2 = load_object("/adm/daemons/account_d");

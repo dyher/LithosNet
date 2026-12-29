@@ -40,12 +40,20 @@ mapping start(mapping want) {
     if (!want) want = ([]);
     string role = want["role"] ? want["role"]
         : mmorpg_env("NEOLITH_NODE_ROLE", "single");
+    // 三 port manager：config service port 定義角色與 manager，
+    // 優先序 want > env > config > 預設。master/boot 依角色
+    // 分發連線到各 manager，driver 只標記 role 不綁遊戲。
+    object manager_d = load_object("/adm/daemons/manager_d");
+    manager_d->load_config("/config.mmorpg");
     int login_port = want["login"] ? want["login"]
-        : env_port("NEOLITH_LOGIN_PORT", 16900);
+        : env_port("NEOLITH_LOGIN_PORT",
+            manager_d->query_port("login", 16900));
     int char_port = want["char"] ? want["char"]
-        : env_port("NEOLITH_CHAR_PORT", 16121);
+        : env_port("NEOLITH_CHAR_PORT",
+            manager_d->query_port("char", 16121));
     int map_port = want["map"] ? want["map"]
-        : env_port("NEOLITH_MAP_PORT", 15121);
+        : env_port("NEOLITH_MAP_PORT",
+            manager_d->query_port("map", 15121));
     int node_port = want["node"] ? want["node"]
         : env_port("NEOLITH_NODE_PORT", 16131);
     mixed *maps = want["maps"];

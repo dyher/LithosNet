@@ -112,7 +112,7 @@ def main():
         auth, account_id, login2, sex = e.login("hero", "secret")
         char_id, x, y, mport, token = e.char_select(
             auth, account_id, login2, sex)
-        assert mport == MAP_A and token == "", (mport, token)
+        assert mport == MAP_A and token, (mport, token)  # manager token
         hero, hx, hy = e.map_enter(auth, account_id, char_id, sex,
                                    mport, token)
         e.recv_spawns_until_self(hero, char_id)

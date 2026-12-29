@@ -1,0 +1,37 @@
+#include <tests.h>
+inherit "/std/test_assert";
+
+// 三 port manager 純 LPC 機制：manager_d 解析 config service
+// port 行、角色分發、token 一次性/scope/撤銷語意。
+
+void do_tests() {
+    object md = load_object("/adm/daemons/manager_d");
+    ASSERT_EQ(3, md->load_config("/config.mmorpg"));
+    ASSERT_EQ(16900, md->query_port("login", 0));
+    ASSERT_EQ(16121, md->query_port("char", 0));
+    ASSERT_EQ(15121, md->query_port("map", 0));
+    ASSERT_EQ("char", md->role_of_port(16121));
+    ASSERT_EQ("", md->role_of_port(9999));
+    ASSERT_EQ(1, objectp(md->dispatch("login")));
+
+    string tok = md->token_issue("char", "acct:42", 300);
+    ASSERT_EQ(32, sizeof(tok));
+    ASSERT_EQ("acct:42", md->token_redeem(tok, "char"));
+    ASSERT_EQ(0, md->token_redeem(tok, "char"));
+
+    string tok2 = md->token_issue("map", "char:7", 300);
+    ASSERT_EQ(0, md->token_redeem(tok2, "char"));
+    ASSERT_EQ("char:7", md->token_redeem(tok2, "map"));
+
+    string tok3 = md->token_issue("map", "char:8", 300);
+    ASSERT_EQ(1, md->token_revoke(tok3));
+    ASSERT_EQ(0, md->token_revoke(tok3));
+    ASSERT_EQ(0, md->token_redeem(tok3, "map"));
+    ASSERT_EQ(0, md->token_redeem("deadbeef", "map"));
+
+    // subject 兌換（ro 無 token 欄位形狀）：一次性、scope 隔離
+    md->token_issue("map", "42:7", 300);
+    ASSERT_EQ(0, md->token_redeem_subject("char", "42:7"));
+    ASSERT_EQ(1, md->token_redeem_subject("map", "42:7"));
+    ASSERT_EQ(0, md->token_redeem_subject("map", "42:7"));
+}

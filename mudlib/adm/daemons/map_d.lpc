@@ -2206,7 +2206,18 @@ void on_map_enter(int conn, mapping packet) {
     mapping f = packet["fields"];
     object account_d = load_object("/adm/daemons/account_d");
     mapping ch;
-    if (f["token"] && f["token"] != "") {
+    string subject = f["account_id"] + ":" + f["char_id"];
+    object manager_d = load_object("/adm/daemons/manager_d");
+    if (f["token"] && f["token"] != "" &&
+        manager_d->token_redeem(f["token"], "map") == subject) {
+        // 本地 char->map handoff：manager_d 一次性 token 已兌換，
+        // 角色紀錄就在本 process，直接載入（demo/www 形狀）。
+        ch = account_d->char_by_id(f["char_id"]);
+        if (!ch) {
+            mmorpg_conn_close(conn, "bad_char");
+            return;
+        }
+    } else if (f["token"] && f["token"] != "") {
         // 跨 process handoff：一次性 token（由
         // node_d 在 prepare 時鑄造）攜帶角色快照；地圖 node 上
         // 不存在 auth 紀錄。
@@ -2222,7 +2233,12 @@ void on_map_enter(int conn, mapping packet) {
                                        snap["account_vars"]);
         account_d->adopt_uid_block(snap["uid_block"]);
     } else {
-        if (!account_d->verify_auth(f["account_id"], f["auth"], 0)) {
+        // ro 真封包無 token 欄位：先以 subject 兌換 char 選角時
+        // 發的 manager token；無待兌換 token 時退回 auth 驗證
+        // （直接重連/舊 client 相容）。
+        int handed = manager_d->token_redeem_subject("map", subject);
+        if (!handed &&
+            !account_d->verify_auth(f["account_id"], f["auth"], 0)) {
             mmorpg_conn_close(conn, "bad_auth");
             return;
         }

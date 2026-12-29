@@ -2,6 +2,15 @@
 # Run from repo root:
 #   dotnet neolith-sharp.dll -f mudlib/config.mmorpg
 # Login :16900  Char :16121  Map :15121 (binary protocol, no telnet port)
+# 三 port manager 約定（開服者看這裡，改 port 只改數字）：
+#   port1 = login（帳密驗證、伺服器列表 -> login_d）
+#   port2 = char （角色清單/創刪/選角 -> char_d）
+#   port3 = map  （進圖與遊戲邏輯 -> map_d）
+# boot/master 依角色分發；char 選角後發 manager_d 一次性
+# token，map manager 兌換後才進圖（純 LPC，不改 driver）。
+service port login : 16900 /adm/daemons/login_d
+service port char : 16121 /adm/daemons/char_d
+service port map : 15121 /adm/daemons/map_d
 name : NeolithSharp-MMORPG
 mud ip : 0.0.0.0
 port number : 0
