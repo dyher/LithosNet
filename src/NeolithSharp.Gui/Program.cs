@@ -3,15 +3,17 @@ using NeolithSharp.Driver;
 using NeolithSharp.Driver.Efuns;
 
 // NeolithSharp 桌面 GUI（Windows 優先，「小地球」托盤形狀）：
-// 指定 mudlib 資料夾與 config 檔開服、縮小到右下角系統托盤、
-// 托盤選單重開/停止 driver、狀態列顯示 port/連線數/運行時間、
-// log 尾巴即時捲動；「新手旋鈕」分頁借 Fusion/Weiss 單一 INI
-// 的新手設計：最常改的旋鈕一覽（名稱/預設/說明/所在檔案），
-// 一鍵用系統編輯器開啟對應檔案（旋鈕不搬家，先給地圖）。
+// 第一次打開選 lib 資料夾＋config、之後記住設定不用批次檔
+// （一鍵包在執行檔旁放 lithosnet-gui.json preset 可跳過首次
+// 設定、甚至 autoStart）；終端 log 嵌在小窗口即時捲動；縮到
+// 系統匣小地球，右鍵開啟窗口/重新啟動/停止/停止並結束；
+// 軟體內換 lib/config 後按重開生效。設定解析/持久化/驗證/
+// log 緩衝都在 Core 的 ShellLaunch 邏輯層（跨平台可測，
+// console host --selftest-shell），本檔只是 WinForms 殼。
 // driver 在同 process 背景執行緒跑（同 Android 形狀），停止走
 // DriverMain.RequestShutdown() 乾淨關機；重開 = 停止後等執行緒
-// 結束再以相同 config 啟動。Linux 無 WinForms：用 console host
-// + 本文件形狀，托盤需另接 toolkit（誠實缺口，未實機驗證）。
+// 結束再以目前窗口內的設定啟動。Linux 無 WinForms：用 console
+// host + 本文件形狀，托盤需另接 toolkit（誠實缺口，未實機驗證）。
 namespace NeolithSharp.Gui;
 
 static class Program
@@ -30,46 +32,77 @@ sealed class MainForm : Form
     readonly TextBox _configBox = new();
     readonly TextBox _logBox = new();
     readonly Label _statusLabel = new();
+    readonly Label _hintLabel = new();
     readonly Button _startBtn = new() { Text = "啟動伺服器" };
     readonly Button _stopBtn = new() { Text = "停止" };
     readonly Button _restartBtn = new() { Text = "重開 driver" };
+    readonly Button _wwwBtn = new() { Text = "開啟 www 入口" };
     readonly NotifyIcon _tray = new();
-    readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
+    readonly ShellLogBuffer _logBuffer = new(2000);
+    ToolStripMenuItem _trayRestartItem;
+    ToolStripMenuItem _trayStopItem;
+    ToolStripMenuItem _trayWwwItem;
+    ShellLaunchSettings _settings;
     Thread _driverThread;
     DateTime _startedAt;
+    string _runningMudlib = "";
+    string _runningConfig = "";
+    string _wwwUrl;
     bool _restartPending;
     bool _reallyExit;
+
+    static string AppDataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "LithosNet");
 
     public MainForm()
     {
         Text = "NeolithSharp Server";
         Width = 860;
-        Height = 620;
-        MinimumSize = new Size(640, 440);
+        Height = 640;
+        MinimumSize = new Size(640, 460);
+
+        // 設定解析：preset（一鍵包）→ 記住的選擇 → 自動偵測 → 預設。
+        _settings = ShellLaunch.Resolve(
+            AppContext.BaseDirectory, Directory.GetCurrentDirectory(), AppDataDir);
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
         tabs.TabPages.Add(BuildServerTab());
         tabs.TabPages.Add(BuildKnobsTab());
         Controls.Add(tabs);
 
-        // 系統托盤（右下角狀態列）：縮小/關閉視窗收進托盤，
-        // 選單可開啟視窗、重開、停止、結束。
+        _mudlibBox.Text = _settings.MudlibDirectory;
+        _configBox.Text = _settings.ConfigPath;
+        _mudlibBox.TextChanged += (s, e) => RefreshStatus();
+        _configBox.TextChanged += (s, e) => RefreshStatus();
+
+        // 系統托盤（小地球）：關閉/最小化收進托盤，右鍵選單
+        // 開啟窗口（終端）/重新啟動/停止/www 入口/停止並結束，
+        // 雙擊圖示開窗口。選單開啟時依運行狀態啟用/停用項目。
         Icon = LoadAppIcon();
         _tray.Icon = Icon;
         _tray.Text = "NeolithSharp Server（已停止）";
         _tray.Visible = true;
         var menu = new ContextMenuStrip();
-        menu.Items.Add("開啟視窗", null, (s, e) => ShowFromTray());
-        menu.Items.Add("重開 driver", null, (s, e) => RestartDriver());
-        menu.Items.Add("停止伺服器", null, (s, e) => StopDriver());
+        menu.Items.Add("開啟窗口（終端）", null, (s, e) => ShowFromTray());
+        _trayRestartItem = new ToolStripMenuItem("重新啟動", null,
+            (s, e) => RestartDriver());
+        _trayStopItem = new ToolStripMenuItem("停止伺服器", null,
+            (s, e) => StopDriver());
+        _trayWwwItem = new ToolStripMenuItem("開啟 www 入口", null,
+            (s, e) => OpenWww());
+        menu.Items.Add(_trayRestartItem);
+        menu.Items.Add(_trayStopItem);
+        menu.Items.Add(_trayWwwItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("結束", null, (s, e) =>
+        menu.Items.Add("停止並結束", null, (s, e) => ExitApp());
+        menu.Opening += (s, e) =>
         {
-            _reallyExit = true;
-            StopDriver();
-            _tray.Visible = false;
-            Close();
-        });
+            _trayStopItem.Enabled = DriverRunning;
+            _trayWwwItem.Enabled = DriverRunning && _wwwUrl != null;
+            _trayRestartItem.Text = DriverRunning ? "重新啟動" : "啟動伺服器";
+        };
         _tray.ContextMenuStrip = menu;
         _tray.DoubleClick += (s, e) => ShowFromTray();
 
@@ -79,7 +112,7 @@ sealed class MainForm : Form
             {
                 Hide();
                 _tray.ShowBalloonTip(2000, "NeolithSharp",
-                    "伺服器在背景繼續執行，點托盤圖示可開啟視窗。",
+                    "伺服器在背景繼續執行，點托盤圖示可開啟窗口。",
                     ToolTipIcon.Info);
             }
         };
@@ -92,12 +125,37 @@ sealed class MainForm : Form
             }
         };
 
-        _timer.Tick += (s, e) => RefreshStatus();
+        _timer.Tick += (s, e) =>
+        {
+            DrainLog();
+            RefreshStatus();
+        };
         _timer.Start();
-        DriverMain.LogSink = AppendLog;
-        GuessDefaults();
+        DriverMain.LogSink = line => _logBuffer.Append(line);
+
+        AppendLog("[gui] 設定來源：" + DescribeSource(_settings.Source) +
+                  "，mudlib=" + _settings.MudlibDirectory +
+                  "，config=" + _settings.ConfigPath);
+        foreach (string warning in _settings.Warnings)
+            AppendLog("[gui] 注意：" + warning);
         RefreshStatus();
+
+        if (_settings.AutoStart)
+        {
+            var errors = ShellLaunch.Validate(_mudlibBox.Text, _configBox.Text);
+            if (errors.Count == 0) StartDriver();
+            else AppendLog("[gui] preset 要求自動啟動，但設定有問題：" +
+                           string.Join("；", errors));
+        }
     }
+
+    static string DescribeSource(ShellSettingsSource source) => source switch
+    {
+        ShellSettingsSource.Preset => "一鍵包 preset（lithosnet-gui.json）",
+        ShellSettingsSource.Remembered => "記住的上次選擇",
+        ShellSettingsSource.Discovered => "自動偵測",
+        _ => "預設值（請選擇 mudlib 與 config）",
+    };
 
     TabPage BuildServerTab()
     {
@@ -106,7 +164,7 @@ sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 5,
+            RowCount = 6,
             Padding = new Padding(10),
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
@@ -122,13 +180,15 @@ sealed class MainForm : Form
             using var dlg = new FolderBrowserDialog
             {
                 Description = "選擇 mudlib 資料夾",
-                SelectedPath = _mudlibBox.Text,
+                SelectedPath = Directory.Exists(_mudlibBox.Text)
+                    ? _mudlibBox.Text : "",
             };
             if (dlg.ShowDialog() == DialogResult.OK)
             {
                 _mudlibBox.Text = dlg.SelectedPath;
-                string cfg = Path.Combine(dlg.SelectedPath, "config.mmorpg");
-                if (File.Exists(cfg)) _configBox.Text = cfg;
+                string cfg = ShellLaunch.DiscoverConfig(dlg.SelectedPath);
+                if (cfg != null) _configBox.Text = cfg;
+                SaveSettings();
             }
         };
         layout.Controls.Add(pickMudlib, 2, 0);
@@ -147,7 +207,10 @@ sealed class MainForm : Form
                     ? _mudlibBox.Text : "",
             };
             if (dlg.ShowDialog() == DialogResult.OK)
+            {
                 _configBox.Text = dlg.FileName;
+                SaveSettings();
+            }
         };
         layout.Controls.Add(pickConfig, 2, 1);
 
@@ -155,27 +218,51 @@ sealed class MainForm : Form
         _startBtn.Click += (s, e) => StartDriver();
         _stopBtn.Click += (s, e) => StopDriver();
         _restartBtn.Click += (s, e) => RestartDriver();
+        _wwwBtn.Click += (s, e) => OpenWww();
         var trayBtn = new Button { Text = "縮小到托盤" };
         trayBtn.Click += (s, e) => WindowState = FormWindowState.Minimized;
+        var clearLogBtn = new Button { Text = "清屏" };
+        clearLogBtn.Click += (s, e) =>
+        {
+            _logBuffer.Clear();
+            _logBox.Clear();
+        };
+        var copyLogBtn = new Button { Text = "複製 log" };
+        copyLogBtn.Click += (s, e) =>
+        {
+            if (_logBox.TextLength > 0) Clipboard.SetText(_logBox.Text);
+        };
+        var openLogBtn = new Button { Text = "開啟 log 檔" };
+        openLogBtn.Click += (s, e) => OpenLogFile();
         buttons.Controls.AddRange(new Control[]
-            { _startBtn, _stopBtn, _restartBtn, trayBtn });
+        {
+            _startBtn, _stopBtn, _restartBtn, _wwwBtn, trayBtn,
+            clearLogBtn, copyLogBtn, openLogBtn,
+        });
         layout.Controls.Add(buttons, 1, 2);
+        layout.SetColumnSpan(buttons, 2);
 
         _statusLabel.Dock = DockStyle.Fill;
         _statusLabel.Font = new Font(Font, FontStyle.Bold);
         layout.Controls.Add(_statusLabel, 0, 3);
         layout.SetColumnSpan(_statusLabel, 3);
 
+        _hintLabel.Dock = DockStyle.Fill;
+        _hintLabel.ForeColor = Color.Firebrick;
+        layout.Controls.Add(_hintLabel, 0, 4);
+        layout.SetColumnSpan(_hintLabel, 3);
+
         _logBox.Multiline = true;
         _logBox.ReadOnly = true;
         _logBox.ScrollBars = ScrollBars.Vertical;
         _logBox.Font = new Font("Consolas", 9);
         _logBox.Dock = DockStyle.Fill;
-        layout.Controls.Add(_logBox, 0, 4);
+        layout.Controls.Add(_logBox, 0, 5);
         layout.SetColumnSpan(_logBox, 3);
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         page.Controls.Add(layout);
@@ -253,36 +340,66 @@ sealed class MainForm : Form
         }
     }
 
-    void GuessDefaults()
+    // 把窗口目前的 lib/config 記住：preset 模式寫回 preset 本身
+    // （一鍵包搬移不失效），其餘寫使用者設定目錄。preset 唯讀
+    // （例如放在唯讀位置）時退到使用者設定目錄並在終端明說。
+    void SaveSettings()
     {
-        // 執行檔旁或上層有 mudlib/ 就自動帶入（打包形狀）。
-        foreach (string baseDir in new[]
-                 { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        _settings.MudlibDirectory = _mudlibBox.Text.Trim();
+        _settings.ConfigPath = _configBox.Text.Trim();
+        string target = _settings.SettingsFilePath;
+        if (string.IsNullOrEmpty(target))
+            target = Path.Combine(AppDataDir, ShellLaunch.RememberedFileName);
+        try
         {
-            string mudlib = Path.Combine(baseDir, "mudlib");
-            if (File.Exists(Path.Combine(mudlib, "config.mmorpg")))
+            ShellLaunch.Save(_settings, target);
+            _settings.SettingsFilePath = target;
+        }
+        catch (Exception ex)
+        {
+            string fallback = Path.Combine(AppDataDir,
+                ShellLaunch.RememberedFileName);
+            try
             {
-                _mudlibBox.Text = mudlib;
-                _configBox.Text = Path.Combine(mudlib, "config.mmorpg");
-                return;
+                ShellLaunch.Save(_settings, fallback);
+                _settings.SettingsFilePath = fallback;
+                AppendLog("[gui] 設定寫不進 " + target + "（" + ex.Message +
+                          "），改記在 " + fallback);
+            }
+            catch (Exception ex2)
+            {
+                AppendLog("[gui] 設定儲存失敗：" + ex2.Message);
             }
         }
-        _mudlibBox.Text = Path.Combine(Directory.GetCurrentDirectory(), "mudlib");
-        _configBox.Text = Path.Combine(_mudlibBox.Text, "config.mmorpg");
     }
 
     bool DriverRunning => _driverThread != null && _driverThread.IsAlive;
 
+    bool SettingsChanged =>
+        DriverRunning &&
+        (!string.Equals(_mudlibBox.Text.Trim(), _runningMudlib,
+             StringComparison.OrdinalIgnoreCase) ||
+         !string.Equals(_configBox.Text.Trim(), _runningConfig,
+             StringComparison.OrdinalIgnoreCase));
+
     void StartDriver()
     {
         if (DriverRunning) return;
+        string mudlib = _mudlibBox.Text.Trim();
         string config = _configBox.Text.Trim();
-        if (!File.Exists(config))
+        var errors = ShellLaunch.Validate(mudlib, config);
+        if (errors.Count > 0)
         {
-            MessageBox.Show("config 檔不存在：" + config,
+            _hintLabel.Text = string.Join("；", errors);
+            MessageBox.Show(string.Join("\n", errors),
                 "NeolithSharp", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        _hintLabel.Text = "";
+        SaveSettings();
+        _runningMudlib = mudlib;
+        _runningConfig = config;
+        _wwwUrl = ShellLaunch.FindWwwUrl(config);
         AppendLog("[gui] 啟動 driver，config=" + config);
         _startedAt = DateTime.Now;
         _driverThread = new Thread(() =>
@@ -296,15 +413,20 @@ sealed class MainForm : Form
             {
                 AppendLog("[gui] driver fatal: " + ex);
             }
-            BeginInvoke(() =>
+            try
             {
-                RefreshStatus();
-                if (_restartPending)
+                BeginInvoke(() =>
                 {
-                    _restartPending = false;
-                    StartDriver();
-                }
-            });
+                    RefreshStatus();
+                    if (_restartPending)
+                    {
+                        _restartPending = false;
+                        // 以窗口目前的設定重開（換 lib/config 在此生效）。
+                        StartDriver();
+                    }
+                });
+            }
+            catch { /* 視窗已結束 */ }
         }, 64 * 1024 * 1024)
         { IsBackground = true, Name = "neolith-driver" };
         _driverThread.Start();
@@ -321,8 +443,62 @@ sealed class MainForm : Form
     void RestartDriver()
     {
         if (!DriverRunning) { StartDriver(); return; }
+        if (SettingsChanged)
+            AppendLog("[gui] 設定已變更，停止後以新 lib/config 重開。");
         _restartPending = true;
         StopDriver();
+    }
+
+    // 停止並結束：先乾淨停止 driver、等執行緒結束（上限 5 秒，
+    // 逾時照樣結束並在終端留話），port 才確實釋放。
+    void ExitApp()
+    {
+        _reallyExit = true;
+        SaveSettings();
+        if (DriverRunning)
+        {
+            StopDriver();
+            if (!_driverThread.Join(5000))
+                AppendLog("[gui] driver 停止逾時，直接結束。");
+        }
+        _tray.Visible = false;
+        Close();
+    }
+
+    void OpenWww()
+    {
+        if (_wwwUrl == null) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(_wwwUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("開啟瀏覽器失敗：" + ex.Message,
+                "NeolithSharp", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    // driver 本體同步寫的 log 檔（mudlib/log/debug.log）。
+    void OpenLogFile()
+    {
+        string mudlib = DriverRunning ? _runningMudlib : _mudlibBox.Text.Trim();
+        string path = Path.Combine(mudlib, "log", "debug.log");
+        if (!File.Exists(path))
+        {
+            MessageBox.Show("log 檔還不存在：" + path + "\n啟動伺服器後才會產生。",
+                "NeolithSharp", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("開啟失敗：" + ex.Message, "NeolithSharp",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     // 小電腦地球圖標（內嵌資源 windows.ico）；載入失敗退回系統圖標。
@@ -345,22 +521,21 @@ sealed class MainForm : Form
         Activate();
     }
 
-    void AppendLog(string line)
+    void AppendLog(string line) => _logBuffer.Append(line);
+
+    // UI 執行緒定時把 buffer 新行倒進終端窗口（driver 執行緒
+    // 只 Append buffer，不直接碰控件）。
+    void DrainLog()
     {
-        if (IsDisposed) return;
-        try
-        {
-            BeginInvoke(() =>
-            {
-                _logBox.AppendText(line + Environment.NewLine);
-                // log 尾巴：只留最後約 600 行
-                if (_logBox.Lines.Length > 700)
-                    _logBox.Lines = _logBox.Lines.Skip(200).ToArray();
-                _logBox.SelectionStart = _logBox.TextLength;
-                _logBox.ScrollToCaret();
-            });
-        }
-        catch { /* 視窗關閉中 */ }
+        var lines = _logBuffer.DrainNew();
+        if (lines.Count == 0) return;
+        _logBox.AppendText(string.Join(Environment.NewLine, lines) +
+                           Environment.NewLine);
+        // 終端尾巴：只留最後約 600 行。
+        if (_logBox.Lines.Length > 700)
+            _logBox.Lines = _logBox.Lines.Skip(200).ToArray();
+        _logBox.SelectionStart = _logBox.TextLength;
+        _logBox.ScrollToCaret();
     }
 
     void RefreshStatus()
@@ -369,6 +544,7 @@ sealed class MainForm : Form
         _startBtn.Enabled = !running;
         _stopBtn.Enabled = running;
         _restartBtn.Enabled = true;
+        _wwwBtn.Enabled = running && _wwwUrl != null;
         if (running)
         {
             string ports = string.Join("/", TransportEfuns.ListeningPorts);
@@ -376,12 +552,17 @@ sealed class MainForm : Form
             var up = DateTime.Now - _startedAt;
             _statusLabel.Text =
                 $"執行中 — port {ports}，連線 {TransportEfuns.ConnectionCount}，" +
-                $"已運行 {up:hh\\:mm\\:ss}（www http://127.0.0.1:18080/）";
+                $"已運行 {up:hh\\:mm\\:ss}" +
+                (_wwwUrl != null ? "（www " + _wwwUrl + "）" : "");
             _tray.Text = "NeolithSharp Server（執行中 " + ports + "）";
+            _hintLabel.Text = SettingsChanged
+                ? "設定已變更（目前運行的是舊 lib/config），按「重開 driver」以新設定生效。"
+                : "";
         }
         else
         {
-            _statusLabel.Text = "已停止 — 選好 mudlib/config 後按「啟動伺服器」";
+            _statusLabel.Text = "已停止 — 選好 mudlib/config 後按「啟動伺服器」" +
+                                "（選擇會記住，下次打開不用重選）";
             _tray.Text = "NeolithSharp Server（已停止）";
         }
     }

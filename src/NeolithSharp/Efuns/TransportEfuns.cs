@@ -524,6 +524,10 @@ public static class TransportEfuns
         if (rel.Length == 0 || rel.EndsWith("/")) rel += "index.html";
         string root = Path.GetFullPath(c.HttpRoot);
         string full = Path.GetFullPath(Path.Combine(root, rel));
+        // Directory without trailing slash (/client) -> its index.html
+        // (2026-12-31 AO PocketNT field report: /client was 404).
+        if (Directory.Exists(full))
+            full = Path.Combine(full, "index.html");
         if (!full.StartsWith(root + Path.DirectorySeparatorChar) || !File.Exists(full))
         {
             byte[] body = Encoding.UTF8.GetBytes("404 不存在\n");

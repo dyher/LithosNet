@@ -55,6 +55,20 @@ namespace NeolithSharp.Driver.Efuns;
 /// store-name -> mapping table (e.g. the function's own NPC-variable
 /// store for the "." prefix), which local functions and callsub
 /// labels inherit from their caller frame.
+///
+/// Mappings (the LPC shape, added as the script bridge's first
+/// step so NPC-script authors can grow into LPC): a literal
+/// ([ key: value, ... ]) builds a real LpcMapping -- the same
+/// value the LPC side uses, so a mapping stored in a variable
+/// store is directly readable from LPC and vice versa. Indexing
+/// generalises: var[key] reads/writes a mapping entry when the
+/// variable holds a mapping (auto-vivifying one on a string-key
+/// write to an unset variable), and keeps the legacy array
+/// behaviour otherwise; chains nest (var["a"]["b"] = 1 vivifies
+/// intermediate mappings). getmapsize/mapkeys/mapdelete are
+/// language builtins; mapping + mapping is union (right wins,
+/// neither operand mutated). This is an original implementation
+/// of the shape only -- no upstream script-engine code.
 /// </summary>
 public static class ScriptEfuns
 {
@@ -575,7 +589,7 @@ public static class ScriptEfuns
 
     static LpcValue CoerceFor(string name, LpcValue v)
     {
-        if (v is LpcArray) return v;
+        if (v is LpcArray or LpcMapping) return v;
         if (IsStringVar(name))
             return v is LpcString ? v : new LpcString(Values.ToText(v));
         return v switch
@@ -670,11 +684,92 @@ public static class ScriptEfuns
             map[new LpcString(name)] = v;
     }
 
+    // ---- mapping / container indexing ----
+    // A key is any script value. Reads: mapping entry (missing ->
+    // 0), array/string element for a numeric key, else 0 -- the
+    // same forgiving shape as legacy array reads.
+    static LpcValue IndexRead(LpcValue target, LpcValue key, int line)
+    {
+        if (target is LpcMapping map)
+        {
+            var v = map[key];
+            return v is LpcUndefined ? LpcValue.Zero : v;
+        }
+        int idx = (int)Num(key);
+        if (target is LpcArray arr)
+            return idx >= 0 && idx < arr.Items.Length ? arr.Items[idx] : LpcValue.Zero;
+        if (target is LpcString str)
+            return idx >= 0 && idx < str.Length
+                ? new LpcString(new[] { str.Bytes[idx] }) : new LpcString("");
+        return LpcValue.Zero;
+    }
+
+    // Write value into a container under key; returns the stored
+    // value. Mapping values are stored as-is (heterogeneous);
+    // array elements keep the legacy variable-name coercion.
+    static LpcValue StoreInto(LpcValue container, LpcValue key,
+        LpcValue v, string varName, int line)
+    {
+        if (container is LpcMapping map)
+        {
+            map[key] = v;
+            return v;
+        }
+        if (container is LpcArray arr)
+        {
+            int idx = (int)Num(key);
+            if (idx < 0) throw new ScriptError("negative array index", line);
+            if (arr.Items.Length < idx + 1)
+            {
+                var grown = new LpcValue[idx + 1];
+                Array.Copy(arr.Items, grown, arr.Items.Length);
+                for (int i = arr.Items.Length; i < grown.Length; i++)
+                    grown[i] = varName != null ? DefaultOf(varName) : LpcValue.Zero;
+                arr.Items = grown;
+            }
+            arr.Items[idx] = varName != null ? CoerceFor(varName, v) : v;
+            return arr.Items[idx];
+        }
+        throw new ScriptError("index assignment on a non-mapping/array value", line);
+    }
+
+    // The container a variable holds for an indexed write,
+    // auto-vivifying when unset/scalar: a string (or aggregate)
+    // key makes a mapping, a numeric key keeps the legacy array.
+    static LpcValue EnsureVarContainer(Session s, Frame f, string name,
+        LpcValue key)
+    {
+        var cur = GetVar(s, f, name);
+        if (cur is LpcMapping or LpcArray) return cur;
+        LpcValue fresh = key is LpcString or LpcMapping or LpcArray
+            ? new LpcMapping()
+            : EnsureArray(s, f, name, (int)Num(key) + 1);
+        if (fresh is LpcMapping) SetVarRaw(s, f, name, fresh);
+        return fresh;
+    }
+
+    // Intermediate chain step var[k1][k2]...: the child container
+    // under key, vivifying a fresh mapping when the slot is unset
+    // or scalar (an existing array/mapping child is kept, so
+    // .@m["a"] = {1,2}; .@m["a"][0] = 9; works as written).
+    static LpcValue EnsureChild(LpcValue container, LpcValue key,
+        string varName, int line)
+    {
+        var child = IndexRead(container, key, line);
+        if (child is LpcMapping or LpcArray) return child;
+        var fresh = new LpcMapping();
+        StoreInto(container, key, fresh, varName, line);
+        return fresh;
+    }
+
     static bool Truthy(LpcValue v) => v switch
     {
         LpcInt i => i.Value != 0,
         LpcFloat fl => fl.Value != 0.0,
         LpcString str => str.Length > 0,
+        // LPC shape: an empty mapping/array is false
+        LpcMapping map => map.Count > 0,
+        LpcArray arr => arr.Items.Length > 0,
         LpcUndefined => false,
         _ => true,
     };
@@ -692,6 +787,12 @@ public static class ScriptEfuns
         switch (op)
         {
             case "+":
+                // LPC shape: mapping union (right wins, operands
+                // unmutated) and array concatenation
+                if (a is LpcMapping ma && b is LpcMapping mb)
+                    return LpcMapping.Union(ma.Copy(), mb);
+                if (a is LpcArray aa && b is LpcArray ab)
+                    return new LpcArray(aa.Items.Concat(ab.Items).ToArray());
                 if (a is LpcString || b is LpcString)
                     return new LpcString(Values.ToText(a) + Values.ToText(b));
                 return Arith(op, a, b, line);
@@ -718,6 +819,10 @@ public static class ScriptEfuns
 
     static bool ValuesEqual(LpcValue a, LpcValue b)
     {
+        // aggregates compare as LPC == does (identity, with the
+        // shared empty mapping/array equal to itself-shaped empty)
+        if (a is LpcMapping or LpcArray || b is LpcMapping or LpcArray)
+            return Values.EqualOperator(a, b);
         if (a is LpcString || b is LpcString)
             return Values.ToText(a) == Values.ToText(b);
         return Num(a) == Num(b);
@@ -901,32 +1006,91 @@ public static class ScriptEfuns
                     }
                     case Op.LoadIndex:
                     {
-                        int idx = (int)Num(Pop(s));
+                        var key = Pop(s);
                         var target = Pop(s);
-                        s.Stack.Add(IndexRead(target, idx, ins.Line));
+                        s.Stack.Add(IndexRead(target, key, ins.Line));
                         break;
                     }
-                    case Op.StoreIndex:
+                    case Op.MakeMapping:
+                    {
+                        int pairs = (int)ins.Arg;
+                        var vals = PopArgs(s, pairs * 2);
+                        var map = new LpcMapping();
+                        for (int i = 0; i < pairs; i++)
+                            map[vals[i * 2]] = vals[i * 2 + 1];
+                        s.Stack.Add(map);
+                        break;
+                    }
+                    case Op.StoreVarKey:
                     {
                         var v = Pop(s);
-                        int idx = (int)Num(Pop(s));
+                        var key = Pop(s);
                         string name = (string)ins.Arg;
-                        if (idx < 0) throw new ScriptError("negative array index", ins.Line);
-                        var arr = EnsureArray(s, f, name, idx + 1);
-                        arr.Items[idx] = CoerceFor(name, v);
-                        s.Stack.Add(arr.Items[idx]);
+                        var container = EnsureVarContainer(s, f, name, key);
+                        s.Stack.Add(StoreInto(container, key, v, name, ins.Line));
                         break;
                     }
-                    case Op.IncIndex:
+                    case Op.EnsureVarKey:
+                    {
+                        var key = Pop(s);
+                        string name = (string)ins.Arg;
+                        var container = EnsureVarContainer(s, f, name, key);
+                        s.Stack.Add(EnsureChild(container, key, name, ins.Line));
+                        break;
+                    }
+                    case Op.EnsureKey:
+                    {
+                        var key = Pop(s);
+                        var container = Pop(s);
+                        s.Stack.Add(EnsureChild(container, key, null, ins.Line));
+                        break;
+                    }
+                    case Op.StoreKey:
+                    {
+                        var v = Pop(s);
+                        var key = Pop(s);
+                        var container = Pop(s);
+                        s.Stack.Add(StoreInto(container, key, v, null, ins.Line));
+                        break;
+                    }
+                    case Op.IncVarKey:
                     {
                         // Arg = (name, delta, pre)
                         var (name, delta, pre) = ((string, long, bool))ins.Arg;
-                        int idx = (int)Num(Pop(s));
-                        if (idx < 0) throw new ScriptError("negative array index", ins.Line);
-                        var arr = EnsureArray(s, f, name, idx + 1);
-                        long old = (long)Num(arr.Items[idx]);
-                        arr.Items[idx] = new LpcInt(old + delta);
+                        var key = Pop(s);
+                        var container = EnsureVarContainer(s, f, name, key);
+                        long old = (long)Num(IndexRead(container, key, ins.Line));
+                        StoreInto(container, key, new LpcInt(old + delta),
+                            name, ins.Line);
                         s.Stack.Add(new LpcInt(pre ? old + delta : old));
+                        break;
+                    }
+                    case Op.IncKey:
+                    {
+                        // Arg = (delta, pre)
+                        var (delta, pre) = ((long, bool))ins.Arg;
+                        var key = Pop(s);
+                        var container = Pop(s);
+                        long old = (long)Num(IndexRead(container, key, ins.Line));
+                        StoreInto(container, key, new LpcInt(old + delta),
+                            null, ins.Line);
+                        s.Stack.Add(new LpcInt(pre ? old + delta : old));
+                        break;
+                    }
+                    case Op.MapKeys:
+                    {
+                        var v = Pop(s);
+                        s.Stack.Add(v is LpcMapping map
+                            ? new LpcArray(map.Keys().ToArray())
+                            : LpcArray.Empty);
+                        break;
+                    }
+                    case Op.MapDelete:
+                    {
+                        var key = Pop(s);
+                        var v = Pop(s);
+                        s.Stack.Add(new LpcInt(
+                            v is LpcMapping map && map.Remove(key) ? 1 : 0));
                         break;
                     }
                     case Op.Pop: Pop(s); break;
@@ -1132,8 +1296,15 @@ public static class ScriptEfuns
                     }
                     case Op.ArraySize:
                     {
+                        // getarraysize / getmapsize share this op:
+                        // element count for either container shape
                         var v = Pop(s);
-                        s.Stack.Add(new LpcInt(v is LpcArray arr ? arr.Items.Length : 0));
+                        s.Stack.Add(new LpcInt(v switch
+                        {
+                            LpcArray arr => arr.Items.Length,
+                            LpcMapping map => map.Count,
+                            _ => 0,
+                        }));
                         break;
                     }
                     case Op.SetArray:
@@ -1248,7 +1419,7 @@ public static class ScriptEfuns
     {
         var (baseName, idx) = SplitDName(name);
         if (idx < 0) return GetVar(s, f, name);
-        return IndexRead(GetVar(s, f, baseName), idx, 0);
+        return IndexRead(GetVar(s, f, baseName), new LpcInt(idx), 0);
     }
     static void SetDVar(Session s, Frame f, string name, LpcValue v)
     {
@@ -1262,6 +1433,12 @@ public static class ScriptEfuns
             for (int i = 0; i < ((LpcArray)v).Items.Length; i++)
                 arr.Items[idx + i] =
                     CoerceFor(baseName, ((LpcArray)v).Items[i]);
+            return;
+        }
+        // a mapping variable keeps its shape under setd("x[1]", v)
+        if (GetVar(s, f, baseName) is LpcMapping map)
+        {
+            map[new LpcInt(idx)] = v;
             return;
         }
         var a = EnsureArray(s, f, baseName, idx + 1);
@@ -1283,20 +1460,12 @@ public static class ScriptEfuns
         return args;
     }
 
-    static LpcValue IndexRead(LpcValue target, int idx, int line)
-    {
-        if (target is LpcArray arr)
-            return idx >= 0 && idx < arr.Items.Length ? arr.Items[idx] : LpcValue.Zero;
-        if (target is LpcString str)
-            return idx >= 0 && idx < str.Length
-                ? new LpcString(new[] { str.Bytes[idx] }) : new LpcString("");
-        return LpcValue.Zero;
-    }
-
     // ---------- program / bytecode ----------
     enum Op
     {
-        Const, LoadVar, StoreVar, LoadIndex, StoreIndex, IncIndex,
+        Const, LoadVar, StoreVar, LoadIndex,
+        MakeMapping, StoreVarKey, EnsureVarKey, EnsureKey, StoreKey,
+        IncVarKey, IncKey, MapKeys, MapDelete,
         Pop, Dup, Binary, Unary, Jump, JumpIfFalse, JumpIfTrue,
         Call, Menu, Input, CallSub, CallFunc, Return,
         GetArg, GetArgCount, SetArg, ArraySize,
@@ -1961,6 +2130,28 @@ public static class ScriptEfuns
                 return new Node("const", line) { Value = Next().Value };
             if (Cur.Kind == TokKind.Str)
                 return new Node("const", line) { Value = new LpcString(Next().Text) };
+            if (IsSym("(") && Peek().Kind == TokKind.Sym && Peek().Text == "[")
+            {
+                // mapping literal, LPC shape: ([ key: value, ... ])
+                // (empty: ([])). Keys/values are expressions; a
+                // ternary key needs its own parentheses.
+                Next(); Next();
+                var node = new Node("maplit", line);
+                if (!IsSym("]"))
+                {
+                    while (true)
+                    {
+                        node.Kids.Add(ParseExpr());   // key
+                        ExpectSym(":");
+                        node.Kids.Add(ParseExpr());   // value
+                        if (!EatSym(",")) break;
+                        if (IsSym("]")) break;        // trailing comma
+                    }
+                }
+                ExpectSym("]");
+                ExpectSym(")");
+                return node;
+            }
             if (EatSym("("))
             {
                 var e = ParseExpr();
@@ -2024,9 +2215,21 @@ public static class ScriptEfuns
                             return node;
                         }
                         case "getargcount": return new Node("getargcount", line);
-                        case "getarraysize":
+                        case "getarraysize": case "getmapsize":
                         {
                             var node = new Node("arraysize", line);
+                            node.Kids.AddRange(args);
+                            return node;
+                        }
+                        case "mapkeys":
+                        {
+                            var node = new Node("mapkeys", line);
+                            node.Kids.AddRange(args);
+                            return node;
+                        }
+                        case "mapdelete":
+                        {
+                            var node = new Node("mapdelete", line);
                             node.Kids.AddRange(args);
                             return node;
                         }
@@ -2284,6 +2487,40 @@ public static class ScriptEfuns
             return (target.Kids[0].Text, target.Kids[1]);
         }
 
+        // Index chain target var[k1][k2]... -> (varName, key nodes).
+        // The root must be a plain variable (mapping/array values
+        // are reference types, so chain writes land in the store).
+        static (string, List<Node>) FlattenTarget(Node target)
+        {
+            var keys = new List<Node>();
+            var cur = target;
+            while (cur.Kind == "index")
+            {
+                keys.Add(cur.Kids[1]);
+                cur = cur.Kids[0];
+            }
+            if (cur.Kind != "var")
+                throw new ScriptError(
+                    "only variable mappings/arrays are assignable", target.Line);
+            keys.Reverse();
+            return (cur.Text, keys);
+        }
+
+        // Emit the container chain for keys[0..^2] so the final
+        // StoreKey/IncKey has its container on the stack. Caller
+        // then emits the final key expression. Single-key targets
+        // use the StoreVarKey/IncVarKey forms instead (no chain).
+        void EmitContainerChain(string name, List<Node> keys, int line)
+        {
+            EmitExpr(keys[0]);
+            Emit(Op.EnsureVarKey, name, line);
+            for (int i = 1; i < keys.Count - 1; i++)
+            {
+                EmitExpr(keys[i]);
+                Emit(Op.EnsureKey, null, line);
+            }
+        }
+
         static int ConstIndex(Node idxNode, int dflt)
         {
             if (idxNode == null) return dflt;
@@ -2317,6 +2554,22 @@ public static class ScriptEfuns
                     Emit(Op.LoadVar, tmp, n.Line);
                     break;
                 }
+                case "maplit":
+                    foreach (var k in n.Kids) EmitExpr(k);
+                    Emit(Op.MakeMapping, n.Kids.Count / 2, n.Line);
+                    break;
+                case "mapkeys":
+                    if (n.Kids.Count > 0) EmitExpr(n.Kids[0]);
+                    else Emit(Op.Const, LpcValue.Zero, n.Line);
+                    Emit(Op.MapKeys, null, n.Line);
+                    break;
+                case "mapdelete":
+                    if (n.Kids.Count > 0) EmitExpr(n.Kids[0]);
+                    else Emit(Op.Const, LpcValue.Zero, n.Line);
+                    if (n.Kids.Count > 1) EmitExpr(n.Kids[1]);
+                    else Emit(Op.Const, LpcValue.Zero, n.Line);
+                    Emit(Op.MapDelete, null, n.Line);
+                    break;
                 case "assign":
                 {
                     // reference-call target: set getvariableofnpc(.v,"n"), x
@@ -2374,7 +2627,13 @@ public static class ScriptEfuns
                         EmitExpr(node);
                         break;
                     }
-                    var (name, idxNode) = TargetParts(n.Kids[0]);
+                    if (n.Kids[0].Kind == "var" && n.Text == "=")
+                    {
+                        EmitExpr(n.Kids[1]);
+                        Emit(Op.StoreVar, n.Kids[0].Text, n.Line);
+                        break;
+                    }
+                    var (name, keys) = FlattenTarget(n.Kids[0]);
                     if (n.Text != "=")
                     {
                         // compound: load current, binary, store
@@ -2384,17 +2643,28 @@ public static class ScriptEfuns
                         Emit(Op.Binary, bop, n.Line);
                     }
                     else EmitExpr(n.Kids[1]);
-                    if (idxNode == null) Emit(Op.StoreVar, name, n.Line);
+                    if (keys.Count == 0) Emit(Op.StoreVar, name, n.Line);
                     else
                     {
-                        // stack: value; need index under value:
-                        // reorder by storing value in a scope temp
+                        // stack: value; container/key must sit under
+                        // it: park the value in a scope temp first
+                        // (key expressions re-evaluate, as before)
                         string tmp = ".@__assign" + Here;
                         Emit(Op.StoreVar, tmp, n.Line);
                         Emit(Op.Pop, null, n.Line);
-                        EmitExpr(idxNode);
-                        Emit(Op.LoadVar, tmp, n.Line);
-                        Emit(Op.StoreIndex, name, n.Line);
+                        if (keys.Count == 1)
+                        {
+                            EmitExpr(keys[0]);
+                            Emit(Op.LoadVar, tmp, n.Line);
+                            Emit(Op.StoreVarKey, name, n.Line);
+                        }
+                        else
+                        {
+                            EmitContainerChain(name, keys, n.Line);
+                            EmitExpr(keys[^1]);
+                            Emit(Op.LoadVar, tmp, n.Line);
+                            Emit(Op.StoreKey, null, n.Line);
+                        }
                     }
                     break;
                 }
@@ -2402,8 +2672,8 @@ public static class ScriptEfuns
                 {
                     long delta = n.Text == "++" ? 1 : -1;
                     bool pre = n.Kind == "preinc";
-                    var (name, idxNode) = TargetParts(n.Kids[0]);
-                    if (idxNode == null)
+                    var (name, keys) = FlattenTarget(n.Kids[0]);
+                    if (keys.Count == 0)
                     {
                         Emit(Op.LoadVar, name, n.Line);
                         if (!pre) Emit(Op.Dup, null, n.Line);
@@ -2412,10 +2682,16 @@ public static class ScriptEfuns
                         Emit(Op.StoreVar, name, n.Line);
                         if (!pre) Emit(Op.Pop, null, n.Line);
                     }
+                    else if (keys.Count == 1)
+                    {
+                        EmitExpr(keys[0]);
+                        Emit(Op.IncVarKey, (name, delta, pre), n.Line);
+                    }
                     else
                     {
-                        EmitExpr(idxNode);
-                        Emit(Op.IncIndex, (name, delta, pre), n.Line);
+                        EmitContainerChain(name, keys, n.Line);
+                        EmitExpr(keys[^1]);
+                        Emit(Op.IncKey, (delta, pre), n.Line);
                     }
                     break;
                 }
@@ -2482,8 +2758,14 @@ public static class ScriptEfuns
                         if (k.Kind == "var")
                             descriptors[i] = (k.Text, false);
                         else if (k.Kind == "index" &&
-                                 k.Kids[0].Kind == "var")
+                                 k.Kids[0].Kind == "var" &&
+                                 !(k.Kids[1].Kind == "const" &&
+                                   k.Kids[1].Value is LpcString) &&
+                                 k.Kids[1].Kind is not ("maplit" or "arraylit"))
                         {
+                            // refs write-back carries a numeric
+                            // index only; a mapping entry argument
+                            // (string key) passes by value
                             descriptors[i] = (k.Kids[0].Text, true);
                             EmitExpr(k.Kids[1]);
                         }
