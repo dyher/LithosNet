@@ -101,18 +101,21 @@ public sealed partial class EventLoop
     public void Post(Action action) => _immediate.Add(action);
 
     /// <summary>Run one iteration: immediate events, due call_outs, heart_beat, resets.</summary>
-    public void RunOnce()
+    public int RunOnce()
     {
+        int pollEvents = 0;
         // Profiler 量測點（LoopProfiler）：每階段兩次 timestamp，
         // 可由 LPC mmorpg_profile_set_enabled(0) 關閉。
         long tickStart = LoopProfiler.Start();
+        long tickWallStart = NowMillis;
         long pollStart = LoopProfiler.Start();
+        HealthMonitor.SetPhase("poll");
         if (Interp != null)
         {
             Interp.CheckAdoptedPending();
             Interp.SettlePendingYields();
             Efuns.SocketEfuns.Poll(Interp);
-            Efuns.TransportEfuns.Poll(Interp);
+            pollEvents = Efuns.TransportEfuns.Poll(Interp);
             // MMORPG ticks + worker-job completions are event-loop
             // citizens (ManaServ-style: one loop, timers and I/O in the
             // same turn, no extra threads touching LPC state).
@@ -125,6 +128,8 @@ public sealed partial class EventLoop
         foreach (var action in pending) { if (Interp != null) Interp.EvalCost = 0; action(); }
         LoopProfiler.Record("poll", pollStart);
 
+        long pollMs = NowMillis - tickWallStart;
+        HealthMonitor.SetPhase("callout", "due=" + _callOuts.Count(co => !co.Removed && co.DueMillis <= NowMillis));
         long calloutStart = LoopProfiler.Start();
         long now = NowMillis;
         CallOut[] due = _callOuts.Where(co => !co.Removed && co.DueMillis <= now).ToArray();
@@ -149,6 +154,7 @@ public sealed partial class EventLoop
         if (now - _lastHeartBeat >= Config.HeartBeatInterval * 1000L)
         {
             _lastHeartBeat = now;
+            HealthMonitor.SetPhase("heartbeat");
             long hbStart = LoopProfiler.Start();
             RunHeartBeat();
             LoopProfiler.Record("heartbeat", hbStart);
@@ -158,13 +164,22 @@ public sealed partial class EventLoop
         // per connection.
         if (Interp != null)
         {
+            HealthMonitor.SetPhase("flush");
             long flushStart = LoopProfiler.Start();
             Efuns.TransportEfuns.FlushAll(Interp);
             LoopProfiler.Record("flush", flushStart);
         }
         LoopProfiler.Record("tick", tickStart);
+        long tickMs = NowMillis - tickWallStart;
+        if (tickMs >= 1000)
+            Log("[health] slow tick " + tickMs + "ms poll=" + pollMs
+                + "ms phase=" + HealthMonitor.CurrentPhase
+                + (HealthMonitor.PhaseDetail.Length > 0
+                    ? " detail=" + HealthMonitor.PhaseDetail : ""));
+        HealthMonitor.SetPhase("idle");
         HealthMonitor.Beat();
         if (ShutdownRequested) Running = false;
+        return pollEvents;
     }
 
     void RunHeartBeat()
@@ -181,8 +196,12 @@ public sealed partial class EventLoop
     {
         while (Running)
         {
-            RunOnce();
-            if (Running) Thread.Sleep(idleSleepMillis);
+            // v21: 有事件只睡 1ms（Windows/PocketNT 睡眠粒度
+            // 約 15ms，固定 20ms 會變成移動 ack 抖動/爆衝），
+            // 完全閒置才睡 idleSleepMillis 省 CPU。
+            int events = RunOnce();
+            if (Running)
+                Thread.Sleep(events > 0 ? 1 : idleSleepMillis);
         }
     }
 }

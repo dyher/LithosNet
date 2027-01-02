@@ -22,6 +22,9 @@ public static class HealthMonitor
     public static int Strikes;
     public static bool ShutdownBarrierTripped;
     public static string State = "booting";
+    public static string CurrentPhase = "boot";
+    public static string PhaseDetail = "";
+    public static long PhaseStartMillis = Environment.TickCount64;
     public static Dictionary<string, string> SelfCheck = new();
 
     static bool _inSoftStall;
@@ -34,10 +37,19 @@ public static class HealthMonitor
         ProbeCount = 0; SoftStalls = 0; Strikes = 0;
         ShutdownBarrierTripped = false; _inSoftStall = false;
         State = "booting"; SelfCheck = new Dictionary<string, string>();
+        CurrentPhase = "boot"; PhaseDetail = ""; PhaseStartMillis = BootMillis;
     }
 
     /// <summary>主迴圈心跳：每圈呼叫，成本一次時間戳寫入。</summary>
     public static void Beat() => LastLoopMillis = Environment.TickCount64;
+
+    /// <summary>記錄主迴圈目前階段，供探針在軟故障時印出卡點。
+    /// 跨執行緒無法安全抓主執行緒堆疊，階段+明細是可攜的等價證據。</summary>
+    public static void SetPhase(string phase, string detail = "")
+    {
+        CurrentPhase = phase; PhaseDetail = detail ?? "";
+        PhaseStartMillis = Environment.TickCount64;
+    }
 
     public static long LoopAgeMillis => Math.Max(0, Environment.TickCount64 - LastLoopMillis);
     public static long UptimeSeconds => Math.Max(0, (Environment.TickCount64 - BootMillis) / 1000);
@@ -89,8 +101,12 @@ public static class HealthMonitor
                     if (!_inSoftStall)
                     {
                         _inSoftStall = true; SoftStalls++;
+                        long phaseAge = Math.Max(0,
+                            (Environment.TickCount64 - PhaseStartMillis) / 1000);
                         log("[health] 軟故障：主迴圈 " + ageSec + " 秒無心跳（探針間隔 "
-                            + interval + " 秒）");
+                            + interval + " 秒）phase=" + CurrentPhase
+                            + " phase_age=" + phaseAge + "s"
+                            + (PhaseDetail.Length > 0 ? " detail=" + PhaseDetail : ""));
                     }
                 }
                 else _inSoftStall = false;

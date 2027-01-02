@@ -372,15 +372,24 @@ public sealed class InteractiveSession
         return ms.ToArray();
     }
 
-    void RawSocketSend(byte[] bytes)
+    void RawSocketSend(byte[] bytes) => RawSocketSend(bytes, bytes.Length);
+
+    void RawSocketSend(byte[] bytes, int count)
     {
         lock (_writeLock)
         {
             try
             {
                 int sent = 0;
-                while (sent < bytes.Length)
-                    sent += Socket.Send(bytes, sent, bytes.Length - sent, SocketFlags.None);
+                while (sent < count)
+                {
+                    try { sent += Socket.Send(bytes, sent, count - sent, SocketFlags.None); }
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+                    {
+                        if (!Socket.Poll(30_000_000, SelectMode.SelectWrite))
+                            throw new TimeoutException("http send timeout");
+                    }
+                }
             }
             catch (Exception) { Closed = true; }
         }
@@ -408,6 +417,7 @@ public sealed class InteractiveSession
             string path = parts.Length > 1 ? parts[1] : "/";
             string key = null;
             string protocol = null;
+            string rangeHeader = null;
             foreach (var line in lines.Skip(1))
             {
                 int colon = line.IndexOf(':');
@@ -415,6 +425,8 @@ public sealed class InteractiveSession
                 string name = line[..colon].Trim();
                 if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
                     key = line[(colon + 1)..].Trim();
+                else if (name.Equals("Range", StringComparison.OrdinalIgnoreCase))
+                    rangeHeader = line[(colon + 1)..].Trim();
                 else if (name.Equals("Sec-WebSocket-Protocol", StringComparison.OrdinalIgnoreCase))
                 {
                     // 客戶端有要求子協定（如 FluffOS 慣例的 binary）時，
@@ -427,7 +439,7 @@ public sealed class InteractiveSession
             }
             if (key == null)
             {
-                ServeHttp(method, path);
+                ServeHttp(method, path, rangeHeader);
                 Closed = true;
                 try { Socket?.Close(); } catch { }
                 return;
@@ -507,7 +519,7 @@ public sealed class InteractiveSession
         }
     }
 
-    void ServeHttp(string method, string rawPath)
+    void ServeHttp(string method, string rawPath, string rangeHeader = null)
     {
         if ((method != "GET" && method != "HEAD") || string.IsNullOrEmpty(HttpRoot))
         {
@@ -515,12 +527,25 @@ public sealed class InteractiveSession
                 "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             return;
         }
+        string query = "";
         int q = rawPath.IndexOf('?');
-        if (q >= 0) rawPath = rawPath[..q];
+        if (q >= 0) { query = rawPath[q..]; rawPath = rawPath[..q]; }
         string rel = Uri.UnescapeDataString(rawPath).TrimStart('/');
-        if (rel.Length == 0 || rel.EndsWith("/")) rel += "index.html";
         string root = System.IO.Path.GetFullPath(HttpRoot);
         string full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, rel));
+        // Directory without trailing slash -> 301 (relative URLs in the
+        // page would otherwise resolve against the parent directory).
+        if (rel.Length > 0 && !rel.EndsWith("/") &&
+            System.IO.Directory.Exists(full) &&
+            full.StartsWith(root + System.IO.Path.DirectorySeparatorChar))
+        {
+            RawSocketSend(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: " + rawPath + "/" + query +
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            return;
+        }
+        if (rel.Length == 0 || rel.EndsWith("/")) rel += "index.html";
+        full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, rel));
         if (!full.StartsWith(root + System.IO.Path.DirectorySeparatorChar) ||
             !System.IO.File.Exists(full))
         {
@@ -531,7 +556,9 @@ public sealed class InteractiveSession
             if (method == "GET") RawSocketSend(body);
             return;
         }
-        byte[] data = System.IO.File.ReadAllBytes(full);
+        long fileLength;
+        try { fileLength = new System.IO.FileInfo(full).Length; }
+        catch (Exception) { Closed = true; return; }
         string mime = System.IO.Path.GetExtension(full).ToLowerInvariant() switch
         {
             ".html" => "text/html; charset=utf-8",
@@ -555,11 +582,64 @@ public sealed class InteractiveSession
             ".ttf" => "font/ttf",
             _ => "application/octet-stream",
         };
-        RawSocketSend(Encoding.ASCII.GetBytes(
-            "HTTP/1.1 200 OK\r\nContent-Type: " + mime +
-            "\r\nContent-Length: " + data.Length +
-            "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"));
-        if (method == "GET") RawSocketSend(data);
+        long rangeStart = 0, rangeEnd = fileLength - 1;
+        bool hasRange = false;
+        if (!string.IsNullOrWhiteSpace(rangeHeader) &&
+            rangeHeader.Trim().StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        {
+            hasRange = true;
+            string spec = rangeHeader.Trim()[6..].Split(',')[0].Trim();
+            int dash = spec.IndexOf('-');
+            if (dash < 0) rangeStart = fileLength;
+            else
+            {
+                string a = spec[..dash].Trim(), b = spec[(dash + 1)..].Trim();
+                if (a.Length == 0)
+                {
+                    if (!long.TryParse(b, out long suffix) || suffix <= 0) rangeStart = fileLength;
+                    else rangeStart = Math.Max(0, fileLength - suffix);
+                }
+                else if (!long.TryParse(a, out rangeStart) || rangeStart < 0) rangeStart = fileLength;
+                else if (b.Length > 0 && (!long.TryParse(b, out rangeEnd) || rangeEnd < rangeStart)) rangeStart = fileLength;
+            }
+            if (rangeEnd >= fileLength) rangeEnd = fileLength - 1;
+        }
+        if (hasRange && (fileLength == 0 || rangeStart >= fileLength))
+        {
+            RawSocketSend(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + fileLength +
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            return;
+        }
+        long sendLength = hasRange ? rangeEnd - rangeStart + 1 : fileLength;
+        try
+        {
+            RawSocketSend(Encoding.ASCII.GetBytes(
+                (hasRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                "Content-Type: " + mime +
+                "\r\nContent-Length: " + sendLength +
+                "\r\nAccept-Ranges: bytes" +
+                (hasRange ? "\r\nContent-Range: bytes " + rangeStart + "-" + rangeEnd + "/" + fileLength : "") +
+                "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"));
+            if (method == "GET" && sendLength > 0)
+            {
+                // 串流分塊：GRF 可超過 2GB，不整檔進記憶體，例外只斷連線
+                using var fs = new System.IO.FileStream(full, System.IO.FileMode.Open,
+                    System.IO.FileAccess.Read, System.IO.FileShare.Read, 65536,
+                    System.IO.FileOptions.SequentialScan);
+                if (rangeStart > 0) fs.Seek(rangeStart, System.IO.SeekOrigin.Begin);
+                var buf = new byte[65536];
+                long remaining = sendLength;
+                while (remaining > 0 && !Closed)
+                {
+                    int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                    if (n <= 0) break;
+                    RawSocketSend(buf, n);
+                    remaining -= n;
+                }
+            }
+        }
+        catch (Exception) { Closed = true; }
     }
 
     public void Close()

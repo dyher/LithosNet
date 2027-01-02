@@ -405,9 +405,12 @@ public sealed class MudDriver
                 DrainCommands(session);
                 if (session.Closed) RemoveSession(session);
             }
-            Loop.RunOnce();
+            int loopEvents = Loop.RunOnce();
             if (Loop.ShutdownRequested) { ShutDown = true; ShutdownCode = Loop.ShutdownCode; break; }
-            Thread.Sleep(10);
+            // v21: 固定 Sleep(10) 在 Windows/PocketNT 粒度下
+            // 變 15-25ms 抖動，移動 ack 頓挫後爆衝；有事件
+            // 睡 1ms、閒置睡 5ms。
+            Thread.Sleep(loopEvents > 0 ? 1 : 5);
         }
         foreach (var (listener, _, _) in listeners) listener.Stop();
         // 安全停機屏障：先給 master 存檔機會（shutdown apply，

@@ -64,7 +64,13 @@ public static class ProtocolEfuns
         public bool LenVariableOnly;
         // prefix_bytes: raw bytes skipped once at stream start (some
         // games send an account id before the first packet).
+        // prefix_auto: the prefix is optional -- if the stream starts
+        // with a known cmd (plain, unobfuscated), nothing is skipped;
+        // otherwise prefix_bytes are skipped. RO char/map: the real
+        // client sends a 4-byte account id first, roBrowser sends
+        // CH_ENTER/CZ_ENTER directly; both shapes must be accepted.
         public int PrefixBytes;
+        public bool PrefixAuto;
         // Legacy framing variants (early-2000s MMORPGs): the length
         // field may be stored bitwise-inverted (len_invert), the
         // header may carry a per-packet random seed byte feeding the
@@ -168,9 +174,46 @@ public static class ProtocolEfuns
             }
             if (s.PrefixRemaining > 0)
             {
-                int skip = Math.Min(s.PrefixRemaining, s.Buffer.Count);
-                s.Buffer.RemoveRange(0, skip);
-                s.PrefixRemaining -= skip;
+                if (s.Proto.PrefixAuto && s.Proto.CryptoIn.Count == 0 &&
+                    !s.Proto.CmdInPayload)
+                {
+                    // Decide optional prefix by peeking the first cmd:
+                    // known cmd at offset 0 means no prefix was sent.
+                    // Wait for enough bytes to tell (prefix + cmd),
+                    // unless the head cmd is unknown -- then the head
+                    // bytes can only be the prefix itself.
+                    int cmdEnd = s.Proto.CmdOffset + s.Proto.CmdSize;
+                    if (s.Buffer.Count < cmdEnd)
+                        return new LpcArray(Array.Empty<LpcValue>());
+                    long headCmd = (long)ReadUInt(
+                        s.Buffer.Skip(s.Proto.CmdOffset)
+                            .Take(s.Proto.CmdSize).ToArray(),
+                        0, s.Proto.CmdSize, s.Proto.BigEndian);
+                    if (s.Proto.Packets.ContainsKey(headCmd))
+                    {
+                        if (s.Buffer.Count <
+                            s.PrefixRemaining + cmdEnd)
+                        {
+                            // Could still be a fragmented first packet
+                            // (no prefix) -- wait for more bytes rather
+                            // than eating its head. A complete fixed
+                            // packet is decidable right away.
+                            var def = s.Proto.Packets[headCmd];
+                            if (def.Len <= 0 ||
+                                s.Buffer.Count < def.Len)
+                                return new LpcArray(
+                                    Array.Empty<LpcValue>());
+                        }
+                        s.PrefixRemaining = 0;
+                    }
+                }
+                if (s.PrefixRemaining > 0)
+                {
+                    int skip = Math.Min(s.PrefixRemaining,
+                                        s.Buffer.Count);
+                    s.Buffer.RemoveRange(0, skip);
+                    s.PrefixRemaining -= skip;
+                }
             }
             var packets = new List<LpcValue>();
             while (true)
@@ -305,6 +348,46 @@ public static class ProtocolEfuns
         uint v = step.Seed;
         for (int k = 0; k < step.PreAdvance; k++) v = unchecked(v * step.Mul + step.Inc);
         return v;
+    }
+
+    // Pending head packet for desync diagnostics: bytes buffered,
+    // head cmd (logical, -1 when undecidable), expected total
+    // length (-1 when not yet readable), and whether the head cmd
+    // is in the packet table. An unknown fixed-length packet is
+    // framed by its payload bytes as a length field, so the stream
+    // silently waits for bytes that never complete a packet --
+    // this makes that state visible instead of a silent stall
+    // (2027-01-02 RO v13: load-end then unknown 0x08c9/0x0447
+    // swallowed every following tick/move).
+    public static (int Buffered, long HeadCmd, long Expected, bool Known)
+        SessionPending(int id)
+    {
+        var s = GetSession(new LpcInt(id));
+        lock (Lock)
+        {
+            var p = s.Proto;
+            int buffered = s.Buffer.Count;
+            if (buffered == 0 || s.PrefixRemaining > 0 ||
+                p.CmdInPayload || p.Scope == "packet")
+                return (buffered, -1, -1, true);
+            int cmdEnd = p.CmdOffset + p.CmdSize;
+            if (buffered < cmdEnd) return (buffered, -1, -1, true);
+            long wireCmd = (long)ReadUInt(
+                s.Buffer.Skip(p.CmdOffset).Take(p.CmdSize).ToArray(),
+                0, p.CmdSize, p.BigEndian);
+            long cmd = PeekLogicalCmd(p, p.CryptoIn, s.InState, wireCmd);
+            p.Packets.TryGetValue(cmd, out var def);
+            long expected = -1;
+            if (def != null && def.Len >= 0) expected = def.Len;
+            else if (p.LenOffset >= 0 &&
+                     buffered >= p.LenOffset + p.LenSize)
+            {
+                var head = s.Buffer.Take(p.LenOffset + p.LenSize)
+                    .ToArray();
+                expected = ReadLenField(p, head);
+            }
+            return (buffered, cmd, expected, def != null);
+        }
     }
 
     public static LpcMapping SessionInfo(int id)
@@ -531,6 +614,7 @@ public static class ProtocolEfuns
         p.Unknown = GetStr(cfg, "unknown", "raw").ToLowerInvariant();
         p.LenVariableOnly = GetInt(cfg, "len_variable_only", 0) != 0;
         p.PrefixBytes = (int)GetInt(cfg, "prefix_bytes", 0);
+        p.PrefixAuto = GetInt(cfg, "prefix_auto", 0) != 0;
         p.LenInvert = GetInt(cfg, "len_invert", 0) != 0;
         p.SeedOffset = (int)GetInt(cfg, "seed_offset", -1);
         p.SeedInvert = GetInt(cfg, "seed_invert", 0) != 0;
@@ -731,19 +815,33 @@ public static class ProtocolEfuns
                 }
                 else if (t == "pos3" || t == "pos6")
                 {
-                    // Packed coordinates (10-bit x, 10-bit y, 4-bit dir
-                    // per 3 bytes; pos6 is src+dst for movement).
+                    // Packed coordinates. pos3: 10-bit x, 10-bit y,
+                    // 4-bit dir in 3 bytes. pos6 is NOT two pos3:
+                    // it is the RO WBUFPOS2 src+dst packing
+                    // (x/y/dx/dy 10 bits each + subcell nibbles),
+                    // matching roBrowser readPos2. The old
+                    // two-pos3 form decoded dst as garbage on a
+                    // real client (move ack arrived, route failed).
                     var m = MapOf(v, "field " + fpath);
-                    void Pos(string xk, string yk, string dk)
+                    long x = GetInt(m, "x", 0), y = GetInt(m, "y", 0);
+                    if (t == "pos3")
                     {
-                        long x = GetInt(m, xk, 0), y = GetInt(m, yk, 0);
-                        long dir = dk == null ? 0 : GetInt(m, dk, 0);
+                        long dir = GetInt(m, "dir", 0);
                         outB.Add((byte)(x >> 2));
                         outB.Add((byte)(((x & 3) << 6) | ((y >> 4) & 0x3F)));
                         outB.Add((byte)(((y & 0xF) << 4) | (dir & 0xF)));
                     }
-                    if (t == "pos3") Pos("x", "y", "dir");
-                    else { Pos("x", "y", null); Pos("dx", "dy", null); }
+                    else
+                    {
+                        long dx = GetInt(m, "dx", 0), dy = GetInt(m, "dy", 0);
+                        long subx = GetInt(m, "subx", 8), suby = GetInt(m, "suby", 8);
+                        outB.Add((byte)(x >> 2));
+                        outB.Add((byte)(((x & 3) << 6) | ((y >> 4) & 0x3F)));
+                        outB.Add((byte)(((y & 0xF) << 4) | ((dx >> 6) & 0xF)));
+                        outB.Add((byte)(((dx & 0x3F) << 2) | ((dy >> 8) & 0x3)));
+                        outB.Add((byte)(dy & 0xFF));
+                        outB.Add((byte)(((subx & 0xF) << 4) | (suby & 0xF)));
+                    }
                 }
                 else if (t.StartsWith("s"))
                 {
@@ -889,9 +987,20 @@ public static class ProtocolEfuns
                     if (t == "pos3") m[new LpcString("dir")] = new LpcInt(dir);
                     else
                     {
-                        var (dx, dy, _) = Unpack(pos + 3);
+                        // WBUFPOS2 dst packing (see encode side):
+                        // dx spans byte2 low nibble + byte3 high
+                        // 6 bits, dy spans byte3 low 2 + byte4,
+                        // byte5 holds subcell nibbles.
+                        long dx = ((payload[pos + 3] & 0xFC) >> 2)
+                                  | ((payload[pos + 2] & 0xF) << 6);
+                        long dy = ((payload[pos + 3] & 0x3) << 8)
+                                  | payload[pos + 4];
                         m[new LpcString("dx")] = new LpcInt(dx);
                         m[new LpcString("dy")] = new LpcInt(dy);
+                        m[new LpcString("subx")] =
+                            new LpcInt(payload[pos + 5] >> 4);
+                        m[new LpcString("suby")] =
+                            new LpcInt(payload[pos + 5] & 0xF);
                     }
                     result[new LpcString(f.Name)] = m;
                     pos += n;
@@ -1545,47 +1654,10 @@ public static class ProtocolEfuns
         {
             lock (Lock) return new LpcInt(Sessions.Remove((int)Values.ToLong(a[0])) ? 1 : 0);
         });
+        // 共用 FeedSession：以前這裡複製了一份 feed 邏輯，
+        // prefix_auto 只改到 internal 路徑、efun 路徑沒跟上。
         t.Add("mmorpg_session_feed", (i, a) =>
-        {
-            var s = GetSession(a[0]);
-            var data = BytesOf(a[1]);
-            lock (Lock)
-            {
-                s.Buffer.AddRange(data);
-                s.BytesIn += data.Length;
-                s.LastActivityMs = NowMs();
-                if (s.Buffer.Count > s.Proto.MaxBuffer)
-                {
-                    s.Buffer.Clear();
-                    throw new LpcRuntimeException("mmorpg_session: input buffer overflow");
-                }
-                if (s.PrefixRemaining > 0)
-                {
-                    int skip = Math.Min(s.PrefixRemaining, s.Buffer.Count);
-                    s.Buffer.RemoveRange(0, skip);
-                    s.PrefixRemaining -= skip;
-                }
-                var packets = new List<LpcValue>();
-                while (true)
-                {
-                    var packet = TryDecodeOne(s.Proto, s.InState, s.Buffer);
-                    if (packet == null) break;
-                    if (packet.Count == 0) continue; // unknown cmd skipped
-                    if (s.Proto.MaxPacketsPerSec > 0)
-                    {
-                        long now = NowMs();
-                        while (s.RecentPackets.Count > 0 && s.RecentPackets.Peek() <= now - 1000)
-                            s.RecentPackets.Dequeue();
-                        s.RecentPackets.Enqueue(now);
-                        if (s.RecentPackets.Count > s.Proto.MaxPacketsPerSec)
-                            throw new LpcRuntimeException("mmorpg_session: packet rate limit exceeded");
-                    }
-                    s.PacketsIn++;
-                    packets.Add(packet);
-                }
-                return new LpcArray(packets.ToArray());
-            }
-        });
+            FeedSession((int)Values.ToLong(a[0]), BytesOf(a[1])));
         t.Add("mmorpg_session_encode", (i, a) =>
             new LpcBuffer(EncodeSession((int)Values.ToLong(a[0]),
                                         Values.ToLong(a[1]), a[2])));

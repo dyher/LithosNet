@@ -109,6 +109,21 @@ public static class TransportEfuns
         public string RateAction = "drop";
         public long DroppedPackets;
         public readonly Queue<long> PacketTimes = new();
+        // HTTP 非阻塞串流狀態：大檔（GRF >2GB）不可在主迴圈一次送完，
+        // 否則下載期間封包處理與心跳全停（2027-01-02 實機軟故障）。
+        public byte[] HttpHeader;
+        public int HttpHeaderOffset;
+        public FileStream HttpStream;
+        public long HttpRemaining;
+        public long HttpSent;
+        public long HttpTotal;
+        public string HttpPath = "";
+        public long HttpLastProgressMs;
+        // [pkt] waiting 診斷節流：unknown head 立即印、known
+        // head 卡滿 5 秒才印，正常分片不刷屏
+        public long LastPendingLogMs;
+        public long LastPendingHead = -1;
+        public long PendingSinceMs;
     }
 
     static readonly Dictionary<int, Listener> Listeners = new();
@@ -151,6 +166,8 @@ public static class TransportEfuns
     static void CloseSocket(Conn c)
     {
         c.Closed = true;
+        try { c.HttpStream?.Dispose(); } catch { }
+        c.HttpStream = null; c.HttpHeader = null; c.HttpRemaining = 0;
         try { c.Socket?.Shutdown(SocketShutdown.Both); } catch { }
         try { c.Socket?.Close(); } catch { }
     }
@@ -398,6 +415,14 @@ public static class TransportEfuns
         }
     }
 
+    // v13 診斷：NEOLITH_PACKET_LOG=1 時每封包印一行 [pkt] 到
+    // server 視窗（bat 預設開）。判讀分界：浮層有 send、server
+    // 無 [pkt] move = 封包沒到 server；有 [pkt] 無 [map] = handler
+    // 問題。protocol_error 不受開關控制，一律印（含 head cmd 與
+    // bytes 長度），不再只送 LPC on_error。
+    static bool PacketLog =>
+        Environment.GetEnvironmentVariable("NEOLITH_PACKET_LOG") == "1";
+
     static int DispatchBytes(Interpreter i, Conn c, Listener l, byte[] bytes)
     {
         int events = 0;
@@ -405,15 +430,69 @@ public static class TransportEfuns
         try { packets = ProtocolEfuns.FeedSession(c.SessionId, bytes); }
         catch (Exception e)
         {
+            int head = bytes.Length >= 2 ? bytes[0] | (bytes[1] << 8) : -1;
+            Console.WriteLine("[pkt] protocol_error conn=" + c.Id +
+                " kind=" + c.Kind + " bytes=" + bytes.Length +
+                " head=" + (head >= 0 ? "0x" + head.ToString("x") : "?") +
+                " err=" + e.Message);
             NotifyError(i, l, c, e.Message);
             Disconnect(i, c, "protocol_error");
             return 1;
         }
+        // 失同步可見性（v14）：本次 feed 沒解出任何封包、buffer
+        // 卻有殘bytes = head 封包不完整。正常分片下一包就補齊；
+        // 若 head 是封包表缺的固定長度封包，len 欄讀到 payload
+        // 垃圾值，串流會靜默吞掉後續所有封包（實機 load-end 後
+        // tick/move 全消失、連線卻活著）。head 變化或每 5 秒印
+        // 一行，截圖即能判讀，不再無痕。
+        if (PacketLog && packets.Items.Length == 0 && bytes.Length > 0)
+        {
+            var (buffered, headCmd, expected, known) =
+                ProtocolEfuns.SessionPending(c.SessionId);
+            long nowMs = NowMs();
+            if (headCmd != c.LastPendingHead)
+            {
+                c.LastPendingHead = headCmd;
+                c.PendingSinceMs = nowMs;
+                c.LastPendingLogMs = 0;
+            }
+            // unknown head 立即印（失同步形狀）；known head 只在
+            // 卡滿 5 秒未補齊時印，正常 TCP/WS 分片不刷屏。
+            bool stuck = headCmd >= 0 &&
+                (!known || nowMs - c.PendingSinceMs >= 5000);
+            if (buffered > 0 && stuck &&
+                nowMs - c.LastPendingLogMs >= 5000)
+            {
+                c.LastPendingLogMs = nowMs;
+                Console.WriteLine("[pkt] waiting conn=" + c.Id +
+                    " kind=" + c.Kind + " buffered=" + buffered +
+                    " head=" + (headCmd >= 0
+                        ? "0x" + headCmd.ToString("x") : "?") +
+                    " known=" + (known ? 1 : 0) +
+                    " need=" + expected +
+                    (known ? "" :
+                        " (unknown head cmd: if it is a fixed-length" +
+                        " packet missing from the table, the stream" +
+                        " is desynced and later packets are swallowed)"));
+            }
+        }
+        if (packets.Items.Length > 0) c.LastPendingHead = -1;
         foreach (var item in packets.Items)
         {
             events++;
             if (c.Closed) break;
             if (item is not LpcMapping packet) continue;
+            if (PacketLog)
+            {
+                long cmd = packet[new LpcString("cmd")] is LpcInt ci
+                    ? ci.Value : -1;
+                string handler = packet[new LpcString("handler")]
+                    is LpcString hs0 ? hs0.ToString() : "(default)";
+                Console.WriteLine("[pkt] conn=" + c.Id +
+                    " kind=" + c.Kind +
+                    " cmd=" + (cmd >= 0 ? "0x" + cmd.ToString("x") : "?") +
+                    " handler=" + handler);
+            }
             // 封包速率限制（預設關）：超限丟棄計數，或直接斷線。
             if (c.PacketLimit > 0)
             {
@@ -486,12 +565,143 @@ public static class TransportEfuns
         return -1;
     }
 
-    static void RawSend(Conn c, byte[] wire)
+    static void RawSend(Conn c, byte[] wire) => RawSend(c, wire, wire.Length);
+
+    static void RawSend(Conn c, byte[] wire, int count)
     {
         int sent = 0;
-        while (sent < wire.Length)
-            sent += c.Socket.Send(wire, sent, wire.Length - sent, SocketFlags.None);
+        while (sent < count)
+        {
+            try { sent += c.Socket.Send(wire, sent, count - sent, SocketFlags.None); }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+            {
+                // 非阻塞 socket 大檔串流：等可寫再續傳，不整檔進記憶體
+                if (!c.Socket.Poll(30_000_000, SelectMode.SelectWrite))
+                    throw new TimeoutException("http send timeout");
+            }
+        }
         c.BytesOut += sent;
+    }
+
+    // Range: bytes=start-end / start- / -suffix（單段）；回 false=無 Range
+    static bool TryParseRange(string header, long length, out long start, out long end)
+    {
+        start = 0; end = length - 1;
+        if (string.IsNullOrWhiteSpace(header)) return false;
+        header = header.Trim();
+        if (!header.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return false;
+        string spec = header[6..].Split(',')[0].Trim();
+        int dash = spec.IndexOf('-');
+        if (dash < 0) { start = length; return true; }
+        string a = spec[..dash].Trim(), b = spec[(dash + 1)..].Trim();
+        if (a.Length == 0)
+        {
+            if (!long.TryParse(b, out long suffix) || suffix <= 0) { start = length; return true; }
+            start = Math.Max(0, length - suffix);
+        }
+        else
+        {
+            if (!long.TryParse(a, out start) || start < 0) { start = length; return true; }
+            if (b.Length > 0 && (!long.TryParse(b, out end) || end < start)) { start = length; return true; }
+        }
+        if (end >= length) end = length - 1;
+        return true;
+    }
+
+
+    static bool HttpPending(Conn c) =>
+        c.HttpHeader != null || c.HttpStream != null;
+
+    static void QueueHttp(Interpreter i, Conn c, Listener l, byte[] header,
+        FileStream stream = null, long length = 0, string path = "")
+    {
+        c.HttpHeader = header; c.HttpHeaderOffset = 0;
+        c.HttpStream = stream; c.HttpRemaining = length;
+        c.HttpSent = 0; c.HttpTotal = length; c.HttpPath = path;
+        c.HttpLastProgressMs = NowMs();
+        PumpHttp(i, c, l);
+    }
+
+    // 每圈只送一小段：byte 上限 + 時間上限，先到先停，下一圈續傳。
+    // socket WouldBlock 直接返回等下一圈，不 Poll 等待堵主迴圈。
+    static int PumpHttp(Interpreter i, Conn c, Listener l)
+    {
+        if (c.Closed || !HttpPending(c)) return 0;
+        HealthMonitor.SetPhase("http-stream",
+            "conn=" + c.Id + " path=" + c.HttpPath
+            + " sent=" + c.HttpSent + "/" + c.HttpTotal);
+        // v21: GRF 串流每圈預算 4MB/5ms -> 1MB/2ms，
+        // 大檔下載不餓死遊戲封包（頓挫主嫌疑之一）。
+        long deadline = NowMs() + 2;
+        long budget = 1 * 1024 * 1024;
+        try
+        {
+            while (budget > 0 && NowMs() <= deadline)
+            {
+                if (c.HttpHeader != null)
+                {
+                    int want = c.HttpHeader.Length - c.HttpHeaderOffset;
+                    int n;
+                    try { n = c.Socket.Send(c.HttpHeader, c.HttpHeaderOffset, want, SocketFlags.None); }
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock) { break; }
+                    if (n <= 0) break;
+                    c.HttpHeaderOffset += n; c.BytesOut += n; budget -= n;
+                    c.HttpLastProgressMs = NowMs(); c.LastActivityMs = NowMs();
+                    if (c.HttpHeaderOffset >= c.HttpHeader.Length) c.HttpHeader = null;
+                    continue;
+                }
+                if (c.HttpStream == null || c.HttpRemaining <= 0)
+                {
+                    try { c.HttpStream?.Dispose(); } catch { }
+                    c.HttpStream = null;
+                    Disconnect(i, c, "http_done");
+                    return 1;
+                }
+                var buf = new byte[65536];
+                int read = c.HttpStream.Read(buf, 0,
+                    (int)Math.Min(Math.Min(buf.Length, c.HttpRemaining), budget));
+                if (read <= 0)
+                {
+                    try { c.HttpStream.Dispose(); } catch { }
+                    c.HttpStream = null; c.HttpRemaining = 0;
+                    Disconnect(i, c, "http_done");
+                    return 1;
+                }
+                int sent = 0;
+                while (sent < read)
+                {
+                    int n;
+                    try { n = c.Socket.Send(buf, sent, read - sent, SocketFlags.None); }
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock) { break; }
+                    if (n <= 0) break;
+                    sent += n;
+                }
+                if (sent < read)
+                {
+                    // 未送出的 bytes 不能丟：倒回檔案位置下一圈重讀。
+                    c.HttpStream.Seek(-(read - sent), SeekOrigin.Current);
+                }
+                if (sent == 0) break;
+                c.HttpRemaining -= sent; c.HttpSent += sent;
+                c.BytesOut += sent; budget -= sent;
+                c.HttpLastProgressMs = NowMs(); c.LastActivityMs = NowMs();
+            }
+        }
+        catch (Exception e)
+        {
+            NotifyError(i, l, c, "http stream failed: " + e.Message);
+            Disconnect(i, c, "http_error");
+            return 1;
+        }
+        if (!c.Closed && HttpPending(c)
+            && NowMs() - c.HttpLastProgressMs > 30000)
+        {
+            NotifyError(i, l, c, "http stream timeout path=" + c.HttpPath
+                + " sent=" + c.HttpSent + "/" + c.HttpTotal);
+            Disconnect(i, c, "http_timeout");
+            return 1;
+        }
+        return 0;
     }
 
     // HTTP static file service (mudlib/www): GET/HEAD only, path is
@@ -510,35 +720,58 @@ public static class TransportEfuns
         var parts = lines[0].Split(' ');
         string method = parts.Length > 0 ? parts[0] : "";
         string rawPath = parts.Length > 1 ? parts[1] : "/";
+        string query = "";
         int q = rawPath.IndexOf('?');
-        if (q >= 0) rawPath = rawPath[..q];
+        if (q >= 0) { query = rawPath[q..]; rawPath = rawPath[..q]; }
         string path = Uri.UnescapeDataString(rawPath);
+        string rangeHeader = null;
+        foreach (var line in lines.Skip(1))
+        {
+            int colon = line.IndexOf(':');
+            if (colon > 0 && line[..colon].Trim().Equals("Range", StringComparison.OrdinalIgnoreCase))
+                rangeHeader = line[(colon + 1)..].Trim();
+        }
         if (method != "GET" && method != "HEAD")
         {
-            RawSend(c, Encoding.ASCII.GetBytes(
+            QueueHttp(i, c, l, Encoding.ASCII.GetBytes(
                 "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-            Disconnect(i, c, "http_done");
             return 1;
         }
         string rel = path.TrimStart('/');
         if (rel.Length == 0 || rel.EndsWith("/")) rel += "index.html";
         string root = Path.GetFullPath(c.HttpRoot);
         string full = Path.GetFullPath(Path.Combine(root, rel));
-        // Directory without trailing slash (/client) -> its index.html
-        // (2026-12-31 AO PocketNT field report: /client was 404).
-        if (Directory.Exists(full))
-            full = Path.Combine(full, "index.html");
+        // Directory without trailing slash (/ro, /client) -> 301 to /ro/
+        // Directly serving index.html breaks relative URLs in the page
+        // (./Config.js resolves to /Config.js) and the page hangs on its
+        // loading text (2027-01-02 RO PocketNT field report).
+        if (!path.EndsWith("/") && Directory.Exists(full) &&
+            full.StartsWith(root + Path.DirectorySeparatorChar))
+        {
+            string loc = rawPath + "/" + query;
+            QueueHttp(i, c, l, Encoding.ASCII.GetBytes(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: " + loc +
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            return 1;
+        }
         if (!full.StartsWith(root + Path.DirectorySeparatorChar) || !File.Exists(full))
         {
             byte[] body = Encoding.UTF8.GetBytes("404 不存在\n");
-            RawSend(c, Encoding.ASCII.GetBytes(
+            byte[] head404 = Encoding.ASCII.GetBytes(
                 "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n" +
-                "Content-Length: " + body.Length + "\r\nConnection: close\r\n\r\n"));
-            if (method == "GET") RawSend(c, body);
-            Disconnect(i, c, "http_done");
+                "Content-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+            QueueHttp(i, c, l, method == "GET"
+                ? head404.Concat(body).ToArray() : head404);
             return 1;
         }
-        byte[] data = File.ReadAllBytes(full);
+        long fileLength;
+        try { fileLength = new FileInfo(full).Length; }
+        catch (Exception e)
+        {
+            NotifyError(i, l, c, "http stat failed: " + e.Message);
+            Disconnect(i, c, "http_error");
+            return 1;
+        }
         string mime = Path.GetExtension(full).ToLowerInvariant() switch
         {
             ".html" => "text/html; charset=utf-8",
@@ -562,14 +795,67 @@ public static class TransportEfuns
             ".ttf" => "font/ttf",
             _ => "application/octet-stream",
         };
-        RawSend(c, Encoding.ASCII.GetBytes(
-            "HTTP/1.1 200 OK\r\nContent-Type: " + mime +
-            "\r\nContent-Length: " + data.Length +
-            "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"));
-        if (method == "GET") RawSend(c, data);
-        Disconnect(i, c, "http_done");
+        bool hasRange = TryParseRange(rangeHeader, fileLength, out long rangeStart, out long rangeEnd);
+        if (hasRange && (fileLength == 0 || rangeStart >= fileLength))
+        {
+            QueueHttp(i, c, l, Encoding.ASCII.GetBytes(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + fileLength +
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            return 1;
+        }
+        long sendLength = hasRange ? rangeEnd - rangeStart + 1 : fileLength;
+        try
+        {
+            byte[] header = Encoding.ASCII.GetBytes(
+                (hasRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                "Content-Type: " + mime +
+                "\r\nContent-Length: " + sendLength +
+                "\r\nAccept-Ranges: bytes" +
+                (hasRange ? "\r\nContent-Range: bytes " + rangeStart + "-" + rangeEnd + "/" + fileLength : "") +
+                "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+            FileStream fs = null;
+            if (method == "GET" && sendLength > 0)
+            {
+                // 非阻塞串流：GRF 可超過 2GB；每圈 PumpHttp 只送一小段，
+                // 下載期間主迴圈照常處理封包與心跳。
+                fs = new FileStream(full, FileMode.Open, FileAccess.Read,
+                    FileShare.Read, 65536, FileOptions.SequentialScan);
+                if (rangeStart > 0) fs.Seek(rangeStart, SeekOrigin.Begin);
+            }
+            if (sendLength >= 1024 * 1024)
+                Console.WriteLine("[http] stream start conn=" + c.Id
+                    + " path=" + LogSafe(path) + " bytes=" + sendLength);
+            QueueHttp(i, c, l, header, fs,
+                method == "GET" ? sendLength : 0, path);
+        }
+        catch (Exception e)
+        {
+            NotifyError(i, l, c, "http stream failed: " + e.Message);
+            Disconnect(i, c, "http_error");
+        }
         return 1;
     }
+
+    // ws/wsproxy 握手診斷 log（driver console，與 LPC write 同出口）：
+    // 成功帶 target/proto、forbidden 帶被拒 target、bad handshake
+    // 帶 path。沒有這三行，瀏覽器連不上時 server 端完全無痕
+    // （forbidden/bad 在 handler 設定前就斷線，on_disconnect 不觸發）。
+    // path/target 是對端輸入：去控制字元並截斷，防 log 注入刷屏。
+    static string LogSafe(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "-";
+        var sb = new StringBuilder();
+        foreach (char ch in s)
+        {
+            if (sb.Length >= 128) { sb.Append("..."); break; }
+            sb.Append(ch > ' ' && ch < 0x7f ? ch : '?');
+        }
+        return sb.ToString();
+    }
+
+    static void WsLog(Conn c, string what) =>
+        Console.WriteLine("[" + c.Kind + "] " + what +
+            " conn=" + c.Id + " remote=" + LogSafe(c.Remote));
 
     // WebSocket upgrade (RFC 6455). Fixed ws: path ignored. wsproxy
     // (roBrowser shape): path "/<target host:port>" selects a whitelisted
@@ -579,7 +865,11 @@ public static class TransportEfuns
         int end = FindHeaderEnd(c.InBuffer);
         if (end < 0)
         {
-            if (c.InBuffer.Count > 65536) Disconnect(i, c, "ws_header_too_large");
+            if (c.InBuffer.Count > 65536)
+            {
+                WsLog(c, "bad handshake: header too large");
+                Disconnect(i, c, "ws_header_too_large");
+            }
             return 0;
         }
         string head = Encoding.ASCII.GetString(c.InBuffer.Take(end).ToArray());
@@ -607,6 +897,7 @@ public static class TransportEfuns
         }
         if (key == null)
         {
+            WsLog(c, "bad handshake: no Sec-WebSocket-Key path=" + LogSafe(path));
             RawSend(c, Encoding.ASCII.GetBytes(
                 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             Disconnect(i, c, "ws_bad_handshake");
@@ -619,6 +910,8 @@ public static class TransportEfuns
             if (qq >= 0) target = target[..qq];
             if (!c.Routes.TryGetValue(target, out var route))
             {
+                WsLog(c, "forbidden target=" + LogSafe(target) +
+                    " (not in whitelist, " + c.Routes.Count + " routes)");
                 RawSend(c, Encoding.ASCII.GetBytes(
                     "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
                 Disconnect(i, c, "wsproxy_forbidden");
@@ -636,6 +929,9 @@ public static class TransportEfuns
             (protocol != null ? "Sec-WebSocket-Protocol: " + protocol + "\r\n" : "") +
             "\r\n"));
         c.WsReady = true;
+        WsLog(c, "handshake ok" +
+            (c.WsTarget.Length > 0 ? " target=" + LogSafe(c.WsTarget) : "") +
+            " proto=" + LogSafe(c.Proto));
         if (!StartSession(i, c, l)) return 1;
         // bytes already buffered past the header are ws frames
         return 1 + ProcessWsFrames(i, c, l);
@@ -841,6 +1137,11 @@ public static class TransportEfuns
             lock (Lock) Listeners.TryGetValue(c.ListenerId, out l);
             try
             {
+                if (HttpPending(c))
+                {
+                    events += PumpHttp(i, c, l);
+                    continue;
+                }
                 if (c.Socket.Poll(0, SelectMode.SelectRead))
                 {
                     var buf = new byte[65536];
@@ -856,7 +1157,13 @@ public static class TransportEfuns
                     if (c.Kind == "http")
                     {
                         c.InBuffer.AddRange(buf[..n]);
-                        events += ProcessHttp(i, c, l);
+                        try { events += ProcessHttp(i, c, l); }
+                        catch (Exception e)
+                        {
+                            NotifyError(i, l, c, "http failed: " + e.Message);
+                            Disconnect(i, c, "http_error");
+                            events++;
+                        }
                     }
                     else if (c.Kind == "ws" || c.Kind == "wsproxy")
                     {
